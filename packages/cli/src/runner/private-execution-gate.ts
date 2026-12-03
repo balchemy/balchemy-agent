@@ -4,7 +4,18 @@
  *
  * Steps:
  * - `entry_build` (a new BUY build): live_armed, armed, idle, entries enabled, the plan's runtime revision is the current
- *   one, the plan's confirmed rules still carry a stop-loss, and no owner approval requirement applies.
+ *   one, the plan is not an AI judgment buy while the judgment execution switch is off, the plan's confirmed rules still carry a
+ *   stop-loss, and no owner approval requirement applies.
+ * - Delivery 3a-1 (AI judgment mode, plan TESLIMAT3 section 2.3): a judgment plan (`judgment` true: a plan v2 of a judgment head,
+ *   whatever its amount source, audit F2) or a plan with an AI-mode amount (`amountSource` "model": the share of the per-buy cap the owner's strategy sets) is refused `judgment_not_executing` at every new-buy step while PRIVATE_JUDGMENT_EXECUTION_ENABLED is off (it is off in 3a-1; absent
+ *   from the capabilities means off). Such a plan never reaches `entry_sign`: its only caller signs a build that `entry_build` passed. With
+ *   both spend caps `none` a judgment buy is refused `caps_required` at the entry build (private-execution-build.ts); arming and exits are
+ *   unchanged.
+ * - Delivery 3a-2 (T5b): the logic is unchanged. With `judgmentExecution` true a judgment plan passes this step under the same checks as
+ *   any buy; `entry_sign` stays as it is, because it re-reads the live facts with the daemon's live execution options and signs only a
+ *   build that passed `entry_build` under the same compile-time capability. Arming (private-arming.ts) is what admits a judgment head: only
+ *   under options that declare `judgment.v1`, and only with the owner's own stop-loss clause (plan D-14.2, never the compiler's base
+ *   default); an entries resume after a rules change re-runs the same check.
  * - `entry_sign` (the one keystore signature of a validated BUY): live_armed, armed, idle, entries enabled, and the same
  *   runtime revision the build ran under (a disarm, stop, pause or re-arm in between refuses).
  * - Both entry steps also re-read live owner facts (S8a review, defence in depth beside the change path: since the owner
@@ -40,14 +51,15 @@
  * min-out; `balance` the pre-signature simulation; `positions` PRIVATE_POSITIONS_MAX_ACTIVE (64) and the entry hold;
  * `trade_rate` one buy start per wallet per PRIVATE_EXECUTION_RATE_MS (30 s, wall clock) and the autonomy daily call limit
  * (200 by default, at most 2000) with its 10 min token cooldown (private-autonomy.ts). With both spend caps `none`, spend is
- * bounded only by these. */
+ * bounded only by these; an AI judgment buy is then refused (`caps_required`, private-execution-build.ts). */
 import type { PRIVATE_SIGNAL_PLAN_UNAVAILABLE_GATES } from "./private-signal-plan.js";
+import { PRIVATE_JUDGMENT_EXECUTION_ENABLED } from "./private-judgment.js";
 import { isId, parseAgentState, type RunnerAgentState } from "./protocol.js";
 
 export const PRIVATE_EXECUTION_GATE_ENFORCES = ["live_permission", "approval"] as const satisfies readonly typeof PRIVATE_SIGNAL_PLAN_UNAVAILABLE_GATES[number][];
 export const PRIVATE_EXECUTION_GATE_REFUSALS = ["runtime_unavailable", "runtime_stopped", "runtime_not_armed", "entries_paused",
   "runtime_changed", "rules_unavailable", "stop_loss_missing", "owner_approval_required", "rules_changed", "rules_shadow_mode",
-  "rpc_not_owner_configured", "exits_unavailable"] as const;
+  "rpc_not_owner_configured", "exits_unavailable", "judgment_not_executing", "caps_required"] as const;
 /** True since S5: automatic stop-loss/take-profit exits execute. Only the exits-off rollback build sets it false. */
 export const PRIVATE_EXIT_EXECUTION_AVAILABLE = true;
 export interface PrivateExecutionCapabilities {
@@ -55,9 +67,25 @@ export interface PrivateExecutionCapabilities {
   /** Test-only: one synthetic fee wallet that replaces the runner's fee-wallet allow-list (private-fee-policy.ts). Absent
    * (production): the compile-time BALCHEMY_SOLANA_FEE_WALLETS. The fee ceiling is never injectable. */
   readonly feeWallet?: string;
+  /** Delivery 3a-1: whether an AI judgment buy (`amountSource` "model") may be built. Absent means false (fail closed); the production
+   * value is PRIVATE_JUDGMENT_EXECUTION_ENABLED (false in 3a-1). */
+  readonly judgmentExecution?: boolean;
 }
 /** The production capabilities. Tests inject their own through constructor/option seams only. */
-export const PRIVATE_EXECUTION_CAPABILITIES: PrivateExecutionCapabilities = Object.freeze({ exits: PRIVATE_EXIT_EXECUTION_AVAILABLE });
+export const PRIVATE_EXECUTION_CAPABILITIES: PrivateExecutionCapabilities = Object.freeze({ exits: PRIVATE_EXIT_EXECUTION_AVAILABLE,
+  judgmentExecution: PRIVATE_JUDGMENT_EXECUTION_ENABLED });
+/** Review A F-8: the daemon's one execution capability seam, with `judgmentExecution` taken from the judgment execution switch (one switch,
+ * never two seams that can disagree). No test seam set and the switch at the production value: `{}` (every service reads the production
+ * capabilities, unchanged). An explicit `capabilities.judgmentExecution` that differs from the switch throws (refused at startup). */
+export function privateDaemonCapabilitySeam(capabilities: PrivateExecutionCapabilities | undefined, judgmentExecution: boolean):
+  { capabilities?: PrivateExecutionCapabilities } {
+  if (capabilities?.judgmentExecution !== undefined && capabilities.judgmentExecution !== judgmentExecution) {
+    throw new Error("The execution capabilities and the judgment execution switch disagree");
+  }
+  const base = capabilities ?? PRIVATE_EXECUTION_CAPABILITIES;
+  if (!capabilities && base.judgmentExecution === judgmentExecution) return {};
+  return { capabilities: Object.freeze({ ...base, judgmentExecution }) };
+}
 export type PrivateExecutionGateRefusal = typeof PRIVATE_EXECUTION_GATE_REFUSALS[number];
 export type PrivateExecutionGateStep = "entry_build" | "entry_sign" | "relay" | "exit_build" | "exit_sign";
 /** Plan facts for `entry_build`, copied from a resolved plan (risks + exit snapshot); null when the plan has none. */
@@ -66,7 +94,16 @@ export interface PrivateExecutionGatePlan {
   /** The confirmed rule revision the plan was resolved under (null when the plan has none). */
   ruleRevisionId: string | null;
   risks: { confirmBeforeTrade: boolean; requireApprovalAboveUsd: number | null; requireApprovalForNewTokens: boolean } | null;
-  exit: { stopLossBps: number } | null;
+  /** A null stop (a record a later version may write) refuses `stop_loss_missing`, like a missing one. */
+  exit: { stopLossBps: number | null } | null;
+  /** Delivery 3a-1: where the buy amount came from (the plan's `amount.source`; "rule" for a DCA add). Optional so existing constructors
+   * keep compiling; both production constructors set it. "model" (an AI judgment buy) refuses `judgment_not_executing` unless the
+   * capabilities carry `judgmentExecution: true`. */
+  amountSource?: "rule" | "setup_default" | "model";
+  /** Delivery 3a-1 (audit F2): true for an AI judgment plan (plan version 2), also when its amount is an exact owner amount (source
+   * "rule"). Refuses `judgment_not_executing` unless the capabilities carry `judgmentExecution: true`; the build's `caps_required` is keyed
+   * to the same test (D-20261129-29: a judgment plan or a model amount). Absent: not a judgment plan (a DCA add, a version 1 plan). */
+  judgment?: boolean;
 }
 /** Owner facts read live at each entry step; `undefined` (a failed read) refuses. */
 export interface PrivateExecutionLiveFacts {
@@ -138,8 +175,10 @@ export function privateExecutionGate(state: RunnerAgentState | undefined, input:
   if (input.step === "entry_sign") return current.version === input.runtimeVersion ? liveFacts(input.facts, input.ruleRevisionId) : "runtime_changed";
   const plan = input.plan;
   if (current.version !== plan.runtimeVersion) return "runtime_changed";
+  if ((plan.judgment === true || plan.amountSource === "model") && capabilities.judgmentExecution !== true) return "judgment_not_executing";
   if (!plan.risks || !plan.exit) return "rules_unavailable";
-  if (!Number.isSafeInteger(plan.exit.stopLossBps) || plan.exit.stopLossBps <= 0) return "stop_loss_missing";
+  const stopLossBps = plan.exit.stopLossBps;
+  if (stopLossBps === null || !Number.isSafeInteger(stopLossBps) || stopLossBps <= 0) return "stop_loss_missing";
   if (privateApprovalRequired(plan.risks)) return "owner_approval_required";
   return liveFacts(input.facts, plan.ruleRevisionId);
 }

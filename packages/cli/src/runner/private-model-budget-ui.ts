@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import type { CliFlags } from "../cli-options.js";
 import { TerminalError } from "../errors.js";
+import type { OwnerTextStyle } from "./owner-text.js";
 import { isId } from "./protocol.js";
 import { knownRunnerAgents, runnerNotRunningError } from "./not-running.js";
 import { readPrivateBrainTarget, type PrivateBrainTarget } from "./private-brain-client.js";
@@ -22,6 +23,8 @@ export interface PrivateModelBudgetCommandOptions {
   args: string[]; directory: string; interactive: boolean;
   flags: Pick<CliFlags, "json" | "ci" | "yes" | "force" | "dryRun" | "quiet">;
   write(text: string): void | Promise<void>;
+  /** Cockpit only (finding 31): marks the typed phrase's own line for the card (owner-text.ts); absent on the plain terminal. */
+  ownerText?: OwnerTextStyle;
   resolveTarget?(agentId: string): PrivateBrainTarget;
   transport?: PrivateModelBudgetTransport;
   createPrompt?(): BudgetPrompt;
@@ -111,7 +114,7 @@ export async function runPrivateModelBudgetCommand(options: PrivateModelBudgetCo
         `Daily limit: ${formatPrivateModelUsd(current.policy.dailyLimitMicroUsd)} -> ${formatPrivateModelUsd(dailyLimitMicroUsd)} per UTC day`,
         `Spent today: ${formatPrivateModelUsd(current.spentMicroUsd)}. Today's spend is kept.`,
         "This is the agent's own AI model API cost, billed by your model provider. It grants no trading permission.",
-        `Budget operation: ${operationId}`, `Type exactly ${phrase} to save; any other answer cancels.`, ""].join("\n"));
+        `Budget operation: ${operationId}`, `Type exactly ${phrase} to save; any other answer cancels.`, ...(options.ownerText ? [options.ownerText.line("type", phrase)] : []), ""].join("\n"));
       if (opened.closed) return { kind: "cancelled" };
       const typed = await opened.line("approval> ");
       if (typed !== phrase || opened.closed) return { kind: "cancelled" };

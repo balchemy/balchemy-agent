@@ -24,7 +24,10 @@
  *   Recovery runs at worker start and, when that failed (held store), again before the agent's next drain;
  * - the signal age / evidence staleness cutoff is re-checked by the submission immediately before the one signature, not
  *   only when the intent starts: past it, nothing is signed, the reservation is released and the intent is `refused`
- *   submit:expired_intent:*;
+ *   submit:expired_intent:*; in the same callback the owner's token age rule is decided again (follow-up L1: unknown or
+ *   failed refuses submit:rule_fact_unknown:token_age or submit:rule_entry_failed:token_age), and then (audit F1 of phase 0b) the
+ *   bonding curve on a read made after the build (a stale, unknown or failing curve refuses submit:rule_fact_unknown:bonding_curve or
+ *   submit:rule_entry_failed:bonding_curve);
  * - `submitted`: signed and journaled (S4 owns relay, resends and settlement; readback joins the journal state);
  * - `held`: an ambiguous build exchange (reservation retained) or a signed attempt whose journal write failed.
  * A locked keystore while armed keeps the intent queued (waitingSince, reason waiting:keystore_locked, shown in status),
@@ -49,6 +52,7 @@ import type { PrivateExecutionBuildOutcome } from "./private-execution-build.js"
 import type { PrivateSubmissionOutcome, PrivateValidatedExecution } from "./private-submission.js";
 import { PRIVATE_ASSESSMENT_MAX_SLIPPAGE_BPS, type PrivateSignalJob } from "./private-signal-job.js";
 import type { PrivateSignalPlan } from "./private-signal-plan.js";
+import { isPrivateJudgmentVersion } from "./private-judgment.js";
 import type { PrivateSpendLedger } from "./private-spend-ledger.js";
 import { privateRpcClassExecutable, type PrivateEffectiveRpcStatus } from "./private-solana-rpc-settings.js";
 import type { TradingWalletStatus } from "./private-trading-keystore-protocol.js";
@@ -56,6 +60,10 @@ import { isPrivateSubmissionTerminal, privateSubmissionCopyHeld, PRIVATE_SUBMISS
   type PrivateSubmissionState } from "./private-submission-journal.js";
 import { addRunnerAgent } from "./agent-roster.js";
 import { privateMaxPositionsRefusal, type PrivateMaxPositions } from "./private-typed-rules.js";
+import type { PrivateEntryFactRecord } from "./private-token-facts.js";
+import type { PrivateResearchTokenFacts } from "./private-research-evidence.js";
+import { privateBoundedRead } from "./private-token-facts-read.js";
+import type { PrivateGuardrailsEntryState } from "./private-effective-plan.js";
 
 export const PRIVATE_EXECUTION_INTENT_STATES = ["queued", "running", "submitted", "refused", "not_executed", "expired", "held"] as const;
 export type PrivateExecutionIntentState = typeof PRIVATE_EXECUTION_INTENT_STATES[number];
@@ -302,13 +310,20 @@ export function privateExecutionExpiry(job: PrivateSignalJob, nowMs: number): st
 function gatePlan(plan: PrivateSignalPlan): PrivateExecutionGatePlan {
   return { runtimeVersion: plan.runtimeVersion, ruleRevisionId: plan.rule?.revisionId ?? null, risks: plan.risks ? { confirmBeforeTrade: plan.risks.confirmBeforeTrade,
     requireApprovalAboveUsd: plan.risks.requireApprovalAboveUsd, requireApprovalForNewTokens: plan.risks.requireApprovalForNewTokens } : null,
-  exit: plan.exit ? { stopLossBps: plan.exit.stopLossBps } : null };
+  exit: plan.exit ? { stopLossBps: plan.exit.stopLossBps } : null,
+  // Delivery 3a-1 (audit F3): the shared intent gate refuses a judgment plan before the intent goes running (no new-buy window spent).
+  // L3: a plan v3 (confirmed readings) is a judgment plan too.
+  ...(plan.amount ? { amountSource: plan.amount.source } : {}), ...(isPrivateJudgmentVersion(plan) ? { judgment: true } : {}) };
 }
 const code = (text: string): string => text.replace(/[^a-z0-9_:]/g, "_").slice(0, 96);
 
 /** The token one new buy is for and the owner's "max N positions at a time" it is counted against: N when the owner's rules state it,
  * `"none"` when they never did (no limit, the held mints are not read), null when that cannot be told (refused max_positions_unknown). */
-export interface PrivateExecutionEntryBuy { mint: string; maxPositions: PrivateMaxPositions | null }
+export interface PrivateExecutionEntryBuy {
+  mint: string; maxPositions: PrivateMaxPositions | null;
+  /** Stage K: the buy's gross input, counted against the owner's most in open trades (absent: 0; the sign-time check counts the built amount). */
+  amountLamports?: bigint;
+}
 /** K1b DCA: the gates every new buy passes, shared by signal intents and DCA adds (one sequence, one rate guard, one running start). */
 export interface PrivateExecutionSharedGates {
   /** The signal buy's gates up to the keystore, in its order: the entry choke point for `plan`, the S5c entry hold, the owner's max
@@ -319,6 +334,9 @@ export interface PrivateExecutionSharedGates {
   start(walletAddress: string, nowMs: number): string | null;
   /** M3.6: Balchemy has accepted the current local armed runtime state. */
   armedSynced(): boolean;
+  /** Stage K (plan 12.2, review K-4): the kernel limits once more at sign time for a buy of `amountLamports` (its built gross input), as the
+   * signal buy's last-moment callback checks them. Null passes; a reader's throw is state_unavailable. */
+  kernel?(amountLamports: bigint, nowMs: number): string | null;
 }
 /** K1b DCA: the add worker run inside this drain after the signal queue (private-dca-worker.ts). */
 export interface PrivateExecutionDcaStep {
@@ -347,6 +365,21 @@ export interface PrivateExecutionWorkerOptions {
    * `"none"` when they never did. Null (or a throw) when that revision is not the confirmed head or cannot be read: unknown, refused
    * max_positions_unknown. */
   readMaxPositions(agentId: string, ruleRevisionId: string): PrivateMaxPositions | null;
+  /** Follow-up L1: the token age decided once more in the submission's last-moment callback, immediately before the one signature of
+   * this signal buy (the daemon: privateSignEntryAgeRefusal over the confirmed revision the plan names and the receipt's signal, at
+   * `nowMs`). A non-null code refuses the signature (`submit:<code>`); a throw refuses `submit:state_unavailable`. Synchronous and
+   * cheap; exits, sells and DCA adds never call it. `research` (data phase 0c, audit finding 4): the bound reports' token facts the
+   * build's choke point read (the validated build's `entryResearch`), so a non-launchpad age is counted from the same launch or pair time. */
+  checkEntryAge(agentId: string, job: PrivateSignalJob, nowMs: number, research?: readonly (PrivateResearchTokenFacts | undefined)[]): string | null;
+  /** Audit F1 of phase 0b: the bonding curve decided once more in the same last-moment callback, after the age (the daemon:
+   * privateSignEntryCurveRefusal over the confirmed revision the plan names, `curve` = readEntryCurve's answer, at `nowMs`). Required, so
+   * a missing read (`curve` undefined) refuses a curve rule by construction; a non-null code refuses the signature (`submit:<code>`), a
+   * throw `submit:state_unavailable`. Synchronous; exits, sells and DCA adds never call it. */
+  checkEntryCurve(agentId: string, job: PrivateSignalJob, curve: readonly PrivateEntryFactRecord[] | undefined, nowMs: number): string | null;
+  /** Audit F1 of phase 0b: the fresh curve read of this signal buy's mint, made after a validated build (the build exchange and the
+   * preflight are done) and before the submission, the last await before the signature. Undefined when no rule needs the curve (nothing
+   * is read). Any throw, a cancellation included, is unknown: the submission still runs and releases the reservation. Absent: no read. */
+  readEntryCurve?(agentId: string, job: PrivateSignalJob, signal: AbortSignal): Promise<readonly PrivateEntryFactRecord[] | undefined>;
   /** buildPrivateExecutionCandidate with the agent's own RPC; never throws by contract (a throw is held as ambiguous). */
   build(agentId: string, job: PrivateSignalJob, signal: AbortSignal): Promise<PrivateExecutionBuildOutcome>;
   /** PrivateSubmissions.submit: the one signature, the fsynced journal, then the relay. `expiry` is re-checked by the
@@ -367,8 +400,22 @@ export interface PrivateExecutionWorkerOptions {
   entryHold?(agentId: string): string | null;
   /** K1b DCA adds, run in this drain after the signal queue and re-run every `pollMs` (absent: no DCA). */
   dca?: PrivateExecutionDcaStep;
+  /** A2 T6 (plan section 2.6): the agent's guardrails as an entry applies them (the daemon's one reader, shared with the builds). Read at the
+   * shared gates' limits step: `guardrails` replaces the legacy caps' `limits_missing`, `refused` refuses with the latch's code, a throw
+   * refuses state_unavailable. Absent: legacy. */
+  readGuardrails?(agentId: string): PrivateGuardrailsEntryState;
+  /** Stage K kernel limits (D-20261128-06, D-20261202-01; the daemon, outside guardrails mode): the owner's most in open trades and daily loss
+   * stop for one new buy of `amountLamports`, at the shared gates' limits step (legacy mode only) and again in the sign-time callback with the
+   * built gross input. A non-null code refuses (`submit:<code>` at sign time); a throw refuses state_unavailable. Exits never call it. */
+  kernelEntry?(agentId: string, amountLamports: bigint, nowMs: number): string | null;
 }
 type Step = "next" | "wait" | "stop";
+/** A4c T8 (PLAN-A4C §7, D5 measurement): the refusal the sign-time curve check gives an unknown curve (a failed, cancelled, timed-out or
+ * stale read, private-typed-rules.ts privateEntryCurveRefusal). */
+export const PRIVATE_SIGN_CURVE_UNKNOWN = "rule_fact_unknown:bonding_curve";
+/** A4c T8: display-safe counts since the worker started (no mint, address or agent). `signCurveUnknown`: built signal buys refused just
+ * before the signature because the sign-time curve read gave no usable curve. In memory only. */
+export interface PrivateExecutionWorkerCounters { readonly signCurveUnknown: number }
 
 export class PrivateExecutionWorker {
   readonly #options: PrivateExecutionWorkerOptions;
@@ -383,6 +430,7 @@ export class PrivateExecutionWorker {
   readonly #syncSince = new Map<string, number>();
   #closed = false;
   #started = false;
+  #signCurveUnknown = 0;
   constructor(options: PrivateExecutionWorkerOptions) { this.#agentIds = [...options.agentIds]; this.#options = { ...options, agentIds: this.#agentIds }; }
   /** Owner decision of 19 Nov 2026 (agent-roster.ts): an agent added to the running daemon. Only extends this instance's agent list;
    * nothing of another agent is read, rebuilt or reset. Idempotent; throws (changing nothing) on an invalid id or past 64 agents. */
@@ -444,6 +492,8 @@ export class PrivateExecutionWorker {
       waiting: intents.some((item) => item.state === "queued" && item.waitingSince !== null) ? "keystore_locked" : null,
       last: done ? { jobId: done.jobId, state: done.state, reason: done.reason, updatedAt: done.updatedAt } : null };
   }
+  /** A4c T8: the display-safe refusal counts (a frozen copy). */
+  counters(): PrivateExecutionWorkerCounters { return Object.freeze({ signCurveUnknown: this.#signCurveUnknown }); }
   /** True while this agent has queued or running intents. */
   active(agentId: string): boolean { return this.#options.intents.list(agentId).some((item) => !terminal(item.state)); }
   /** Test/shutdown seam: resolves once no drain is in flight (timers may still be pending). */
@@ -503,15 +553,20 @@ export class PrivateExecutionWorker {
   }
   #gates(agentId: string): PrivateExecutionSharedGates {
     const entry = (plan: PrivateExecutionGatePlan, buy: PrivateExecutionEntryBuy, nowMs: number): string | null => {
-      const result = this.#entryGates(agentId, plan, { mint: buy.mint, maxPositions: () => buy.maxPositions }, nowMs);
+      const result = this.#entryGates(agentId, plan, { mint: buy.mint, maxPositions: () => buy.maxPositions, amountLamports: buy.amountLamports ?? 0n }, nowMs);
       return typeof result === "string" ? result : null;
     };
+    const o = this.#options;
     return { entry, start: (walletAddress, nowMs) => this.#startGate(agentId, walletAddress, null, nowMs),
-      armedSynced: () => this.#armedSynced(agentId) };
+      armedSynced: () => this.#armedSynced(agentId),
+      kernel: (amountLamports, nowMs) => {
+        if (!o.kernelEntry) return null;
+        try { return o.kernelEntry(agentId, amountLamports, nowMs); } catch { return "state_unavailable"; }
+      } };
   }
   /** The shared gates up to the keystore (see PrivateExecutionSharedGates.entry); the spend status on success. The buy's max positions
    * is read only once the choke point and the entry hold passed (a throw is unknown). */
-  #entryGates(agentId: string, plan: PrivateExecutionGatePlan, buy: { mint: string; maxPositions: () => PrivateMaxPositions | null },
+  #entryGates(agentId: string, plan: PrivateExecutionGatePlan, buy: { mint: string; maxPositions: () => PrivateMaxPositions | null; amountLamports: bigint },
     now: number): string | { spend: PrivateSpendStatus } {
     const o = this.#options;
     const read = <T>(reader: () => T): T | undefined => { try { return reader(); } catch { return undefined; } };
@@ -528,8 +583,20 @@ export class PrivateExecutionWorker {
     if (positions) return positions;
     const spend = read(() => o.ledger.status(agentId, now));
     if (!spend) return "state_unavailable";
+    // A2 T6 (plan section 2.6): under the guardrails the limits are the signed ones (`limits_missing` is read from the guardrails record:
+    // a verified latch has all five); a latch that cannot be verified refuses with its own code. Absent reader: legacy.
+    let guardrails: PrivateGuardrailsEntryState = { mode: "legacy" };
+    if (o.readGuardrails) { try { guardrails = o.readGuardrails(agentId); } catch { return "state_unavailable"; } }
+    if (guardrails.mode === "refused") return guardrails.code;
     // `unset` (never answered) refuses; an explicit `none` is a valid answer (the build sends it as dailyCap `none`, see private-execution-build).
-    if (!spend.configured) return "limits_missing";
+    if (guardrails.mode === "legacy" && !spend.configured) return "limits_missing";
+    // Stage K (plan 12.2): the most in open trades and the daily loss stop, after max positions and the spend status (D-20261202-01: never in
+    // guardrails mode).
+    if (guardrails.mode === "legacy" && o.kernelEntry) {
+      let kernel: string | null;
+      try { kernel = o.kernelEntry(agentId, buy.amountLamports, now); } catch { return "state_unavailable"; }
+      if (kernel !== null) return kernel;
+    }
     const rpc = read(() => o.readRpc(agentId));
     if (!rpc) return "state_unavailable";
     if (!rpc.endpoint) return "rpc_missing";
@@ -598,7 +665,8 @@ export class PrivateExecutionWorker {
       return stated === "none" || (stated !== null && stated === plan.risks?.maxConcurrentPositions) ? stated : null;
     };
     // The gates every new buy shares with a DCA add (one sequence, see PrivateExecutionSharedGates).
-    const entry = this.#entryGates(agentId, gatePlan(plan), { mint: plan.asset.assetId, maxPositions }, now);
+    const amountLamports = plan.amount ? BigInt(plan.amount.amountBaseUnits) : 0n;
+    const entry = this.#entryGates(agentId, gatePlan(plan), { mint: plan.asset.assetId, maxPositions, amountLamports }, now);
     if (typeof entry === "string") return finish("refused", entry);
     const wallet = read(() => o.readWallet(agentId));
     if (!wallet || wallet.state === "held") return finish("refused", "state_unavailable");
@@ -627,10 +695,39 @@ export class PrivateExecutionWorker {
     catch { return finish("held", "build_outcome_unknown", "running"); }
     if (built.outcome === "unknown") return finish("held", "build_outcome_unknown", "running");
     if (built.outcome === "refused") return finish("refused", `build:${built.stage}:${built.reason}`, "running");
+    // Audit F1 of phase 0b: the curve read after the build exchange and the preflight, the last await before the signature. Nothing may
+    // return between the validated build and the submission (only the submission releases the reservation and the lock), so every
+    // failure here, a cancellation included, is an unknown curve and the submission refuses it (or `closing`). Review L3: the read is
+    // bounded by the validated token's remaining lifetime (it holds the reservation and the wallet lock); a timed-out read is unknown.
+    let curve: readonly PrivateEntryFactRecord[] | undefined;
+    const readCurve = o.readEntryCurve;
+    if (readCurve) curve = await privateBoundedRead((bounded) => readCurve(agentId, job, bounded), signal, built.expiresAtMs - this.#now());
+    // Data phase 0c: the bound reports' token facts the build read (immutable launch facts; no second read before the signature).
+    const research = built.entryResearch;
+    // The last-moment callback, run by the submission synchronously just before the signature: the stale cutoff, then (follow-up L1)
+    // the owner's token age and (audit F1) the bonding curve at the same instant, so the build exchange and the preflight reads cannot
+    // carry a buy past the age limit or sign it on a curve value older than its 30 s TTL.
+    const lastMoment = (): string | null => {
+      const at = this.#now();
+      const expiredAt = privateExecutionExpiry(job, at);
+      if (expiredAt) return expiredAt;
+      let age: string | null;
+      try { age = o.checkEntryAge(agentId, job, at, research); } catch { return "state_unavailable"; }
+      if (age) return age;
+      let curveRefusal: string | null;
+      try { curveRefusal = o.checkEntryCurve(agentId, job, curve, at); } catch { return "state_unavailable"; }
+      if (curveRefusal) return curveRefusal;
+      // Stage K (plan 12.2): the kernel limits once more, with the built gross input (this buy has no journal attempt yet, so it is not
+      // counted twice).
+      if (!o.kernelEntry) return null;
+      try { return o.kernelEntry(agentId, BigInt(built.swap.inAmount) + BigInt(built.swap.feeAmount), at); } catch { return "state_unavailable"; }
+    };
     let submitted: PrivateSubmissionOutcome;
-    try { submitted = await o.submit(agentId, built, signal, () => privateExecutionExpiry(job, this.#now())); }
+    try { submitted = await o.submit(agentId, built, signal, lastMoment); }
     catch { return finish("held", "submit_outcome_unknown", "running"); }
     if (submitted.outcome === "refused") {
+      // A4c T8: the one refusal the last-moment callback gives an unknown sign-time curve (nothing was signed).
+      if (submitted.reason === PRIVATE_SIGN_CURVE_UNKNOWN) this.#signCurveUnknown += 1;
       if (submitted.reason === "attempt_exists") {
         const attempt = read(() => this.#attemptFor(agentId, intent.jobId));
         if (attempt) return finish("submitted", null, "running", { attemptKey: attempt.attemptKey });

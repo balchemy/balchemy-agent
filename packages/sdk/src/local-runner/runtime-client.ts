@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
 import { HttpClient } from "../client/http-client";
 import { AgentSdkError } from "../errors/agent-sdk-error";
 import { readBoundedResponseText } from "../utils/redaction";
+import { CLOCK_SKEW_MS, HEX, TARGET_KEYS, UUID, base64, exactWith, matches, pinTarget, positive, sha256, timestampWith,
+  type ExactFn } from "./runner-proof-transport";
 
 /** Public liveness protocol only; no owner credential, brain, or execution authority. */
 export interface RunnerRuntimeTarget {
@@ -128,12 +129,8 @@ export interface RunnerRuntimeClientConfig extends RunnerRuntimeTarget {
 }
 
 const PATH = "/nest/local-agents/runtime";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const HEX = /^[0-9a-f]{64}$/;
-const TARGET_KEYS = ["frontendOrigin", "agentId", "bindingDigest", "runnerPublicKey", "instanceId"] as const;
 const NONCE_KEYS = ["version", "purpose", "audience", "nonceId", "agentId", "bindingDigest", "runnerPublicKey", "instanceId", "action", "bodyDigest", "nonce", "issuedAt", "expiresAt"] as const;
 const RECEIPT_KEYS = ["agentId", "bindingDigest", "instanceId", "epoch", "sequence", "acceptedAt", "leaseExpiresAt", "state", "serverTime", "heartbeatIntervalMs", "leaseDurationMs"] as const;
-const CLOCK_SKEW_MS = 5_000;
 
 function invalid(): never {
   throw new AgentSdkError({ code: "invalid_response", message: "Invalid local-agent runtime protocol", details: { retryable: false } });
@@ -143,14 +140,8 @@ function invalid(): never {
 function clockSkew(): never {
   throw new AgentSdkError({ code: "invalid_response", message: "Invalid local-agent runtime protocol", details: { retryable: false, reason: "clock_skew" } });
 }
-function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): asserts value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)
-    || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) invalid();
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (!required.every((key) => Object.hasOwn(descriptors, key))
-    || Reflect.ownKeys(value).some((key) => typeof key !== "string" || (!required.includes(key) && !optional.includes(key)))
-    || Object.values(descriptors).some((field) => !("value" in field) || !field.enumerable)) invalid();
-}
+const exact: ExactFn = exactWith(invalid);
+const timestamp = timestampWith(invalid);
 export function validateRunnerBrainObservation(value: unknown): RunnerBrainObservation {
   exact(value, ["version", "model", "rules", "activity", "lastTerminal"]);
   if (value.version !== 1 || !["locked", "ready", "unavailable"].includes(value.model as string)
@@ -173,30 +164,7 @@ function observation(value: Record<string, unknown>): { brainObservation?: Runne
 function observationTuple(value: RunnerBrainObservation): unknown[] {
   return [value.version, value.model, value.rules, value.activity, value.lastTerminal];
 }
-function matches(value: unknown, pattern: RegExp): value is string { return typeof value === "string" && pattern.test(value); }
-function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
-function base64(value: unknown, length: number): value is string {
-  if (typeof value !== "string" || value.length > 128) return false;
-  const bytes = Buffer.from(value, "base64");
-  return bytes.length === length && bytes.toString("base64") === value;
-}
-function timestamp(value: unknown): number {
-  if (typeof value !== "string" || value.length !== 24) invalid();
-  const time = Date.parse(value);
-  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) invalid();
-  return time;
-}
-function target(value: unknown): RunnerRuntimeTarget {
-  exact(value, TARGET_KEYS);
-  if (typeof value.frontendOrigin !== "string" || !matches(value.agentId, UUID) || !matches(value.instanceId, UUID)
-    || !matches(value.bindingDigest, HEX) || !base64(value.runnerPublicKey, 32)) invalid();
-  try {
-    const url = new URL(value.frontendOrigin);
-    if (value.frontendOrigin !== url.origin || url.username || url.password
-      || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) invalid();
-  } catch { invalid(); }
-  return Object.freeze({ ...value }) as unknown as RunnerRuntimeTarget;
-}
+function target(value: unknown): RunnerRuntimeTarget { return pinTarget(value, invalid); }
 function state(value: unknown): RunnerRuntimeState { return parseRunnerRuntimeState(value, invalid); }
 function intent(action: unknown, body: unknown): RunnerRuntimeActionBody {
   if (action === "acquire") {
@@ -229,7 +197,7 @@ export function runnerRuntimeBodyDigest(action: RunnerRuntimeAction, body: Runne
   if (checked.body.brainObservation) tuple.push("balchemy.local-agent.brain-observation.v1", observationTuple(checked.body.brainObservation));
   // Appended only when present, so older bodies keep their original digest.
   if (checked.body.keystore) tuple.push("balchemy.local-agent.keystore-observation.v2", [checked.body.keystore.lock, checked.body.keystore.exits]);
-  return createHash("sha256").update(JSON.stringify(tuple), "utf8").digest("hex");
+  return sha256(tuple);
 }
 
 /** `sentAt` (optional): this computer's clock when the nonce request was sent. It only names the cause of an expired nonce (a nonce

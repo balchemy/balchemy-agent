@@ -20,30 +20,34 @@
 
 | Package | Version | Purpose |
 | --- | --- | --- |
-| [`balchemy`](packages/cli) | `0.9.0` | Terminal chat cockpit and local runner for a Balchemy trading agent on Solana |
-| [`@balchemyai/agent-sdk`](packages/sdk) | `0.9.0` | Signed runner protocol clients and local LLM adapters used by the CLI runner |
+| [`balchemy`](packages/cli) | `0.10.0` | Terminal chat cockpit and local runner for a Balchemy trading agent on Solana |
+| [`@balchemyai/agent-sdk`](packages/sdk) | `0.10.0` | Signed runner protocol clients and local LLM adapters used by the CLI runner |
 
-The CLI and SDK ship together at the same version. `balchemy@0.9.0` pairs with
-`@balchemyai/agent-sdk@0.9.0` and `@balchemyai/agent-rules@1.2.0` (installed
-from npm).
+The CLI and SDK ship together at the same version. `balchemy@0.10.0` pairs with
+`@balchemyai/agent-sdk@0.10.0` and `@balchemyai/agent-rules@2.0.0` (installed
+from npm). The CLI depends on both at exact versions.
 
 ## Quick start
 
 ```bash
-npx balchemy
+npm install -g balchemy@0.10.0
+balchemy
 ```
 
-It needs Node.js 20 or newer on macOS or Linux with glibc. See
+Install an exact version, never an unpinned name or the `latest` tag. The
+version to install is the one named on
+<https://balchemy.ai/docs/hub/agent-onboarding>.
+
+It needs Node.js 20 or newer on macOS or Linux with glibc. Windows and
+Alpine/musl are not supported yet (`balchemy doctor` checks your setup). See
 [`packages/cli/README.md`](packages/cli/README.md) for first-run setup, the
 safety model and the cockpit commands, and
 [`packages/sdk/README.md`](packages/sdk/README.md) for the SDK clients.
 
-## Changes in 0.9.0
+## Changes in 0.10.0
 
-The MCP client, the ERC-8004 onboarding flow, the token store, SSE streaming
-and the external agent loop were removed from the SDK in `0.9.0`. See
-[`packages/sdk/CHANGELOG.md`](packages/sdk/CHANGELOG.md) and
-[`packages/cli/CHANGELOG.md`](packages/cli/CHANGELOG.md).
+See [`packages/cli/CHANGELOG.md`](packages/cli/CHANGELOG.md) and
+[`packages/sdk/CHANGELOG.md`](packages/sdk/CHANGELOG.md).
 
 ## Repository layout
 

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { HttpClient } from "../client/http-client";
 import { AgentSdkError } from "../errors/agent-sdk-error";
 
@@ -256,10 +256,159 @@ export function validateRunnerPairingIntentResponse(value: unknown, expected: Ru
   return invalid();
 }
 
+/**
+ * Pairing flow v2 (one terminal code). The runner registers the digest of a short code it shows in its own terminal; the owner
+ * types that code on the page and the server compares digests. The code itself never leaves this process: not in the link, a
+ * QR, a log or a request body. Only its digest is sent, and only on runner-signed routes.
+ */
+export const PAIRING_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export const PAIRING_CODE_PURPOSE = "balchemy.local-agent.pairing-code.v1";
+const PAIRING_CODE = /^[0-9A-HJKMNP-TV-Z]{8}$/;
+const PAIRING_CODE_TTL_MS = 600_000;
+
+/** 8 Crockford base32 symbols (40 bits) from 5 random bytes: every symbol is exactly 5 bits, so no modulo bias. */
+export function createPairingCode(): string {
+  const bytes = randomBytes(5);
+  let value = 0;
+  for (const byte of bytes) value = value * 256 + byte;
+  let code = "";
+  for (let position = 7; position >= 0; position -= 1) code += PAIRING_CODE_ALPHABET[Math.floor(value / 32 ** position) % 32];
+  return code;
+}
+
+/** Spaces and hyphens removed, upper case, O read as 0 and I/L as 1; then exactly 8 alphabet symbols, else undefined. */
+export function normalizePairingCode(input: string): string | undefined {
+  if (typeof input !== "string" || input.length > 32) return undefined;
+  const code = input.replace(/[ -]/g, "").toUpperCase().replace(/O/g, "0").replace(/[IL]/g, "1");
+  return PAIRING_CODE.test(code) ? code : undefined;
+}
+
+/** Display form `XXXX-XXXX`. */
+export function formatPairingCode(code: string): string {
+  const normalized = normalizePairingCode(code);
+  if (!normalized) return invalid();
+  return `${normalized.slice(0, 4)}-${normalized.slice(4)}`;
+}
+
+/** sha256 of the JSON array [purpose, normalized code, runner key, intent], hex. Same formula on the backend and the page. */
+export function pairingCodeDigest(code: string, runnerPublicKey: string, localIntentNonce: string): string {
+  const normalized = normalizePairingCode(code);
+  if (!normalized || !canonicalBase64(runnerPublicKey, 32) || !matches(localIntentNonce, HEX32)) invalid();
+  return createHash("sha256").update(JSON.stringify([PAIRING_CODE_PURPOSE, normalized, runnerPublicKey, localIntentNonce]), "utf8").digest("hex");
+}
+
+export interface RunnerPairingCodeNonce {
+  version: 1;
+  purpose: "balchemy.local-agent.pairing-code-register.v1";
+  audience: string;
+  nonceId: string;
+  runnerPublicKey: string;
+  localIntentNonce: string;
+  pairingCodeDigest: string;
+  nonce: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+export interface RunnerPairingCodeRegistration { state: "registered"; flow: "device_code_v2"; pairingCodeDigest: string; expiresAt: string }
+export interface RunnerPairingIntentV2Nonce {
+  version: 1;
+  purpose: "balchemy.local-agent.runner-intent-read.v2";
+  audience: string;
+  nonceId: string;
+  runnerPublicKey: string;
+  localIntentNonce: string;
+  nonce: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+/** `none.code`: whether a registered code for this link exists on the server now (`missing`: register a new one at once). */
+export type RunnerPairingIntentV2Response = { resource: "none"; code: "live" | "missing" } | RunnerPairingReceipt
+  | { resource: "challenge"; challenge: RunnerPairingChallenge; pairingCodeDigest: string };
+
+const CODE_PATH = "/nest/local-agents/pairing/runner/code";
+const INTENT_V2_PATH = "/nest/local-agents/pairing/runner/v2/intent";
+const CODE_KEYS = ["version", "purpose", "audience", "nonceId", "runnerPublicKey", "localIntentNonce", "pairingCodeDigest", "nonce", "issuedAt", "expiresAt"] as const;
+
+function freshNonceWindow(issuedAt: unknown, expiresAt: unknown, now: number): void {
+  const issued = timestamp(issuedAt);
+  const expires = timestamp(expiresAt);
+  if (issued > now + CLOCK_SKEW_MS || expires <= now || expires <= issued || expires - issued > 60_000) invalid();
+}
+
+export function validateRunnerPairingCodeNonce(value: unknown, expected: RunnerPairingIdentity & { pairingCodeDigest: string }, now = Date.now()): RunnerPairingCodeNonce {
+  const pinned = identity(expected);
+  if (!matches(expected.pairingCodeDigest, HEX32)) invalid();
+  exact(value, CODE_KEYS);
+  if (value.version !== 1 || value.purpose !== "balchemy.local-agent.pairing-code-register.v1"
+    || value.audience !== `${pinned.frontendOrigin}/api${CODE_PATH}` || !matches(value.nonceId, UUID)
+    || value.runnerPublicKey !== pinned.runnerPublicKey || value.localIntentNonce !== pinned.localIntentNonce
+    || value.pairingCodeDigest !== expected.pairingCodeDigest || !matches(value.nonce, HEX32)) invalid();
+  freshNonceWindow(value.issuedAt, value.expiresAt, now);
+  return { ...value } as unknown as RunnerPairingCodeNonce;
+}
+
+/** Narrow code-registration bytes (its own purpose, audience and shape); never a generic signer. */
+export function runnerPairingCodeRegisterMessage(value: RunnerPairingCodeNonce, expected: RunnerPairingIdentity & { pairingCodeDigest: string }, now = Date.now()): string {
+  const nonce = validateRunnerPairingCodeNonce(value, expected, now);
+  return JSON.stringify(CODE_KEYS.map((key) => nonce[key]));
+}
+
+export function validateRunnerPairingIntentV2Nonce(value: unknown, expected: RunnerPairingIdentity, now = Date.now()): RunnerPairingIntentV2Nonce {
+  const pinned = identity(expected);
+  exact(value, INTENT_KEYS);
+  if (value.version !== 1 || value.purpose !== "balchemy.local-agent.runner-intent-read.v2"
+    || value.audience !== `${pinned.frontendOrigin}/api${INTENT_V2_PATH}` || !matches(value.nonceId, UUID)
+    || value.runnerPublicKey !== pinned.runnerPublicKey || value.localIntentNonce !== pinned.localIntentNonce
+    || !matches(value.nonce, HEX32)) invalid();
+  freshNonceWindow(value.issuedAt, value.expiresAt, now);
+  return { ...value } as unknown as RunnerPairingIntentV2Nonce;
+}
+
+/** Narrow v2 intent-read bytes: a different purpose and audience from the v1 intent read, so no v1 proof replays here. */
+export function runnerPairingIntentV2ReadMessage(value: RunnerPairingIntentV2Nonce, expected: RunnerPairingIdentity, now = Date.now()): string {
+  const nonce = validateRunnerPairingIntentV2Nonce(value, expected, now);
+  return JSON.stringify(INTENT_KEYS.map((key) => nonce[key]));
+}
+
+/** The v2 challenge is the exact v1 challenge plus `pairingCodeDigest`, split off before the unchanged v1 validation. */
+export function validateRunnerPairingIntentV2Response(value: unknown, expected: RunnerPairingIdentity & { approvedBindingDigest?: string }, now = Date.now()): RunnerPairingIntentV2Response {
+  const pinned = identity(expected);
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
+  const record = value as Record<string, unknown>;
+  if (record.resource === "none") {
+    exact(value, ["resource", "code"]);
+    const code = record.code;
+    if (code !== "live" && code !== "missing") return invalid();
+    return { resource: "none", code };
+  }
+  if (record.resource === "challenge") {
+    if (!Object.hasOwn(record, "pairingCodeDigest") || !matches(record.pairingCodeDigest, HEX32)) invalid();
+    const { pairingCodeDigest: digest, ...challenge } = record;
+    if (!matches(challenge.challengeId, UUID)) invalid();
+    const checked = validateRunnerPairingResponse(challenge, { ...pinned, challengeId: challenge.challengeId, resource: "challenge" }, now);
+    return { resource: "challenge", challenge: checked as RunnerPairingChallenge, pairingCodeDigest: digest as string };
+  }
+  if (record.resource === "receipt") {
+    const bound = record.binding as Record<string, unknown> | undefined;
+    if (!bound || typeof bound !== "object" || !matches(bound.challengeId, UUID) || !matches(expected.approvedBindingDigest, HEX32)) invalid();
+    return validateRunnerPairingResponse(value, { ...pinned, challengeId: bound.challengeId, resource: "receipt",
+      approvedBindingDigest: expected.approvedBindingDigest }, now) as RunnerPairingReceipt;
+  }
+  return invalid();
+}
+
 export class RunnerPairingClient {
   /** The intent-read signing bytes, reachable without a separate package export. */
   static intentReadMessage(value: RunnerPairingIntentNonce, expected: RunnerPairingIdentity, now = Date.now()): string {
     return runnerPairingIntentReadMessage(value, expected, now);
+  }
+  /** The v2 code-registration signing bytes. */
+  static codeRegisterMessage(value: RunnerPairingCodeNonce, expected: RunnerPairingIdentity & { pairingCodeDigest: string }, now = Date.now()): string {
+    return runnerPairingCodeRegisterMessage(value, expected, now);
+  }
+  /** The v2 intent-read signing bytes. */
+  static intentV2ReadMessage(value: RunnerPairingIntentV2Nonce, expected: RunnerPairingIdentity, now = Date.now()): string {
+    return runnerPairingIntentV2ReadMessage(value, expected, now);
   }
   private readonly http: HttpClient;
   private readonly pinned: RunnerPairingIdentity;
@@ -309,5 +458,41 @@ export class RunnerPairingClient {
     exact(result, ["state", "challengeId", "bindingDigest"]);
     if (result.state !== "accepted" || result.challengeId !== proof.challengeId || result.bindingDigest !== proof.bindingDigest) invalid();
     return { state: "accepted", challengeId: proof.challengeId, bindingDigest: proof.bindingDigest };
+  }
+  /** v2: a single-use nonce to register the digest of the code shown in this terminal (the code itself is never sent). */
+  async requestCodeNonce(pairingCodeDigest: string): Promise<RunnerPairingCodeNonce> {
+    if (!matches(pairingCodeDigest, HEX32)) invalid();
+    const result = await this.http.post<unknown>(`${CODE_PATH}/nonce`, {
+      runnerPublicKey: this.pinned.runnerPublicKey, localIntentNonce: this.pinned.localIntentNonce, pairingCodeDigest,
+    }, { kind: "side_effecting", operation: "local-agent:runner-code-nonce" });
+    return validateRunnerPairingCodeNonce(result, { ...this.pinned, pairingCodeDigest });
+  }
+  /** v2: register the code digest; the answer must echo exactly that digest and a code lifetime of at most 10 minutes. */
+  async registerCode(nonce: RunnerPairingCodeNonce, runnerSignature: string): Promise<RunnerPairingCodeRegistration> {
+    const digest = nonce?.pairingCodeDigest;
+    const checked = validateRunnerPairingCodeNonce(nonce, { ...this.pinned, pairingCodeDigest: digest });
+    if (!canonicalBase64(runnerSignature, 64)) invalid();
+    const result = await this.http.post<unknown>(CODE_PATH, { nonceId: checked.nonceId, runnerSignature },
+      { kind: "side_effecting", operation: "local-agent:runner-code-register" });
+    exact(result, ["state", "flow", "pairingCodeDigest", "expiresAt"]);
+    const now = Date.now();
+    const expires = timestamp(result.expiresAt);
+    if (result.state !== "registered" || result.flow !== "device_code_v2" || result.pairingCodeDigest !== checked.pairingCodeDigest
+      || expires <= now || expires > now + PAIRING_CODE_TTL_MS + CLOCK_SKEW_MS) invalid();
+    return { state: "registered", flow: "device_code_v2", pairingCodeDigest: checked.pairingCodeDigest, expiresAt: result.expiresAt as string };
+  }
+  async requestIntentV2Nonce(): Promise<RunnerPairingIntentV2Nonce> {
+    const result = await this.http.post<unknown>(`${INTENT_V2_PATH}/nonce`, {
+      runnerPublicKey: this.pinned.runnerPublicKey, localIntentNonce: this.pinned.localIntentNonce,
+    }, { kind: "side_effecting", operation: "local-agent:runner-intent-v2-nonce" });
+    return validateRunnerPairingIntentV2Nonce(result, this.pinned);
+  }
+  /** v2 intent read. A receipt is accepted only for the digest pinned during approval, as in the v1 read. */
+  async readIntentV2(nonce: RunnerPairingIntentV2Nonce, runnerSignature: string, approvedBindingDigest?: string): Promise<RunnerPairingIntentV2Response> {
+    const checked = validateRunnerPairingIntentV2Nonce(nonce, this.pinned);
+    if (!canonicalBase64(runnerSignature, 64) || (approvedBindingDigest !== undefined && !matches(approvedBindingDigest, HEX32))) invalid();
+    const result = await this.http.post<unknown>(INTENT_V2_PATH, { nonceId: checked.nonceId, runnerSignature },
+      { kind: "side_effecting", operation: "local-agent:runner-intent-v2-read" });
+    return validateRunnerPairingIntentV2Response(result, { ...this.pinned, approvedBindingDigest });
   }
 }

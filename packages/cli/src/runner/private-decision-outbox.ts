@@ -13,6 +13,7 @@ import { exactKeys, isId, isRecord, isTimestamp } from "./protocol.js";
 import { signRunnerDecisionReportProof } from "./pairing-identity.js";
 import type { RunnerRuntimeActiveLease } from "./runtime-bridge.js";
 import type { PrivateSignalJob } from "./private-signal-job.js";
+import { isPrivateJudgmentVersion } from "./private-judgment.js";
 import { addRunnerAgent } from "./agent-roster.js";
 
 /** Pending reports per agent; when full, the oldest pending report is dropped (recorded as done, never resent). */
@@ -55,7 +56,12 @@ export function privateDecisionReport(job: PrivateSignalJob): Readonly<RunnerDec
   try {
     if (job.kind !== "signal_decision") return undefined;
     let action: RunnerDecisionAction; let holdReason: RunnerDecisionHoldReason | null;
-    if (job.state === "completed" && job.result) { action = job.result.decision.action; holdReason = null; }
+    // Delivery 3a-1: a decision v2 buy whose plan is not resolved (always so in 3a-1: held as judgment_not_executing) is reported as
+    // hold/other, so a watch-only "buy" never reads as a trade in Hub. Its reason, size and plan are never read into the report.
+    // L3: a decision v3 (confirmed readings) is reported the same way (isPrivateJudgmentVersion).
+    if (job.state === "completed" && job.result && isPrivateJudgmentVersion(job.result.decision) && job.result.decision.action === "buy"
+      && job.result.plan?.state !== "resolved") { action = "hold"; holdReason = "other"; }
+    else if (job.state === "completed" && job.result) { action = job.result.decision.action; holdReason = null; }
     else if (job.state === "held" && job.reason) { action = "hold"; holdReason = HOLD_REASONS.has(job.reason) ? job.reason as RunnerDecisionHoldReason : "other"; }
     else if (job.state === "failed" && job.error) { action = "hold"; holdReason = HOLD_REASONS.has(job.error) ? job.error as RunnerDecisionHoldReason : "other"; }
     else return undefined;

@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { HttpClient } from "../client/http-client";
 import { AgentSdkError } from "../errors/agent-sdk-error";
 import { readBoundedResponseText } from "../utils/redaction";
+import { CLOCK_SKEW_MS, HEX, TARGET_KEYS, UUID, base64, matches, positive, sha256, targetPart, timestampWith } from "./runner-proof-transport";
 import { parseRunnerRuntimeState, runnerRuntimeStateTuple, type RunnerRuntimeState, type RunnerRuntimeTarget } from "./runtime-client";
 
 export type RunnerControlTarget = RunnerRuntimeTarget;
@@ -82,19 +82,16 @@ export interface RunnerControlClientConfig extends RunnerControlTarget {
 
 const PATH = "/nest/local-agents/control";
 const PURPOSE = "balchemy.local-agent.control.v1";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const HEX = /^[0-9a-f]{64}$/;
 const CURSOR = /^[0-9a-f]{24}$/;
-const TARGET_KEYS = ["frontendOrigin", "agentId", "bindingDigest", "runnerPublicKey", "instanceId"] as const;
 const COMMAND_KEYS = ["version", "purpose", "commandId", "requestId", "agentId", "bindingDigest", "action", "targetInstanceId", "targetEpoch", "expectedVersion", "beforeState", "issuedAt", "expiresAt"] as const;
 const NONCE_KEYS = ["version", "purpose", "audience", "nonceId", "agentId", "bindingDigest", "runnerPublicKey", "instanceId", "epoch", "action", "bodyDigest", "nonce", "issuedAt", "expiresAt"] as const;
 const ACTIONS = ["pause", "resume_shadow", "disarm", "stop"] as const;
 const UNKNOWN_REASONS = ["receipt_missing", "receipt_conflict", "state_unavailable", "journal_full"] as const;
-const CLOCK_SKEW_MS = 5000;
 
 function invalid(): never {
   throw new AgentSdkError({ code: "invalid_response", message: "Invalid local-agent control protocol", details: { retryable: false } });
 }
+/** Unlike the shared runner-proof-transport `exact`, this one does not require enumerable fields (published control behaviour). */
 function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): asserts value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
   const prototype = Object.getPrototypeOf(value);
@@ -104,19 +101,7 @@ function exact(value: unknown, required: readonly string[], optional: readonly s
     || Reflect.ownKeys(value).some((key) => typeof key !== "string" || (!required.includes(key) && !optional.includes(key)))
     || Object.values(descriptors).some((descriptor) => !("value" in descriptor))) invalid();
 }
-function matches(value: unknown, pattern: RegExp): value is string { return typeof value === "string" && pattern.test(value); }
-function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
-function base64(value: unknown, length: number): value is string {
-  if (typeof value !== "string" || value.length > 128) return false;
-  const bytes = Buffer.from(value, "base64");
-  return bytes.length === length && bytes.toString("base64") === value;
-}
-function timestamp(value: unknown): number {
-  if (typeof value !== "string" || value.length !== 24) invalid();
-  const time = Date.parse(value);
-  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) invalid();
-  return time;
-}
+const timestamp = timestampWith(invalid);
 function clock(value: unknown, now: number): number {
   const server = timestamp(value);
   if (!Number.isFinite(now) || Math.abs(server - now) > CLOCK_SKEW_MS) invalid();
@@ -135,7 +120,7 @@ function target(value: unknown): RunnerControlTarget {
 }
 function state(value: unknown): RunnerControlState { return parseRunnerRuntimeState(value, invalid); }
 function stateTuple(value: RunnerControlState): unknown[] { return runnerRuntimeStateTuple(value); }
-function digest(tuple: unknown[]): string { return createHash("sha256").update(JSON.stringify(tuple), "utf8").digest("hex"); }
+function digest(tuple: unknown[]): string { return sha256(tuple); }
 function commandFields(value: unknown): Omit<RunnerControlCommand, "commandDigest"> {
   exact(value, COMMAND_KEYS);
   const beforeState = state(value.beforeState);
@@ -290,9 +275,6 @@ export function validateRunnerControlPollResponse(value: unknown, expectedTarget
   if (new Set(commands.map((entry) => entry.commandId)).size !== commands.length || new Set(commands.map((entry) => entry.requestId)).size !== commands.length) invalid();
   Object.freeze(recoveries);
   return Object.freeze({ delivery, recoveries, nextRecoveryCursor: value.nextRecoveryCursor, serverTime: value.serverTime, pollIntervalMs: 5000 }) as RunnerControlPollResponse;
-}
-function targetPart(value: RunnerControlTarget): RunnerControlTarget {
-  return Object.fromEntries(TARGET_KEYS.map((key) => [key, value[key]])) as unknown as RunnerControlTarget;
 }
 /** Returns the stored outcome. An UNKNOWN submission may reconcile to an existing
  * terminal receipt; terminal submissions still require identical observations. */

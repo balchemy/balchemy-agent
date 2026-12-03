@@ -21,12 +21,14 @@ import { createHash } from "node:crypto";
 import { isPrivateSubmissionTerminal, type PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import { privateDcaAddUnsettled, type PrivateDcaAdd } from "./private-dca-store.js";
 import type { PrivateExecutionIntent } from "./private-execution-intents.js";
-import { privateExitSnapshotValid, type PrivateExitSnapshot } from "./private-exit-triggers.js";
+import { privateExitSnapshotValid, type PrivateExitSnapshot, type PrivateExitSnapshotWritable } from "./private-exit-triggers.js";
 import { privateExitRebindRefusal, privateExitSnapshotKey, PrivatePositionError, type PrivateExitRebindSkip, type PrivatePosition,
   type PrivatePositionLedger } from "./private-positions.js";
 
+/** `rules_mode_mismatch` (Delivery 3a-1, M9): the confirmed head is an AI judgment revision, or (Delivery 3a-2, T5b) a non-closed
+ * position was opened by AI mode (`origin: "judgment"`) while the head is legacy; a re-bind across modes is refused until it is designed. */
 export const PRIVATE_EXIT_REBIND_ERRORS = ["rules_missing", "rules_not_executable", "rules_changed", "preview_changed", "buy_preparing",
-  "clock_rollback", "state_unavailable"] as const;
+  "clock_rollback", "state_unavailable", "rules_mode_mismatch"] as const;
 export type PrivateExitRebindError = typeof PRIVATE_EXIT_REBIND_ERRORS[number];
 export class PrivateExitRebindRefused extends Error {
   constructor(readonly code: PrivateExitRebindError) { super(`Exit re-bind ${code}`); this.name = "PrivateExitRebindRefused"; }
@@ -34,11 +36,12 @@ export class PrivateExitRebindRefused extends Error {
 function refuse(code: PrivateExitRebindError): never { throw new PrivateExitRebindRefused(code); }
 
 /** The confirmed head's exit binding: null when no compiled, executable revision exists. */
-export interface PrivateExitRebindRules { revisionId: string; rulesDigest: string; exit: PrivateExitSnapshot }
-/** One non-closed position: `current` indexes the preview's distinct `snapshots`; `skip` null means it would be re-bound. */
+export interface PrivateExitRebindRules { revisionId: string; rulesDigest: string; exit: PrivateExitSnapshotWritable }
+/** One non-closed position: `current` indexes the preview's distinct `snapshots` (a position's own snapshot as read: its stop may be null,
+ * Delivery 3a-1); `skip` null means it would be re-bound. `next` is always a writable snapshot (a stop-loss of 1..10000 bps). */
 export interface PrivateExitRebindItem { positionId: string; tokenMint: string; current: number; skip: PrivateExitRebindSkip | null }
 export interface PrivateExitRebindPreview {
-  revisionId: string; rulesDigest: string; next: PrivateExitSnapshot; snapshots: PrivateExitSnapshot[]; items: PrivateExitRebindItem[];
+  revisionId: string; rulesDigest: string; next: PrivateExitSnapshotWritable; snapshots: PrivateExitSnapshot[]; items: PrivateExitRebindItem[];
   previewDigest: string;
 }
 export interface PrivateExitRebindApply { operationId: string; revisionId: string; rulesDigest: string; previewDigest: string }
@@ -54,6 +57,11 @@ export interface PrivateExitRebindOptions {
   readIntents(agentId: string): readonly PrivateExecutionIntent[];
   /** DCA add records; absent when this build does not declare dca.v1 (no adds exist then). */
   readDcaAdds?(agentId: string): readonly PrivateDcaAdd[];
+  /** Delivery 3a-1 (M9): true when the agent's confirmed head is an AI judgment revision; checked first, so preview and apply both refuse
+   * `rules_mode_mismatch` (a throw refuses state_unavailable). Absent: not checked here; a judgment head then still never re-binds, because
+   * the production execution options do not declare `judgment.v1`, so readRules derives no exit binding for it (`rules_missing`). The
+   * Delivery 3a-2 position check (an AI-mode position under a legacy head) does not depend on this reader. */
+  readJudgmentHead?(agentId: string): boolean;
   now?(): number;
 }
 
@@ -107,10 +115,14 @@ export class PrivateExitRebind {
   /** Synchronous: the head, every non-closed position and the mint-level in-flight facts read in one step. */
   #plan(agentId: string): { preview: PrivateExitRebindPreview; rules: PrivateExitRebindRules } {
     const o = this.#options;
+    if (o.readJudgmentHead && this.#read(() => o.readJudgmentHead!(agentId)) !== false) refuse("rules_mode_mismatch");
     const rules = this.#read(() => o.readRules(agentId));
     if (!rules) refuse("rules_missing");
     if (!privateExitSnapshotValid(rules.exit) || !(rules.exit.stopLossBps > 0)) refuse("rules_not_executable");
     const positions = this.#read(() => o.positions.positions(agentId)).filter((item) => item.state !== "closed");
+    // Delivery 3a-2 (M9): a position AI mode opened keeps the exits of the revision that opened it; it is never re-bound onto a legacy head
+    // (the whole re-bind refuses, so the owner is told why instead of seeing it skipped).
+    if (positions.some((item) => item.origin === "judgment")) refuse("rules_mode_mismatch");
     const attempts = this.#read(() => o.readAttempts(agentId));
     const intents = this.#read(() => o.readIntents(agentId));
     const adds = this.#read(() => o.readDcaAdds?.(agentId) ?? []);
@@ -130,7 +142,7 @@ export class PrivateExitRebind {
       const skip = own ?? (selling.has(position.tokenMint) ? "sell_in_flight" : buying.has(position.tokenMint) ? "buy_in_flight" : null);
       return { positionId: position.positionId, tokenMint: position.tokenMint, current, skip };
     });
-    const base = { revisionId: rules.revisionId, rulesDigest: rules.rulesDigest, next: JSON.parse(privateExitSnapshotKey(rules.exit)) as PrivateExitSnapshot, snapshots, items };
+    const base = { revisionId: rules.revisionId, rulesDigest: rules.rulesDigest, next: JSON.parse(privateExitSnapshotKey(rules.exit)) as PrivateExitSnapshotWritable, snapshots, items };
     return { preview: { ...base, previewDigest: privateExitRebindDigest(agentId, base) }, rules };
   }
 }

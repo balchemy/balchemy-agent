@@ -6,8 +6,9 @@ import { parsePrivateSignalCallReservation, privateSignalAdmissionDigest, type P
 import { parsePrivateSignalPlan, type PrivateSignalPlan } from "./private-signal-plan.js";
 import { isId, isTimestamp } from "./protocol.js";
 import { PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS } from "./private-sizing.js";
-import { parsePrivateOuterDecision, privateOuterSignalDigest, type PrivateOuterDecision,
+import { parsePrivateOuterDecision, parseStoredPrivateOuterDecisionV2, parseStoredPrivateOuterDecisionV3, privateOuterSignalDigest, type PrivateOuterDecision,
   type PrivateOuterHoldReason, type PrivateOuterPrefilterBinding, type PrivateOuterEvidenceBinding } from "./private-outer-decision.js";
+import { PRIVATE_JUDGMENT_SIZE_BPS_V2 } from "./private-judgment.js";
 
 export interface PrivateSignalReceiptInput {
   localProfileId: string;
@@ -26,9 +27,14 @@ export interface PrivateSignalStart {
   runtimeVersion: number;
   ruleRevisionId: `brr_${string}`;
   conversationId: string;
-  /** Paired fields distinguish current plan-aware work from immutable legacy records. */
-  planVersion?: 1;
+  /** Paired fields distinguish current plan-aware work from immutable legacy records. Delivery 3a-1: plan v2 (a judgment head) also
+   * binds the owner's spend-cap revision and decision v2; those two exist only with planVersion 2, so every earlier record is unchanged. */
+  planVersion?: 1 | 2 | 3;
   sizingPolicyDigest?: string | null;
+  spendLimitsRevision?: number;
+  /** Agent language layer L3: plan v3 (a compiler 1.7.0 head with confirmed readings) pairs decision v3 and the cap revision, as plan v2 pairs
+   * decision v2. A reader before L3 refuses planVersion 3 (fail closed: the brain store is held, no buy). */
+  decisionVersion?: 2 | 3;
 }
 export interface PrivateSignalResult {
   decision: PrivateOuterDecision;
@@ -81,12 +87,25 @@ export const PRIVATE_SIGNAL_HOLD_REASONS = [
   "strategy_facts_missing", "model_locked", "source_stale", "lease_unavailable", "admission_unavailable",
   "daily_call_limit", "token_cooldown", "legacy_usage_unknown", "clock_rollback", "call_allowance_unavailable", "sizing_policy_changed",
   "model_budget_exhausted",
+  // Delivery 3a-1: the owner's spend caps changed while a judgment signal was being decided (its plan is checked against them).
+  "spend_limits_changed",
   // K4: a launchpad signal whose launchpad this agent is not subscribed to, is not live in the catalog, or whose catalog or
   // subscription could not be read (private-launchpads.ts). Only launchpad jobs carry it.
   "launchpad_unavailable",
+  // Delivery 3 (plan 12.3, 13.3): a judgment head whose kept strategy names a condition the runner has no data for (privateJudgmentUnseen);
+  // the whole strategy holds before any model call.
+  "condition_unseen",
+  // Stage K (plan 12.2): the owner's daily loss stop is reached; the signal holds before any model call (exits keep running).
+  "daily_loss_stop",
+  // Delivery 3b T10 (plan 3.1 O2, M8, budget): the AI positions that need reviews are at what the review budget can check
+  // (review_capacity); position reviews are not running (reviews_unavailable); the rest of today's AI budget is kept for reviews
+  // (review_budget_reserved). Each holds before any model call. Read by every build from the reader release on, whatever its switches
+  // (D-20261202-06); an older reader refuses a stored job with one of them.
+  "review_capacity", "reviews_unavailable", "review_budget_reserved",
 ] as const satisfies readonly (PrivateOuterHoldReason | "model_locked" | "source_stale" | "lease_unavailable" | "admission_unavailable"
   | "daily_call_limit" | "token_cooldown" | "legacy_usage_unknown" | "clock_rollback" | "call_allowance_unavailable" | "sizing_policy_changed"
-  | "model_budget_exhausted" | "launchpad_unavailable")[];
+  | "model_budget_exhausted" | "spend_limits_changed" | "launchpad_unavailable" | "daily_loss_stop"
+  | "review_capacity" | "reviews_unavailable" | "review_budget_reserved")[];
 export type PrivateSignalHoldReason = typeof PRIVATE_SIGNAL_HOLD_REASONS[number];
 export type PrivateSignalFailure = "provider_unavailable" | "research_unavailable" | "invalid_result";
 export type PrivateSignalJobState = "received" | "running" | "completed" | "held" | "failed" | "cancelled" | "interrupted";
@@ -160,26 +179,63 @@ export function privateSignalReceiptDigest(input: PrivateSignalReceiptInput): st
   return createHash("sha256").update(JSON.stringify(["balchemy.private-signal-receipt.v1", parsePrivateSignalReceipt(input)])).digest("hex");
 }
 export function parsePrivateSignalStart(value: unknown): PrivateSignalStart {
-  exact(value, ["modelRevision", "runtimeVersion", "ruleRevisionId", "conversationId"], ["planVersion", "sizingPolicyDigest"]);
+  exact(value, ["modelRevision", "runtimeVersion", "ruleRevisionId", "conversationId"], ["planVersion", "sizingPolicyDigest",
+    "spendLimitsRevision", "decisionVersion"]);
   if (Object.hasOwn(value, "planVersion") || Object.hasOwn(value, "sizingPolicyDigest")) {
-    if (value.planVersion !== 1 || !Object.hasOwn(value, "sizingPolicyDigest")
+    if ((value.planVersion !== 1 && value.planVersion !== 2 && value.planVersion !== 3) || !Object.hasOwn(value, "sizingPolicyDigest")
       || (value.sizingPolicyDigest !== null && (typeof value.sizingPolicyDigest !== "string" || !HASH.test(value.sizingPolicyDigest)))) invalid();
   }
+  // Plan v2 pairs the cap revision and decision v2 with it, plan v3 (L3) the cap revision and decision v3; neither exists without them.
+  if (value.planVersion === 2 || value.planVersion === 3 ? value.decisionVersion !== value.planVersion || typeof value.spendLimitsRevision !== "number"
+    || !Number.isSafeInteger(value.spendLimitsRevision) || value.spendLimitsRevision < 0
+    : Object.hasOwn(value, "spendLimitsRevision") || Object.hasOwn(value, "decisionVersion")) invalid();
   if (!positive(value.modelRevision) || !positive(value.runtimeVersion) || !isId(value.conversationId)
     || typeof value.ruleRevisionId !== "string" || !REVISION.test(value.ruleRevisionId)) invalid();
   return freeze({ modelRevision: value.modelRevision, runtimeVersion: value.runtimeVersion,
     ruleRevisionId: value.ruleRevisionId as `brr_${string}`, conversationId: value.conversationId,
-    ...(value.planVersion === 1 ? { planVersion: 1 as const, sizingPolicyDigest: value.sizingPolicyDigest as string | null } : {}) });
+    ...(value.planVersion === 1 ? { planVersion: 1 as const, sizingPolicyDigest: value.sizingPolicyDigest as string | null } : {}),
+    ...(value.planVersion === 2 ? { planVersion: 2 as const, sizingPolicyDigest: value.sizingPolicyDigest as string | null,
+      spendLimitsRevision: value.spendLimitsRevision as number, decisionVersion: 2 as const } : {}),
+    ...(value.planVersion === 3 ? { planVersion: 3 as const, sizingPolicyDigest: value.sizingPolicyDigest as string | null,
+      spendLimitsRevision: value.spendLimitsRevision as number, decisionVersion: 3 as const } : {}) });
 }
 export function parsePrivateSignalResult(value: unknown, receipt: PrivateSignalReceiptInput, start: PrivateSignalStart): PrivateSignalResult {
   receipt = parsePrivateSignalReceipt(receipt); start = parsePrivateSignalStart(start);
-  exact(value, ["decision", "admission"], ["plan", "assessment"]); exact(value.decision, ["action", "refId"]);
+  exact(value, ["decision", "admission"], ["plan", "assessment"]);
   const refId = `asset:${receipt.signal.chain}:${receipt.signal.assetId}`;
   let decision: PrivateOuterDecision;
-  try { decision = parsePrivateOuterDecision(JSON.stringify(value.decision), refId); } catch { return invalid(); }
+  if (start.planVersion === 2) {
+    // Decision v2 (M5/B3 read tolerance, shipped with the switch off): re-parsed by serializing exactly its grammar fields. Audit F3: the
+    // stored reason and size quote are read verbatim with the fixed stored-text predicate, never compared with today's sanitiser, so a
+    // record an older or newer sanitiser wrote still reads. v2 has never shipped enabled, so every stored buy carries sizeQuote. Delivery 3a-2:
+    // the offered sizes are PRIVATE_JUDGMENT_SIZE_BPS_V2, a superset of the 3a-1 list, so a 3a-1 record still reads.
+    exact(value.decision, ["version", "action", "refId", "reason"], ["sizeBps", "sizeQuote"]);
+    const stored = value.decision;
+    if (stored.version !== 2 || Object.hasOwn(stored, "sizeBps") !== Object.hasOwn(stored, "sizeQuote")) invalid();
+    try {
+      decision = parseStoredPrivateOuterDecisionV2(JSON.stringify({ action: stored.action, refId: stored.refId,
+        ...(Object.hasOwn(stored, "sizeBps") ? { sizeBps: stored.sizeBps, sizeQuote: stored.sizeQuote } : {}), reason: stored.reason }),
+      refId, PRIVATE_JUDGMENT_SIZE_BPS_V2);
+    } catch { return invalid(); }
+    if (decision.reason !== stored.reason || (decision.sizeQuote ?? null) !== (stored.sizeQuote ?? null)) invalid();
+  } else if (start.planVersion === 3) {
+    // L3 decision v3: re-parsed by serializing exactly its grammar fields; the reason is read verbatim with the stored-text predicate (audit
+    // F3) and the cited rule id by its shape (the plan v3 beside it records the size code resolved from the revision's readings).
+    exact(value.decision, ["version", "action", "refId", "reason"], ["sizeRuleId"]);
+    const stored = value.decision;
+    if (stored.version !== 3 || (stored.action === "buy") !== Object.hasOwn(stored, "sizeRuleId")) invalid();
+    try {
+      decision = parseStoredPrivateOuterDecisionV3(JSON.stringify({ action: stored.action, refId: stored.refId,
+        ...(Object.hasOwn(stored, "sizeRuleId") ? { sizeRuleId: stored.sizeRuleId } : {}), reason: stored.reason }), refId);
+    } catch { return invalid(); }
+    if (decision.reason !== stored.reason || (decision.sizeRuleId ?? null) !== (stored.sizeRuleId ?? null)) invalid();
+  } else {
+    exact(value.decision, ["action", "refId"]);
+    try { decision = parsePrivateOuterDecision(JSON.stringify(value.decision), refId); } catch { return invalid(); }
+  }
   const admission = parsePrivateSignalAdmission(value.admission, receipt, start);
-  if ((start.planVersion === 1) !== Object.hasOwn(value, "plan")) invalid();
-  const plan = start.planVersion === 1 ? parsePrivateSignalPlan(value.plan,
+  if ((start.planVersion !== undefined) !== Object.hasOwn(value, "plan")) invalid();
+  const plan = start.planVersion !== undefined ? parsePrivateSignalPlan(value.plan,
     { receipt, start, decision, admission, jobId: privateSignalJobId(receipt) }) : undefined;
   // Legacy results carry no assessment; one exists only beside a resolved plan.
   if (Object.hasOwn(value, "assessment") && plan?.state !== "resolved") invalid();

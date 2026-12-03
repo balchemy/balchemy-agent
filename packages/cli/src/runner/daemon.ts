@@ -1,13 +1,20 @@
-import { RunnerRpcAccessClient, type RunnerBrainObservation, type RunnerKeystoreObservation } from "@balchemyai/agent-sdk";
+import { RunnerRpcAccessClient, RunnerRpcGatewayAccessClient, type RunnerBrainObservation, type RunnerGuardrailsLimits,
+  type RunnerKeystoreObservation } from "@balchemyai/agent-sdk";
 import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExecutionBinding } from "@balchemyai/agent-rules";
-import { PRIVATE_DCA_ENABLED, PRIVATE_RULE_EXECUTION_OPTIONS, privateBuildEntryRefusal, privateHeldMints, privateStatedMaxPositions,
-  type PrivateMaxPositions } from "./private-typed-rules.js";
+import { PRIVATE_DCA_ENABLED, privateBuildEntryRefusal, privateBuildEntryRulesApply, privateHeldMints,
+  privateResearchEntryCreator, privateResearchTokenFactsWanted, privateRuleExecutionOptions, privateSignEntryAgeRefusal, privateSignEntryCurveRefusal,
+  privateStatedMaxPositions, type PrivateMaxPositions } from "./private-typed-rules.js";
+import type { PrivateResearchTokenFacts } from "./private-research-evidence.js";
 import { readPrivateHolderShares } from "./private-holder-share.js";
+import { privateRuleApproval } from "./private-rule-commands.js";
+import { readPrivateEntryCreator, readPrivateEntryCurve, readPrivateTokenFacts } from "./private-token-facts-read.js";
+import type { PrivateEntryCreatorFact, PrivateEntryFactRecord } from "./private-token-facts.js";
 import { PrivateLaunchpadError, PrivateLaunchpads, privateLaunchpadView } from "./private-launchpads.js";
 import { parsePrivateLaunchpadRequest, privateLaunchpadFailure, privateLaunchpadSuccess, PRIVATE_LAUNCHPAD_TIMEOUT_MS,
   type PrivateLaunchpadResponse } from "./private-launchpad-protocol.js";
 import type { PrivateSignalJob } from "./private-signal-job.js";
-import { privateSetupContext, privateSetupRpc, readPrivateSetupFacts } from "./private-setup-context.js";
+import { privateSetupContext, privateSetupRpcFromStatus, readPrivateSetupFacts } from "./private-setup-context.js";
+import { firstSetupOpen } from "./setup-steps.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
@@ -24,7 +31,8 @@ import { PrivateBrainService } from "./private-brain-service.js";
 import { parsePrivateBrainRequest, privateBrainFailure, type PrivateBrainResponse } from "./private-brain-protocol.js";
 import { queryPrivateResearchReceipt } from "./private-research.js";
 import { PrivateAssessmentPacer, queryPrivateAssessmentReceipt } from "./private-assessment.js";
-import { PrivateRuleService } from "./private-rule-service.js";
+import { checkConversationRuleDraft, PrivateRuleService } from "./private-rule-service.js";
+import { privateRuleStopLossStated } from "./private-rule-store.js";
 import { parsePrivateRuleRequest, privateRuleFailure, privateRuleSuccess, type PrivateRuleResponse } from "./private-rule-protocol.js";
 import { PrivateIntentService } from "./private-intent-service.js";
 import { parsePrivateIntentRequest, privateIntentFailure, type PrivateIntentResponse } from "./private-intent-protocol.js";
@@ -37,28 +45,43 @@ import { parsePrivateSizingRequest, privateSizingFailure, privateSizingSuccess, 
 import { PrivateTradingKeystore } from "./private-trading-keystore.js";
 import { parsePrivateTradingWalletRequest, privateTradingWalletFailure, TRADING_WALLET_UNLOCK_TIMEOUT_MS,
   type PrivateTradingWalletResponse } from "./private-trading-keystore-protocol.js";
-import { readPairingAdoption, readPairingOwnerApprovalIdentity, readPairingWallet, signRunnerRpcAccessProof } from "./pairing-identity.js";
+import { openRunnerRpcGatewayRequestSigner, readPairingAdoption, readPairingOwnerApprovalIdentity, readPairingWallet, signRunnerRpcAccessProof,
+  signRunnerRpcGatewayProof, type PairingOwnerApprovalIdentity } from "./pairing-identity.js";
 import { PrivateTradingBindings } from "./private-trading-binding.js";
 import { parsePrivateTradingBindingRequest, privateTradingBindingFailure, TRADING_BINDING_TIMEOUT_MS,
   type PrivateTradingBindingResponse } from "./private-trading-binding-protocol.js";
-import { PrivateSolanaRpcSettings, PrivateSolanaRpcSettingsError, type PrivateEffectiveRpcStatus } from "./private-solana-rpc-settings.js";
+import { PrivateSolanaRpcSettings, PrivateSolanaRpcSettingsError } from "./private-solana-rpc-settings.js";
 import { parsePrivateSolanaRpcRequest, privateSolanaRpcFailure, privateSolanaRpcSuccess, PRIVATE_SOLANA_RPC_CHANNEL_ERRORS,
   type PrivateSolanaRpcChannelError, type PrivateSolanaRpcResponse } from "./private-solana-rpc-protocol.js";
 import { PrivateSolanaRpc } from "./private-solana-rpc.js";
-import { PrivateDualSolanaRpc, PRIVATE_POSITION_OPENING_READ_CLASS, type PrivateDualSolanaSource, type PrivateRpcReadClass,
-  type PrivateSolanaReader } from "./private-solana-rpc-sources.js";
+import { PRIVATE_EXIT_WITNESS_DECIDES, PRIVATE_POSITION_OPENING_READ_CLASS, type PrivateRpcReadClass, type PrivateSolanaReader } from "./private-solana-rpc-sources.js";
 import { PrivateBalchemyRpcAccess, type PrivateBalchemyRpcAccessOptions } from "./private-balchemy-rpc.js";
-import { PrivateSpendLedger } from "./private-spend-ledger.js";
+import { PrivateBalchemyGatewayAccess, PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED, PRIVATE_BALCHEMY_RPC_GATEWAY_ORIGIN,
+  type PrivateBalchemyGatewayAccessOptions } from "./private-balchemy-gateway.js";
+import { PrivateSolanaWitnessRpc, type PrivateSolanaWitnessRpcOptions } from "./private-solana-rpc-witness.js";
+import { PrivateVerifiedAccounts } from "./private-solana-verified-accounts.js";
+import { privateRpcRouting, privateRpcSealCovers, privateRpcSealProbe } from "./private-rpc-routing.js";
+import { PrivateSpendLedger, privateSpendKernelNext, type PrivateSpendGuardrailsState, type PrivateSpendUsageHoldings } from "./private-spend-ledger.js";
+import { PRIVATE_KERNEL_LIMIT_KEYS, PRIVATE_KERNEL_LIMITS_ENABLED, PrivateKernelDayLossStore, privateKernelEntryRefusal, privateKernelHold,
+  privateKernelLimitsSetting, type PrivateKernelLimitKey, type PrivateKernelReaders } from "./private-kernel-limits.js";
+import { privateProceedsEventClass, privateProceedsHandoutClass, privateProceedsReadClass, type PrivateProceedsClass, type PrivateUsageLatch } from "./private-guardrail-usage.js";
 import { PrivateSubmissionJournal } from "./private-submission-journal.js";
 import { privateBuyAwaitingPosition, PrivateSubmissions, type PrivateSubmissionCloseOut } from "./private-submission.js";
 import { parsePrivateSubmissionRequest, privateSubmissionFailure, privateSubmissionSuccess, privateTradeClosePhrase, PRIVATE_TRADE_CLOSE_TIMEOUT_MS,
   type PrivateSubmissionResponse } from "./private-submission-protocol.js";
-import { privateSubmissionArmingCounts, privateSubmissionKeptReservations } from "./private-submission-journal.js";
+import { isPrivateSubmissionTerminal, privateSubmissionArmingCounts, privateSubmissionKeptReservations } from "./private-submission-journal.js";
 import { PrivateSpendCapProposals } from "./private-spend-cap-proposals.js";
 import { PrivateArming, privateArmingSubmissionCounts, privateDisarmForOwnerChange } from "./private-arming.js";
 import { parsePrivateKeepAwakeRequest, PrivateKeepAwake, PRIVATE_KEEP_AWAKE_POLL_MS, privateKeepAwakeReply, type PrivateKeepAwakeOptions,
   type PrivateKeepAwakeResponse } from "./private-keep-awake.js";
-import { PrivateOwnerApprovals, privateOwnerApprovalTransport } from "./private-owner-approvals.js";
+import { PrivateOwnerApprovals, privateGuardrailsTransport, privateOwnerApprovalTransport, type PrivateGuardrailsTransport } from "./private-owner-approvals.js";
+import { PRIVATE_GUARDRAILS_ENABLED, PrivateGuardrails, privateGuardrailsRequestRaises, privateGuardrailsTightenRaises } from "./private-guardrails.js";
+import { privateCappedExit, privateEffectiveExit, privateStopLossSource, type PrivateGuardrailsEntryState, type PrivateGuardrailStop,
+  type PrivateStopLossSource } from "./private-effective-plan.js";
+import { parsePrivateGuardrailsRequest, privateGuardrailsEffective, privateGuardrailsFailure, privateGuardrailsSuccess, privateGuardrailsTighter, PRIVATE_GUARDRAILS_CHANNEL_ERRORS, PRIVATE_GUARDRAILS_PREVIEW_MAX,
+  PRIVATE_GUARDRAILS_PREVIEW_MAX_AGE_MS, PRIVATE_GUARDRAILS_UNACCOUNTED_MAX, type PrivateGuardrailsChannelError, type PrivateGuardrailsStatusUsage,
+  type PrivateGuardrailsStopPreviewItem, type PrivateGuardrailsRequest, type PrivateGuardrailsResponse,
+  type PrivateGuardrailsSealed, type PrivateGuardrailsServerCheck } from "./private-guardrails-protocol.js";
 import { PrivateAutoBind } from "./private-auto-bind.js";
 import { PrivateCeilingWorker, privateCeilingReadTransport, type PrivateCeilingReadTransport } from "./private-first-enable-ceiling.js";
 import { parsePrivateSetupRequest, privateSetupFailure, privateSetupSuccess, type PrivateSetupResponse } from "./private-setup-protocol.js";
@@ -66,32 +89,41 @@ import { parsePrivateArmingRequest, privateArmingFailure, privateArmingSuccess, 
 import { PrivateChangeHolds, privateRpcSetRefusal, type PrivateChangeEntries, type PrivateChangeHold } from "./private-change-entries.js";
 import type { RunnerKernelLock } from "./kernel-lock.js";
 import { buildPrivateExecutionCandidate, type PrivateExecutionBuildOutcome } from "./private-execution-build.js";
-import { PRIVATE_EXECUTION_CAPABILITIES, privateExecutionLiveFacts, type PrivateExecutionCapabilities, type PrivateExecutionLiveFacts } from "./private-execution-gate.js";
+import { PRIVATE_EXECUTION_CAPABILITIES, privateDaemonCapabilitySeam, privateExecutionLiveFacts, type PrivateExecutionCapabilities,
+  type PrivateExecutionLiveFacts } from "./private-execution-gate.js";
 import { PrivateExecutionIntents, PrivateExecutionWorker } from "./private-execution-intents.js";
 import { buildPrivateExitCandidate, type PrivateExitBuildOutcome } from "./private-exit-build.js";
 import { PrivateExitWorker, queryPrivateSellAssessment, type PrivateExitDcaHooks } from "./private-exit-worker.js";
-import { PrivateDcaStore } from "./private-dca-store.js";
+import { PrivateDcaStore, privateDcaAddUnsettled } from "./private-dca-store.js";
+import { PRIVATE_JUDGMENT_CAPABILITIES, privateJudgmentArmed, privateJudgmentReadingsOn, privateJudgmentRevision, privateJudgmentSwitchRefusal,
+  type PrivateJudgmentCapabilities } from "./private-judgment.js";
 import { PrivateDcaWorker, type PrivateDcaRules } from "./private-dca-worker.js";
 import { buildPrivateDcaCandidate } from "./private-dca-build.js";
-import { PrivatePositionLedger } from "./private-positions.js";
+import { PrivatePositionLedger, type PrivatePositionSettledEvent } from "./private-positions.js";
 import { PrivatePositionRecovery } from "./private-position-recovery.js";
+import { PrivatePositionReviewer, privatePositionReviewsOn, privateReviewFacts } from "./private-position-review.js";
 import { PrivateExitRebind, PrivateExitRebindRefused, type PrivateExitRebindRules } from "./private-exit-rebind.js";
 import { parsePrivateExitRebindRequest, privateExitRebindFailure, privateExitRebindSuccess,
   type PrivateExitRebindResponse } from "./private-exit-rebind-protocol.js";
 import { readPrivatePositionsWithoutExits } from "./private-position-exits-off.js";
 import { parsePrivatePositionRequest, privatePositionFailure, privatePositionSuccess, PRIVATE_POSITION_PROOF_TIMEOUT_MS,
   type PrivatePositionResponse } from "./private-position-protocol.js";
-import { autonomyRaise, budgetRaise, capsRaise, classifySocketFrame, launchpadRaise, priceRaise, PRIVATE_SOCKET_PROOF_ENFORCED, ruleConfirmRaise,
-  sizingRaise, socketProofEntry, type PrivateAuthorityField, type PrivateSocketProofError, type SocketProofChannel } from "./private-socket-proof.js";
+import { autonomyRaise, budgetRaise, capsRaise, classifySocketFrame, kernelCapRaise, launchpadRaise, priceRaise,
+  PRIVATE_SOCKET_PROOF_ENFORCED, ruleConfirmRaise, sizingRaise, socketProofEntry, type PrivateAuthoritySealField, type PrivateSocketProofError,
+  type SocketProofChannel } from "./private-socket-proof.js";
 import { PrivateOwnerPins } from "./private-owner-pin.js";
-import { parsePrivateAuthorityCurrent, PrivateAuthoritySeals, privateAuthorityView, privateAuthorityViewDigest, privateLaunchpadsWithinProven,
-  type PrivateAuthorityCheck, type PrivateAuthorityCurrent } from "./private-authority-seal.js";
+import { parsePrivateAuthorityCurrent, PrivateAuthoritySeals, privateAuthorityView, privateAuthorityViewDigest, privateGuardrailsSameRecord,
+  privateLaunchpadsWithinProven, type PrivateAuthorityCheck, type PrivateAuthorityCurrent } from "./private-authority-seal.js";
 import { parsePrivateOwnerPinRequest, privateOwnerPinFailure, privateOwnerPinSuccess, PRIVATE_OWNER_PIN_CHANNEL_ERRORS,
   type PrivateOwnerPinChannelError, type PrivateOwnerPinRequest, type PrivateOwnerPinResponse } from "./private-owner-pin-protocol.js";
 import type { TradingWalletStatus } from "./private-trading-keystore-protocol.js";
 import type { PrivateBuyAmountPolicy } from "./private-sizing.js";
 import type { PrivateModelBudgetStatus } from "./private-model-budget.js";
 import type { PrivateAutonomyStatus } from "./private-autonomy.js";
+// The telemetry switch module imports nothing; the sender and the crash record (SDK, node:http) are loaded by a dynamic import below,
+// and only when the switch is on, so every path that merely imports this file (runner status, doctor) loads none of them.
+import { TELEMETRY_DIRECTORY_NAME, telemetryActive } from "../telemetry/telemetry-switch.js";
+import type { TelemetrySender, TelemetrySenderOptions } from "../telemetry/telemetry-sender.js";
 
 export const SOCKET_FILE = "control.sock";
 /** How often the Balchemy-provided RPC grants are checked for a first fetch or a refresh (each request is itself spaced). */
@@ -122,6 +154,10 @@ interface SocketProofFrame {
 }
 /** `gated`: the gate ran (enforced, or a proof field was present); `proven`: the trading-wallet passphrase was verified for this frame. */
 interface SocketProofPass { gated: boolean; proven: boolean }
+/** A2: a guardrails request that became raising after its recovery read (a newer, tighter record is sealed now) and carried no proof. */
+class PrivateGuardrailsSocketRefusal extends Error {
+  constructor(readonly code: "proof_required" | "authority_unsealed") { super(`Guardrails ${code}`); this.name = "PrivateGuardrailsSocketRefusal"; }
+}
 /** A copy of a parsed frame without its socket-proof field: each service re-parses its input, and the passphrase never reaches a store. */
 function withoutProof(frame: object, field: "passphrase" | "walletPassphrase"): Record<string, unknown> {
   const { [field]: _proof, ...rest } = frame as Record<string, unknown>;
@@ -162,7 +198,12 @@ export async function startRunnerDaemon(options: {
    * its own `fetchGrant` (and pin table) or nothing. Absent, no grant is ever requested, so an in-process test daemon never calls a
    * Hub fixture's rpc-access route, and agents without their own RPC have none. */
   balchemyRpc?: { enabled: true } | (Pick<PrivateBalchemyRpcAccessOptions, "fetchGrant" | "hosts" | "now">
-    & Partial<Pick<PrivateBalchemyRpcAccessOptions, "readGenesisHash">>);
+    & Partial<Pick<PrivateBalchemyRpcAccessOptions, "readGenesisHash">>)
+    /** A4a test-only seam: grant version 2 (the gateway with the witness, PLAN-A4A §4.1) even while PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED is
+     * off, with the test's own grant fetch (and loopback gateway endpoint, witness hosts and clock). It can only switch version 2 on;
+     * host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
+    | { gateway: Pick<PrivateBalchemyGatewayAccessOptions, "fetchGrant"> & Partial<Pick<PrivateBalchemyGatewayAccessOptions, "readGenesisHash" | "now" | "endpoint">>
+      & { witness?: PrivateSolanaWitnessRpcOptions } };
   /** K2 one-visit setup (owner decisions of 19 Nov 2026): the automatic trading-wallet link after pairing and the spend-ceiling
    * worker. The host enables them (host.ts); a test passes its own proposal-read transport (and clocks) or nothing. Absent, neither
    * worker exists, so an in-process test daemon never binds or reads a proposal by itself, and `private_setup` answers
@@ -172,10 +213,37 @@ export async function startRunnerDaemon(options: {
    * redundant; it can only switch the requirement on, never off. Production callers (host.ts) never pass it, and nothing at runtime (no
    * env var, file or IPC) can set it. */
   enforceSocketProof?: true;
+  /** A2 guardrails test-only seam (plan A2 section 3): turns PRIVATE_GUARDRAILS_ENABLED on for this daemon, with the test's own guardrails
+   * transport (and clocks). It can only switch the guardrails on; host.ts never passes it, and nothing at runtime (no env var, file or IPC)
+   * can set it. */
+  guardrails?: { transport: PrivateGuardrailsTransport; monotonicNow?: () => number; sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void> };
+  /** OBS1 T4 test-only seams of the CLI telemetry sender (transport, clock, schedule, `enabled`). host.ts never passes it: the shipped
+   * switch (PRIVATE_CLI_TELEMETRY_ENABLED) is off, and then the daemon neither reads nor writes a telemetry file and makes no telemetry
+   * request. The origin and the state directory are never seams: they come from the paired lease and from the runner directory.
+   * `crashRecord: false` keeps a spec from registering the process-level crash monitor. */
+  telemetry?: Omit<TelemetrySenderOptions, "rpcCounters" | "origin" | "resolveOrigin" | "homeDir" | "stateDirectory"> & { crashRecord?: false };
+  /** Delivery 3a-1 AI judgment test-only seam (private-judgment.ts): `entries` lets a judgment rule revision be proposed and confirmed and
+   * decides its signals with decision v2 (always a held, non-executing plan). host.ts never passes it, and nothing at runtime (no env var,
+   * file or IPC) can set it; absent, this daemon runs under PRIVATE_JUDGMENT_CAPABILITIES (both off). */
+  judgment?: PrivateJudgmentCapabilities;
+  /** D-20261202-04 test-only seam: turns PRIVATE_KERNEL_LIMITS_ENABLED on for this daemon (a `limits_set` may then set a kernel limit amount).
+   * host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
+  kernelLimits?: true;
 }): Promise<RunnerDaemonHandle> {
   requireUnixPlatform();
   const instanceId = options.instanceId ?? randomUUID();
   if (!isId(instanceId)) throw new RunnerDaemonError("socket_unavailable");
+  const judgment: Readonly<PrivateJudgmentCapabilities> = options.judgment
+    ? Object.freeze({ entries: options.judgment.entries === true, execution: options.judgment.execution === true,
+      // Agent language layer L3: the readings seam is carried only when a test set it (absent: off, the production bytes of this object).
+      ...(options.judgment.readings === true ? { readings: true } : {}),
+      // Delivery 3b T10 (D-20261202-08): the model-exits seam likewise (absent: off). It reaches the exit worker's propose() and constructs
+      // the position reviewer; nothing that reads or finishes a recorded AI sell depends on it (D-20261202-06).
+      ...(options.judgment.modelExits === true ? { modelExits: true } : {}) }) : PRIVATE_JUDGMENT_CAPABILITIES;
+  const reviewsOn = privatePositionReviewsOn(judgment);
+  // The test-only seam, spread into each service's options only when a test set one (absent in production). Review A F-8: its
+  // `judgmentExecution` is the judgment execution switch itself (a seam that disagrees refuses to start, before any store is opened).
+  const capabilitySeam = privateDaemonCapabilitySeam(options.capabilities, judgment.execution === true);
   const store = new RunnerStateStore(options);
   const socketPath = path.join(store.directory, SOCKET_FILE);
   if (Buffer.byteLength(socketPath) > 100) {
@@ -211,15 +279,21 @@ export async function startRunnerDaemon(options: {
   // rollback build (false) no position ledger or exit worker is ever constructed and the submission service is built without
   // positions/retain.
   const exitsAvailable = (options.capabilities ?? PRIVATE_EXECUTION_CAPABILITIES).exits === true;
-  // The test-only seam, spread into each service's options only when a test set it (absent in production).
-  const capabilitySeam = options.capabilities ? { capabilities: options.capabilities } : {};
+  /** Delivery 3a-2 (T5b): the options of every executing path (arming, DCA adds, the exit re-bind, the live entry facts, the setup guide's
+   * approval flag and the authority watermark's approval mode), from the judgment execution seam. Production (no seam, the switch off)
+   * equals PRIVATE_RULE_LIVE_EXECUTION_OPTIONS (private-typed-rules.ts), so a judgment head is never armed or executed there. */
+  const liveOptions = privateRuleExecutionOptions(judgment.execution === true);
   let positionLedger: PrivatePositionLedger | undefined;
   let exitWorker: PrivateExitWorker | undefined;
+  /** Delivery 3b T10: constructed only while model exits are on (reviewsOn). */
+  let positionReviewer: PrivatePositionReviewer | undefined;
   let exitStarted = false;
   let positionRecovery: PrivatePositionRecovery | undefined;
   // K1b DCA: constructed only when this build declares dca.v1 (PRIVATE_DCA_ENABLED) and exits are available.
   let dcaStore: PrivateDcaStore | undefined;
   let dcaWorker: PrivateDcaWorker | undefined;
+  // Stage K (D-20261202-02): the daily loss stop's day record, constructed on the first buy-side read of an agent whose limits carry dailyLoss.
+  let kernelDayLossStore: PrivateKernelDayLossStore | undefined;
   // P3-2: per-agent owner-config guard shared by arming and every rules/RPC/sizing/limits change. `busy` counts changes in
   // flight; `generation` moves when each starts and ends, so an arm that overlapped any change refuses.
   const configGuards = new Map<string, { busy: number; generation: number }>();
@@ -253,8 +327,13 @@ export async function startRunnerDaemon(options: {
   };
   // Owner decision of 17 Nov 2026: users are never asked for an RPC. Balchemy provides two providers; each agent's grant is fetched
   // once its live lease exists, held in memory only and pinned to the runner's own host table (private-balchemy-rpc.ts).
+  // A4a (PLAN-A4A §4.1): with PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED (shipped off) or the daemon's own test seam, grant version 2 instead:
+  // one gateway token per agent (private-balchemy-gateway.ts), the witness (public Solana nodes asked from this computer, one per daemon)
+  // and the verified lookup-table and mint cache (memory only, D3). Off, none of these exists: no v2 grant and no witness egress.
+  const gatewaySeam = options.balchemyRpc && "gateway" in options.balchemyRpc ? options.balchemyRpc.gateway : undefined;
+  const gatewayMode = PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED || gatewaySeam !== undefined;
   const balchemyRpcSeam = options.balchemyRpc && "fetchGrant" in options.balchemyRpc ? options.balchemyRpc : undefined;
-  const balchemyRpc = new PrivateBalchemyRpcAccess({ agentIds: store.agentIds() ?? [], readLease: (agentId) => runtimeBridge.activeLease(agentId),
+  const providerAccess = (): PrivateBalchemyRpcAccess => new PrivateBalchemyRpcAccess({ agentIds: store.agentIds() ?? [], readLease: (agentId) => runtimeBridge.activeLease(agentId),
     ...(balchemyRpcSeam?.hosts ? { hosts: balchemyRpcSeam.hosts } : {}), ...(balchemyRpcSeam?.now ? { now: balchemyRpcSeam.now } : {}),
     // Audit L7: each new source URL must answer Solana mainnet-beta's genesis hash before its grant is adopted.
     readGenesisHash: balchemyRpcSeam?.readGenesisHash ?? ((source, signal) => new PrivateSolanaRpc({ endpoint: source.url, headers: source.headers }).getGenesisHash(signal)),
@@ -268,38 +347,63 @@ export async function startRunnerDaemon(options: {
         return signRunnerRpcAccessProof({ directory: store.directory, localProfileId: options.ownerId, agentId },
           { instanceId: lease.instanceId, epoch: expected.epoch, nonce });
       } }).grant(lease.epoch, signal) });
-  /** The RPC an agent executes on (the one place that decides it): an owner endpoint of the owner class keeps today's single
-   * source; otherwise a held, pinned Balchemy grant (two providers) is `balchemy_provided`; otherwise the owner's public endpoint
-   * (shadow only) or none. Display-safe: hosts or provider names only. */
-  const effectiveRpc = (agentId: string): PrivateEffectiveRpcStatus => {
-    const own = solanaRpc().status(agentId).endpoint;
-    if (own?.class === "owner_configured") return { agentId, endpoint: own };
-    const grant = balchemyRpc.grant(agentId);
-    if (grant) return { agentId, endpoint: { class: "balchemy_provided", host: `balchemy:${grant.sources[0].provider}:${grant.sources[1].provider}`, revision: 0 } };
-    return { agentId, endpoint: own };
+  const gatewayRpc = (): { access: PrivateBalchemyGatewayAccess; witness: PrivateSolanaWitnessRpc; verifiedAccounts: PrivateVerifiedAccounts } => {
+    const witness = new PrivateSolanaWitnessRpc(gatewaySeam?.witness ?? {});
+    const access = new PrivateBalchemyGatewayAccess({ agentIds: store.agentIds() ?? [], readLease: (agentId) => runtimeBridge.activeLease(agentId),
+      ...(gatewaySeam?.now ? { now: gatewaySeam.now } : {}), ...(gatewaySeam?.endpoint ? { endpoint: gatewaySeam.endpoint } : {}),
+      witnessStatus: () => witness.status(),
+      // The gateway is used only after its getGenesisHash matched Solana mainnet-beta (once per run; the grant is held regardless). A4c
+      // (D1 = a): this read carries the grant's proof of possession too.
+      readGenesisHash: gatewaySeam?.readGenesisHash ?? ((grant, signal) => new PrivateSolanaRpc({ endpoint: grant.endpoint, headers: grant.headers,
+        requestHeaders: grant.requestHeaders }).getGenesisHash(signal)),
+      // A4c (D1 = a): each grant's request signer, opened after the full identity checks for this agent's live lease only (the test seam
+      // included: it never replaces the identity checks).
+      openRequestSigner: (agentId, lease, grant) => {
+        const current = runtimeBridge.activeLease(agentId);
+        if (!current || current.agentId !== lease.agentId || current.bindingDigest !== lease.bindingDigest || current.instanceId !== lease.instanceId
+          || current.epoch !== lease.epoch) {
+          throw new Error("lease changed");
+        }
+        return openRunnerRpcGatewayRequestSigner({ directory: store.directory, localProfileId: options.ownerId, agentId },
+          { instanceId: lease.instanceId, epoch: lease.epoch, token: grant.token });
+      },
+      fetchGrant: gatewaySeam ? gatewaySeam.fetchGrant : (agentId, lease, signal) => new RunnerRpcGatewayAccessClient({ frontendOrigin: lease.frontendOrigin,
+        agentId: lease.agentId, bindingDigest: lease.bindingDigest, runnerPublicKey: lease.runnerPublicKey, instanceId: lease.instanceId,
+        apiBaseUrl: `${lease.frontendOrigin}/api`, gatewayOrigin: PRIVATE_BALCHEMY_RPC_GATEWAY_ORIGIN,
+        signer: (nonce, expected) => {
+          const current = runtimeBridge.activeLease(agentId);
+          if (!current || current.agentId !== lease.agentId || current.bindingDigest !== lease.bindingDigest || current.epoch !== expected.epoch) {
+            throw new Error("lease changed");
+          }
+          return signRunnerRpcGatewayProof({ directory: store.directory, localProfileId: options.ownerId, agentId },
+            { instanceId: lease.instanceId, epoch: expected.epoch, nonce });
+        } }).grant(lease.epoch, signal) });
+    return { access, witness, verifiedAccounts: new PrivateVerifiedAccounts() };
   };
-  /** The single RPC factory: every read of every reader goes through it, so the class policy applies everywhere. `readClass` is the
-   * policy of the call site (private-solana-rpc-sources.ts): `entry` both sources must agree; `exit` one source may prove a positive
-   * result when the other is unavailable; `display` the first answer. Owner endpoint: one source, as before. */
-  const rpcReader = (agentId: string, readClass: PrivateRpcReadClass, height?: "max" | "min"): PrivateSolanaReader | undefined => {
-    const own = solanaRpc().endpoint(agentId);
-    if (own?.class === "owner_configured") return new PrivateSolanaRpc({ endpoint: own.url });
-    const grant = balchemyRpc.grant(agentId);
-    if (grant) {
-      const source = (index: 0 | 1): PrivateDualSolanaSource => {
-        const held = grant.sources[index];
-        return { id: held.id, provider: held.provider, rpc: new PrivateSolanaRpc({ endpoint: held.url, headers: held.headers }),
-          // Audit follow-up: a reader built from an older grant never uses its URLs once a new grant is adopted.
-          available: () => balchemyRpc.grant(agentId) === grant && balchemyRpc.sourceAvailable(agentId, held.id) };
-      };
-      // Audit M2: the lag-pass memory is the agent's (held by balchemyRpc), never this per-read instance's.
-      const lagPositives = balchemyRpc.lagPositives(agentId);
-      return new PrivateDualSolanaRpc({ readClass, ...(height ? { height } : {}), sources: [source(0), source(1)],
-        onFailure: (id, code) => balchemyRpc.reportFailure(agentId, id, code),
-        onDisagree: () => balchemyRpc.reportDisagreement(agentId), ...(lagPositives ? { lagPositives } : {}) });
-    }
-    return own ? new PrivateSolanaRpc({ endpoint: own.url }) : undefined;
+  /** A4a F8 (version 2 only): whether the agent's owner-configured endpoint is exactly the one its authority watermark seals. Only the
+   * watermark's `rpc` verdict is read, and it depends on the URL alone, so a probe with neutral values elsewhere answers it at once
+   * without reading any other store. A missing or invalid seal, a locked wallet or any failure is not sealed (an exit then reads the
+   * gateway with the witness instead of that endpoint). */
+  const ownRpcSealed = (agentId: string, url: string): boolean => privateRpcSealCovers(seals().verify(agentId, privateRpcSealProbe(url)));
+  /** The single RPC factory (private-rpc-routing.ts): every read of every reader goes through it, so the class policy applies everywhere.
+   * `effectiveRpc` is the RPC an agent executes on (the one place that decides its class); `rpcReader` the reader of a call site's class
+   * (private-solana-rpc-sources.ts): `entry` both sources must agree; `exit` one source may prove a positive result when the other is
+   * unavailable (version 2: the witness, D5); `display` the first answer (version 2: the witness only). Owner endpoint: one source. */
+  const routingAccess = gatewayMode ? { mode: "v2" as const, ...gatewayRpc(), ownEndpointSealed: ownRpcSealed } : { mode: "v1" as const, access: providerAccess() };
+  /** The grant holder of this daemon: version 1 (two providers) or version 2 (the gateway); never both. */
+  const balchemyRpc = routingAccess.access;
+  const { effectiveRpc, rpcReader, resendRpc, settlementRpc: routedSettlementRpc, holderShareReader, releaseRpc, entryFactsReader } = privateRpcRouting({ settings: solanaRpc, balchemy: routingAccess });
+  /** A2 T5 (D3 F3): every exit-class or sell settlement reader handed out (a sell's proof read) is bound to the proceeds class of that
+   * handout; the sell completed from its proof carries exactly that class to the fold (proofClasses, never a per-agent sample).
+   * T5b: an exit-class gateway+witness reader (version 2) is bound `witness` (privateProceedsHandoutClass); every other reader keeps
+   * the agent's class. */
+  const proofClasses = new WeakMap<object, PrivateProceedsClass>();
+  const settlementRpc: typeof routedSettlementRpc = (agentId, readClass, direction) => {
+    const reader = routedSettlementRpc(agentId, readClass, direction);
+    if (reader && (readClass === "exit" || direction === "sell")) proofClasses.set(reader, privateProceedsHandoutClass(reader, proceedsReadClass(agentId)));
+    return reader;
   };
+  const proofClass = (reader: object): PrivateProceedsClass | undefined => proofClasses.get(reader);
   // Created on first wallet use, always locked: a new instance holds no key until explicit unlock.
   const tradingWallets = (): PrivateTradingKeystore => {
     if (tradingKeystoreUnavailable) throw new Error("trading keystore unavailable");
@@ -348,16 +452,23 @@ export async function startRunnerDaemon(options: {
     return result.ok ? result.state : undefined;
   };
   // The one spend ledger (owner caps + reservations) of this daemon writer, shared by limits, arming and submissions.
+  // A2 T5 (plan section 2.3): the ledger reads the guardrails latch, the held mints and the usage tag through these hooks, inside its own
+  // synchronous section. Not gated on the switch: the latch (T4) is not either, so a latch an earlier switched-on build sealed still governs.
   const ledger = (): PrivateSpendLedger => {
     spendLedger ??= new PrivateSpendLedger({ directory: store.directory, localProfileId: options.ownerId, agentIds: store.agentIds() ?? [],
-      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); } });
+      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); },
+      guardrails: { read: (agentId) => spendGuardrailsState(agentId), heldMints: (agentId) => heldMints(agentId),
+        tag: (agentId, fields) => tradingWallets().authorityTag(agentId, "guardrail_usage", fields),
+        verify: (agentId, fields, tag) => tradingWallets().verifyAuthorityTag(agentId, "guardrail_usage", fields, tag) } });
     return spendLedger;
   };
-  // S5c: the owner-local position ledger, only while exits are available (never constructed otherwise).
+  // S5c: the owner-local position ledger, only while exits are available (never constructed otherwise). A2 T5: every settled exit and every
+  // owner-unmanaged buy reaches the guardrail usage first (folded before the position write; it never stops one).
   const positions = (): PrivatePositionLedger | undefined => {
     if (!exitsAvailable) return undefined;
     positionLedger ??= new PrivatePositionLedger({ directory: store.directory, localProfileId: options.ownerId, agentIds: store.agentIds() ?? [],
-      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); } });
+      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); },
+      onSettled: (agentId, event) => usageSettled(agentId, event) });
     return positionLedger;
   };
   const submissions = (): PrivateSubmissions => {
@@ -371,12 +482,17 @@ export async function startRunnerDaemon(options: {
         readLease: (agentId) => runtimeBridge.activeLease(agentId), ledger: spendLedger, journal: submissionJournal,
         readRuntime: readRuntimeState, readFacts: (agentId) => executionFacts(agentId),
         keystore: { sign: (agentId, message) => tradingWallets().sign(agentId, message) },
-        // The resend check of a buy (closes its relay once the blockhash is past): with two sources, both and the LOWER height.
-        readRpc: (agentId) => rpcReader(agentId, "entry", "min"),
+        // The resend check of a buy (closes its relay once the blockhash is past): with two sources, both and the LOWER height. A4a F2:
+        // in version 2 a sell's is exit-class (the attempt's direction; version 1 ignores it).
+        readRpc: (agentId, direction) => resendRpc(agentId, direction),
         // Owner decision 26: the owner close-out's expiry proof reads the agent's own RPC with or without the exits capability.
         readCloseRpc: (agentId) => rpcReader(agentId, "exit"),
-        // S5c settlement only while exits are available; otherwise these keys are absent and the buy path is unchanged.
-        ...(exitPositions ? { positions: exitPositions, readSettlementRpc: (agentId: string, readClass?: "entry" | "exit") => rpcReader(agentId, readClass ?? "entry") }
+        // S5c settlement only while exits are available; otherwise these keys are absent and the buy path is unchanged. A4a F2/F8: in
+        // version 2 a sell attempt's reads without a named class are exit-class (the attempt's direction; version 1 ignores it).
+        ...(exitPositions ? { positions: exitPositions, readSettlementRpc: (agentId: string, readClass?: "entry" | "exit", direction?: "buy" | "sell") =>
+          settlementRpc(agentId, readClass, direction),
+          // A4a C1 (version 2 only; undefined otherwise): the buy proofs that may free a buy's wallet lock on the witness run alone.
+          readReleaseRpc: (agentId: string) => releaseRpc(agentId), proofClass }
           : {}), ...capabilitySeam });
     }
     return submissionService;
@@ -408,24 +524,46 @@ export async function startRunnerDaemon(options: {
     try { return launchpads().admitted(agentId, receipt.frontendOrigin, { platform: receipt.signal.platform, sourceId: receipt.signal.sourceId,
       sourceRevision: receipt.signal.sourceRevision, bindingDigest: receipt.bindingDigest }); } catch { return false; }
   };
-  /** K1b typed rules at the build choke point (never for exits): never-buy lists, per-token buys in the current holding and the rolling
-   * 24-hour trade count, from the confirmed revision the plan names; and a launchpad signal's provenance. */
-  const checkEntry = (agentId: string, job: PrivateSignalJob, facts: { symbol: string | null }): string | null => {
+  /** K1b typed rules at the build choke point (never for exits): never-buy lists, the token age (decided again at each check), per-token
+   * buys in the current holding and the rolling 24-hour trade count, from the confirmed revision the plan names; and a launchpad signal's
+   * provenance. */
+  const checkEntry = (agentId: string, job: PrivateSignalJob, facts: { symbol: string | null; creator?: PrivateEntryCreatorFact;
+    curve?: readonly PrivateEntryFactRecord[]; research?: readonly (PrivateResearchTokenFacts | undefined)[] }): string | null => {
     if (job.receipt.signal.platform === "launchpad" && !launchpadAdmitted(agentId, job.receipt)) return "launchpad_unavailable";
     const plan = job.result?.plan;
     const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
     if (!plan || !revision || head.revisionId !== plan.rule?.revisionId || revision.revisionId !== head.revisionId) return "rules_changed";
     const typed = revision.rules;
-    if (!typed.avoid && typed.risk.maxBuysPerToken === undefined && typed.risk.maxTradesPerDay === undefined) return null;
+    if (!privateBuildEntryRulesApply(typed)) return null;
     submissions(); if (!submissionJournal) throw new Error("journal unavailable");
     const attempts = submissionJournal.list(agentId);
     const ledgerPositions = positions();
     const mint = plan.asset.assetId;
-    // The symbol the decision's own bound reports carry (entrySymbol); unknown refuses rule_fact_unknown:symbol. No creator fact exists
-    // yet, so a creator list holds every buy (rule_fact_unknown:creator).
-    return privateBuildEntryRefusal(typed, { mint, symbol: facts.symbol, positions: ledgerPositions ? ledgerPositions.positions(agentId) : null, attempts,
-      evictedRecentAt: submissionJournal.evictedRecentAt(agentId), nowMs: Date.now() });
+    // The symbol the decision's own bound reports carry (entrySymbol); unknown refuses rule_fact_unknown:symbol. The creator is the
+    // pump.fun curve's, read on chain once per build (entryCreator) and accepted at each check only while privateEntryCreator accepts it
+    // (a wallet, fresh); otherwise a creator list refuses rule_fact_unknown:creator. The token age is counted from the receipt's signal
+    // at this check (an allow-listed launchpad only; otherwise an age rule refuses rule_fact_unknown:token_age). Data phase 0b: the curve
+    // progress is read on chain at the build (entryCurve; once more before the second check only when that read went stale) and decided
+    // at each check while fresh (30 s); otherwise a curve rule refuses rule_fact_unknown:bonding_curve. The execution worker reads it once
+    // more after the build for its last-moment decision. Data phase 0c (audit finding 4): the decision's own bound reports' token facts
+    // (entryResearch, read once per build) decide the creator as at the prefilter (the launch signer first, the curve creator its
+    // cross-check) and a non-launchpad token age; absent facts leave both to the rules above.
+    const nowMs = Date.now();
+    const { platform, sourceId, observedAt } = job.receipt.signal;
+    return privateBuildEntryRefusal(typed, { mint, symbol: facts.symbol, creator: privateResearchEntryCreator(facts.research, facts.creator, nowMs),
+      signal: { platform, sourceId, observedAt }, positions: ledgerPositions ? ledgerPositions.positions(agentId) : null, attempts,
+      evictedRecentAt: submissionJournal.evictedRecentAt(agentId), ...(facts.curve ? { curve: facts.curve } : {}),
+      ...(facts.research ? { research: facts.research } : {}), nowMs });
   };
+  /** Follow-up L1: the token age once more just before the one signature of a signal buy (the execution worker's last-moment callback;
+   * never exits, sells or DCA adds): the confirmed revision the plan names, the receipt's signal, the worker's clock. One rules read.
+   * Data phase 0c: `research` is the token facts the build read (the validated build's entryResearch; the launch time never changes). */
+  const checkEntryAge = (agentId: string, job: PrivateSignalJob, nowMs: number, research?: readonly (PrivateResearchTokenFacts | undefined)[]): string | null =>
+    privateSignEntryAgeRefusal(rules().readConfirmedRevision(agentId, "solana"), job.result?.plan?.rule?.revisionId, job.receipt.signal, nowMs, research);
+  /** Audit F1 of phase 0b: the bonding curve once more in the same last-moment callback, on the worker's own read made after the build
+   * (entryCurve, the readEntryCurve hook): the confirmed revision the plan names, the worker's clock. One rules read. */
+  const checkEntryCurve = (agentId: string, job: PrivateSignalJob, curve: readonly PrivateEntryFactRecord[] | undefined, nowMs: number): string | null =>
+    privateSignEntryCurveRefusal(rules().readConfirmedRevision(agentId, "solana"), job.result?.plan?.rule?.revisionId, curve, nowMs);
   // The owner's max positions at a time: the mints held or being bought. Unknown (no position ledger, no watermark yet, a held journal)
   // refuses every new buy.
   const heldMints = (agentId: string): ReadonlySet<string> | null => {
@@ -436,6 +574,35 @@ export async function startRunnerDaemon(options: {
     submissions(); if (!submissionJournal) throw new Error("journal unavailable");
     const outside = new Set([...ledgerPositions.evicted(agentId), ...managed.preEnable, ...(managed.ownerUnmanaged ?? []).map((item) => item.reservationId)]);
     return privateHeldMints(ledgerPositions.positions(agentId), submissionJournal.list(agentId), outside);
+  };
+  // Stage K kernel limits (D-20261128-06, D-20261202-01, D-20261202-02): outside guardrails mode only (one agent's buys are never under both).
+  const kernelDays = (): PrivateKernelDayLossStore => {
+    kernelDayLossStore ??= new PrivateKernelDayLossStore({ directory: store.directory, localProfileId: options.ownerId, agentIds: store.agentIds() ?? [],
+      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); } });
+    return kernelDayLossStore;
+  };
+  /** The kernel decisions' readers of one agent at `nowMs` (private-kernel-limits.ts); the day is folded on the buy side only, never by an exit. */
+  const kernelReaders = (agentId: string, nowMs: number): PrivateKernelReaders => ({
+    limits: () => ledger().status(agentId, nowMs).limits,
+    positions: () => positions()?.positions(agentId) ?? null,
+    attempts: () => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal.list(agentId); },
+    outside: () => {
+      const ledgerPositions = positions(); const managed = ledgerPositions?.managedFrom(agentId);
+      return ledgerPositions && managed ? new Set([...ledgerPositions.evicted(agentId), ...managed.preEnable, ...(managed.ownerUnmanaged ?? []).map((item) => item.reservationId)]) : null;
+    },
+    day: (list) => kernelDays().fold(agentId, list, nowMs),
+  });
+  /** The kernel entry check of one new buy (the shared entry gate and the sign-time callback), only while the entry state is legacy
+   * (D-20261202-01: guardrails mode applies its own limits; a refused state is refused by the gate). A throw is state_unavailable to the caller. */
+  const kernelEntry = (agentId: string, amountLamports: bigint, nowMs: number): string | null => {
+    if (entryGuardrails(agentId).mode !== "legacy") return null;
+    return privateKernelEntryRefusal(kernelReaders(agentId, nowMs), amountLamports);
+  };
+  /** The brain's hold before any model call (plan 12.2); exits never read it. An entry state that cannot be read holds admission_unavailable. */
+  const kernelHold = (agentId: string): "daily_loss_stop" | "admission_unavailable" | null => {
+    let mode: PrivateGuardrailsEntryState["mode"];
+    try { mode = entryGuardrails(agentId).mode; } catch { return "admission_unavailable"; }
+    return mode === "legacy" ? privateKernelHold(kernelReaders(agentId, Date.now())) : null;
   };
   // Owner decision of 21 Nov 2026: the max positions limit applies only when the owner's rules state one. Read from the confirmed head,
   // and only for the revision a plan is bound to (any other revision is unknown and refuses).
@@ -451,6 +618,28 @@ export async function startRunnerDaemon(options: {
     if (!plan || !revision?.rules.avoid?.symbols.length) return null;
     return brain().entrySymbol(agentId, plan.asset.refId, plan.evidence, signal);
   };
+  // Data phase 0c: the bound reports' token facts, read only when the confirmed rules want them (a creator list, a non-launchpad age or
+  // holder count: privateResearchTokenFactsWanted) and the runner sends the flag at all (the brain decides; otherwise nothing is read).
+  const entryResearch = async (agentId: string, job: PrivateSignalJob, signal?: AbortSignal): Promise<readonly (PrivateResearchTokenFacts | undefined)[] | undefined> => {
+    const plan = job.result?.plan;
+    const { revision } = rules().readConfirmedRevision(agentId, "solana");
+    if (!plan || !revision || !privateResearchTokenFactsWanted(revision.rules, job.receipt.signal)) return undefined;
+    return brain().entryResearch(agentId, plan.asset.refId, plan.evidence, signal);
+  };
+  // Data phase 0a: read only when the confirmed rules list never-buy creators (one entry-class read of the curve, each source apart).
+  const entryCreator = async (agentId: string, job: PrivateSignalJob, signal?: AbortSignal): Promise<PrivateEntryCreatorFact | undefined> => {
+    const plan = job.result?.plan;
+    const { revision } = rules().readConfirmedRevision(agentId, "solana");
+    if (!plan || !revision?.rules.avoid?.creators.length) return undefined;
+    return readPrivateEntryCreator(entryFactsReader(agentId), revision.rules, plan.asset.assetId, signal);
+  };
+  // Data phase 0b: read only when the confirmed rules carry a bonding curve filter (the same entry-class reader as the creator).
+  const entryCurve = async (agentId: string, job: PrivateSignalJob, signal?: AbortSignal): Promise<readonly PrivateEntryFactRecord[] | undefined> => {
+    const plan = job.result?.plan;
+    const { revision } = rules().readConfirmedRevision(agentId, "solana");
+    if (!plan || !revision) return undefined;
+    return readPrivateEntryCurve(entryFactsReader(agentId), revision.rules, plan.asset.assetId, signal);
+  };
   let spendCapProposalStore: PrivateSpendCapProposals | undefined;
   const spendCapProposals = (): PrivateSpendCapProposals => (spendCapProposalStore ??= new PrivateSpendCapProposals(store.agentIds() ?? []));
   // S6 moment 3: the owner's wallet approval of this computer, verified locally against the pinned pairing record. A2a (plan section
@@ -462,12 +651,212 @@ export async function startRunnerDaemon(options: {
     readIdentity: (agentId) => pins().identity(agentId),
     transport: privateOwnerApprovalTransport({ directory: store.directory, localProfileId: options.ownerId, instanceId,
       readLease: (agentId) => runtimeBridge.activeLease(agentId) }) }));
+  // A2 guardrails (plan A2 sections 2.1-2.2, 2.7; T4). Shipped off (PRIVATE_GUARDRAILS_ENABLED); only the test seam switches it on. Off, the
+  // store is still read (never written) by the watermark, so a latch sealed by an earlier switched-on build never falls back to legacy.
+  const guardrailsEnabled = PRIVATE_GUARDRAILS_ENABLED || options.guardrails !== undefined;
+  let guardrailsStore: PrivateGuardrails | undefined;
+  /** The agent's ACTIVE trading-wallet binding as the guardrails fields name it (undefined: none). */
+  const activeBinding = (agentId: string): { walletBindingId: string; tradingWalletAddress: string } | undefined => {
+    const record = bindings().record(agentId);
+    return record && record.state === "active" && record.binding.status === "active"
+      ? { walletBindingId: record.binding.walletBindingId, tradingWalletAddress: record.binding.walletAddress } : undefined;
+  };
+  const guardrails = (): PrivateGuardrails => (guardrailsStore ??= new PrivateGuardrails({ directory: store.directory, localProfileId: options.ownerId,
+    agentIds: store.agentIds() ?? [], assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); },
+    // The sealed owner pin (A2a): every record is verified against the pinned owner wallet only.
+    readIdentity: (agentId) => pins().identity(agentId), readBinding: activeBinding,
+    ...(guardrailsEnabled ? { transport: options.guardrails?.transport ?? privateGuardrailsTransport({ directory: store.directory, localProfileId: options.ownerId,
+      instanceId, readLease: (agentId) => runtimeBridge.activeLease(agentId) }) } : {}),
+    ...(options.guardrails?.monotonicNow ? { monotonicNow: options.guardrails.monotonicNow } : {}),
+    ...(options.guardrails?.sleep ? { sleep: options.guardrails.sleep } : {}) }));
+  /** This daemon run's recovery read per agent (memory only, like the armed state): `none` (Balchemy holds no guardrails record: legacy),
+   * `found` (a verified record, stored) or `unavailable` (no answer, or evidence that does not verify). */
+  const guardrailsCheck = new Map<string, "none" | "found" | "unavailable">();
+  /** A2 security G1 item 3 (display only, never a gate): why the last `unavailable` recovery read did not count. Read only while
+   * guardrailsCheck is `unavailable` (guardrailsServerCheck), so a later `found` or `none` never leaves a stale note. */
+  const guardrailsCheckMiss = new Map<string, PrivateGuardrailsServerCheck>();
+  /** The note the arm card, the seal result and an entries resume show (switched on only): undefined when this run's check counted. */
+  const guardrailsServerCheck = (agentId: string): PrivateGuardrailsServerCheck | undefined =>
+    guardrailsEnabled && guardrailsCheck.get(agentId) === "unavailable" ? guardrailsCheckMiss.get(agentId) ?? "unanswered" : undefined;
+  /** A2 D2 F3 (plan section 2.7, M9): the guardrails challenges this daemon run opened through the socket gate, per agent (memory only, the
+   * newest GATED_CHALLENGES_MAX). Only their approval is sealed by a poll; any other approved challenge is stored and waits for the seal card. */
+  const gatedChallenges = new Map<string, string[]>();
+  const GATED_CHALLENGES_MAX = 8;
+  /** A2 mode (plan section 2.2), never throws: the seal records a latch, a guardrails record (or an unreadable guardrails file) exists, or this
+   * run's recovery read found one. Decides only which channel applies and that first_enable covers nothing; entries are decided by the
+   * watermark (`verifyAuthority`), which checks every tag and signature. */
+  const guardrailsMode = (agentId: string): boolean => {
+    try { if (seals().latchRecorded(agentId)) return true; } catch { /* Not a latch hint; the watermark decides entries. */ }
+    try { if (guardrails().current(agentId) !== undefined) return true; } catch { return true; }
+    return guardrailsCheck.get(agentId) === "found";
+  };
+  // A2 T5 (plan section 2.3): the guardrail usage of the spend ledger.
+  /** The sealed latch as the ledger applies it: the record (binding, version, signed bankroll) and its effective limits. */
+  const usageLatch = (sealed: PrivateGuardrailsSealed): PrivateUsageLatch => ({ walletBindingId: sealed.walletBindingId, version: sealed.version,
+    signedBankroll: structuredClone(sealed.signed.bankroll), effective: privateGuardrailsEffective(sealed) });
+  /** What a reservation applies (read inside its synchronous section). A seal that records a latch is the authority: verified, it is the
+   * latch; unverifiable, every guarded buy refuses. A stored record not sealed yet (or an unreadable guardrails file) is unsealed; switched on,
+   * a legacy agent whose recovery read has not answered waits. Never throws. */
+  const spendGuardrailsState = (agentId: string): PrivateSpendGuardrailsState => {
+    let latched: boolean;
+    try { latched = seals().latchRecorded(agentId); } catch { return { mode: "unsealed" }; }
+    if (latched) {
+      try {
+        const sealed = seals().sealedGuardrails(agentId);
+        // The owner's local tightening reaches the seal through an awaited re-seal: the stored record's values apply at once (the tighter of
+        // the two); a missing or unverifiable record under a latch holds the buy.
+        const current = guardrails().current(agentId);
+        if (!sealed || !current) return { mode: "unsealed" };
+        const latch = usageLatch(sealed);
+        return { mode: "latched", latch: { ...latch, effective: privateGuardrailsTighter(latch.effective, privateGuardrailsEffective(current)) } };
+      } catch { return { mode: "unsealed" }; }
+    }
+    try { if (guardrails().current(agentId) !== undefined) return { mode: "unsealed" }; } catch { return { mode: "unsealed" }; }
+    if (guardrailsEnabled && guardrailsCheck.get(agentId) !== "none") return { mode: "check_unavailable" };
+    return { mode: "legacy" };
+  };
+  /** A2 T6 (plan sections 2.4, 2.6): the one reader of the guardrails an entry applies (signal builds, DCA adds and their shared gates):
+   * exactly the latch the reservation applies (spendGuardrailsState), so the effective amount and the limits never disagree with it. */
+  const entryGuardrails = (agentId: string): PrivateGuardrailsEntryState => {
+    const state = spendGuardrailsState(agentId);
+    if (state.mode === "latched") {
+      // The signed daily of the same sealed record (Balchemy's DCA gate reads the signed value, never the local tightening).
+      let signedDaily: RunnerGuardrailsLimits["daily"] | undefined;
+      try {
+        const sealed = seals().sealedGuardrails(agentId);
+        if (sealed && sealed.version === state.latch.version) signedDaily = structuredClone(sealed.signed.daily);
+      } catch { signedDaily = undefined; }
+      if (!signedDaily) return { mode: "refused", code: "guardrails_unsealed" };
+      return { mode: "guardrails", guardrails: { version: state.latch.version, limits: structuredClone(state.latch.effective), signedDaily } };
+    }
+    if (state.mode === "unsealed") return { mode: "refused", code: "guardrails_unsealed" };
+    if (state.mode === "check_unavailable") return { mode: "refused", code: "guardrails_check_unavailable" };
+    return { mode: "legacy" };
+  };
+  /** A2 T6 (plan sections 2.4-2.5, M8): the stop-loss guardrail of the SEALED latch only (the owner's local tightening reaches it through
+   * the awaited re-seal; an untagged edit of the guardrails file never does), with the stop-loss source of `ruleRevisionId` when it is the
+   * confirmed head (otherwise unknown: the tighter value applies). Never throws: null (legacy, no latch, an unreadable or unverifiable seal,
+   * a locked wallet) leaves every exit on its snapshot. */
+  const guardrailStop = (agentId: string, ruleRevisionId: string | null): PrivateGuardrailStop | null => {
+    let maxStopLossBps: number | null = null;
+    // Unknown (a throw before the read) counts as recorded, so stopMark still reads the seal on disk.
+    let latchRecorded = true;
+    try {
+      latchRecorded = seals().latchRecorded(agentId);
+      if (latchRecorded) {
+        const sealed = seals().sealedGuardrails(agentId);
+        if (sealed) maxStopLossBps = privateGuardrailsEffective(sealed).maxStopLossBps;
+      }
+    } catch { maxStopLossBps = null; }
+    // Re-verify D2 N2: a seal that stops verifying (removed, put back older, unreadable, a locked wallet) keeps the stop of the newest latch
+    // verified or written on every exit (F2: also across a restart, through the persisted mark). A2 security G1: with the mark absent or
+    // broken, the stop of the seal on disk whose tag verifies (stopMark): an older v2 seal put back then gives its older stop, and a removed
+    // or v1 seal none (each position keeps its own stop-loss; new buys are held either way).
+    if (maxStopLossBps === null) { try { maxStopLossBps = seals().stopMark(agentId, { latchRecorded }); } catch { maxStopLossBps = null; } }
+    if (maxStopLossBps === null) return null;
+    let source: PrivateStopLossSource | null = null;
+    if (ruleRevisionId !== null) {
+      try {
+        const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
+        if (revision && head.revisionId === ruleRevisionId && revision.revisionId === ruleRevisionId) source = privateStopLossSource(revision);
+      } catch { source = null; }
+    }
+    return { maxStopLossBps, source };
+  };
+  /** A2 D2 F1: what the owner socket's `tighten` is classified against: the tag-verified SEALED latch once a seal records one (a seal that
+   * cannot be verified now throws, and the gate counts that as raising), else the stored record (before any latch nothing of it reaches an
+   * exit, a buy or a seal without the owner's seal card). Throws when it cannot be read. */
+  const tightenBaseline = (agentId: string): PrivateGuardrailsSealed | null | undefined =>
+    seals().latchRecorded(agentId) ? seals().sealedGuardrails(agentId) : guardrails().current(agentId);
+  /** A2 D2 F1: the `effective` limits of the guardrails status (the baseline of the owner's next change and of the stop-loss sell list):
+   * the SEALED latch's effective values while a latch verifies (an untagged edit of the guardrails file is never shown as in force); the
+   * stored record's otherwise (no latch yet, or a seal that cannot be verified now, such as a locked wallet: as before). Null without a
+   * readable record (as before). Never throws. */
+  const guardrailsStatusEffective = (agentId: string, current: PrivateGuardrailsSealed | null | undefined): RunnerGuardrailsLimits | null => {
+    if (!current) return null;
+    try {
+      if (seals().latchRecorded(agentId)) {
+        const sealed = seals().sealedGuardrails(agentId);
+        if (sealed) return privateGuardrailsEffective(sealed);
+      }
+    } catch { /* Not verifiable now: the stored record's values, as before. */ }
+    return privateGuardrailsEffective(current);
+  };
+  /** Every open position and pending buy (a buy attempt that opened no position and is not settled without one), for a seed or rebuild.
+   * Throws when the journal cannot be read. */
+  const usageHoldings = (agentId: string): PrivateSpendUsageHoldings => {
+    const ledgerPositions = positions();
+    const list = ledgerPositions ? ledgerPositions.positions(agentId) : [];
+    submissions();
+    const attempts = submissionJournal?.list(agentId);
+    if (!attempts) throw new Error("journal unavailable");
+    const managed = ledgerPositions ? ledgerPositions.managedFrom(agentId) : null;
+    const outside = new Set([...(ledgerPositions ? ledgerPositions.evicted(agentId) : []), ...(managed?.preEnable ?? []),
+      ...(managed?.ownerUnmanaged ?? []).map((item) => item.reservationId)]);
+    const opened = new Set(list.map((item) => item.entry.reservationId));
+    return { positions: list.filter((item) => item.state !== "closed").map((item) => ({ reservationId: item.entry.reservationId, mint: item.tokenMint,
+      costLamports: BigInt(item.costLamports), originalUnits: BigInt(item.originalUnits), remainingUnits: BigInt(item.remainingUnits), exits: item.exits.length })),
+      // D3 F2: each pending buy carries its journaled gross amount (its cost when the reservation is gone). Re-verify D3 N3: a completed buy
+      // with an observed copy never opens a position (T0 (8) item 4 realizes it), so a seed, which starts realized at 0, does not count it.
+      buys: attempts.flatMap((item) => {
+        const swap = item.swap;
+        if (swap.direction !== "buy" || opened.has(item.reservationId) || outside.has(item.reservationId)
+          || item.state === "failed_onchain" || item.state === "expired_not_landed" || item.state === "closed_by_owner"
+          || (item.state === "completed" && item.observedSignature !== null)) return [];
+        return [{ reservationId: item.reservationId, mint: swap.outputMint, amountLamports: BigInt(swap.grossInLamports) }];
+      }) };
+  };
+  /** D3 F4: the reservations whose spend is still on its way to a position: a buy attempt that is not terminal, or a completed buy whose
+   * position has not opened yet (privateBuyAwaitingPosition). settle_unaccounted refuses them and the status list leaves them out. Throws
+   * when the journal cannot be read. */
+  const usageInFlight = (agentId: string): Set<string> => {
+    const ledgerPositions = positions();
+    submissions();
+    const attempts = submissionJournal?.list(agentId);
+    if (!attempts) throw new Error("journal unavailable");
+    return new Set(attempts.filter((item) => item.swap.direction === "buy" && (!isPrivateSubmissionTerminal(item.state)
+      || (ledgerPositions !== undefined && privateBuyAwaitingPosition(item, ledgerPositions, options.ownerId, agentId)))).map((item) => item.reservationId));
+  };
+  /** The proceeds class of the read an exit is proven on (T0 (3)): `owner` only for an owner-configured endpoint while no Balchemy grant is
+   * held for the agent (version 2 reads an exit through the gateway and witness while a grant is held). Never throws. */
+  const proceedsReadClass = (agentId: string): PrivateProceedsClass => {
+    try { return privateProceedsReadClass(effectiveRpc(agentId).endpoint?.class ?? null, Boolean(balchemyRpc.grant(agentId))); }
+    catch { return "none"; }
+  };
+  /** The position ledger's settled events: a fold of the exit (inside its commit, before its write), or an owner-unmanaged buy realized
+   * (after its write, D3 F5). Proceeds count only when the class is `owner` now AND the reader that proved this exit was bound `owner` at
+   * its handout (D3 F3: the event's proofClass; none known counts 0). T5b: or when that reader was bound `witness` (the gateway+witness
+   * exit reader: the witness verified the finalized transaction), whatever the class now. */
+  const usageSettled = (agentId: string, event: PrivatePositionSettledEvent): void => {
+    if (event.kind === "unmanaged") { ledger().realizeUnpositioned(agentId, event.reservationId, Date.now()); return; }
+    const proceedsClass = privateProceedsEventClass(proceedsReadClass(agentId), event.proofClass, event.exit.proceedsLamports !== null);
+    ledger().foldExit(agentId, { reservationId: event.position.entry.reservationId, exitIndex: event.exitIndex,
+      originalUnits: BigInt(event.position.originalUnits), remainingUnits: BigInt(event.position.remainingUnits),
+      proceedsLamports: event.exit.proceedsLamports === null ? null : BigInt(event.exit.proceedsLamports), proceedsClass }, Date.now());
+  };
+  /** The first latch's block, written right BEFORE the seal that installs a first guardrails record (only when no latch is sealed yet: a
+   * latched agent whose block is missing is never re-seeded, the owner's rebuild_usage is the repair). Throws when it cannot be written. */
+  const seedGuardrailUsage = (agentId: string, next: PrivateGuardrailsSealed): void => {
+    let sealed: PrivateGuardrailsSealed | null = null;
+    try { sealed = seals().latchRecorded(agentId) ? seals().sealedGuardrails(agentId) : null; }
+    catch {
+      // Re-verify D2 N2: a latch this run already verified or wrote (now put back older, or no longer verifying) is not a first latch: nothing
+      // is counted again (an existing block is kept; a missing one waits for rebuild_usage), so the owner's seal step can still re-seal.
+      let seen = false;
+      try { seen = seals().latchSeen(agentId); } catch { seen = false; }
+      if (seen) return;
+      throw new Error("latch unreadable");
+    }
+    if (sealed) return;
+    ledger().seedUsage(agentId, usageLatch(next), usageHoldings(agentId), Date.now());
+  };
   // K2 one-visit setup: only when the host (or a test) enables it. Both workers read only through the lazy stores above.
   const setupSeam = options.setup && "ceilingTransport" in options.setup ? options.setup : undefined;
   const ceilingWorker = options.setup ? new PrivateCeilingWorker({ agentIds: store.agentIds() ?? [],
     // A2a: the sealed owner pin (no pin yet or a locked wallet reads as not ready).
     readIdentity: (agentId) => pins().identity(agentId),
-    readBinding: (agentId) => bindings().record(agentId), approvals: ownerApprovals,
+    // A2 (plan section 2.2): an agent in guardrails mode never opens a first_enable challenge (no binding reads as not ready).
+    readBinding: (agentId) => guardrailsMode(agentId) ? undefined : bindings().record(agentId), approvals: ownerApprovals,
     transport: setupSeam?.ceilingTransport ?? privateCeilingReadTransport({ directory: store.directory, localProfileId: options.ownerId, instanceId,
       readLease: (agentId) => runtimeBridge.activeLease(agentId) }),
     ...(setupSeam?.now ? { now: setupSeam.now } : {}), ...(setupSeam?.monotonicNow ? { monotonicNow: setupSeam.monotonicNow } : {}) }) : undefined;
@@ -481,6 +870,7 @@ export async function startRunnerDaemon(options: {
   // S8a arming (CLI-only; the server and the web never reach this channel) and the owner's spend limits.
   const arming = (): PrivateArming => {
     armingService ??= new PrivateArming({ localProfileId: options.ownerId, instanceId, agentIds: store.agentIds() ?? [], ...capabilitySeam,
+      liveExecutionOptions: liveOptions,
       readState: readRuntimeState,
       readPaired: (agentId) => readPairingAdoption({ directory: store.directory, localProfileId: options.ownerId, agentId }) !== undefined,
       readLease: (agentId) => runtimeBridge.activeLease(agentId),
@@ -503,7 +893,8 @@ export async function startRunnerDaemon(options: {
         submissions();
         const attempts = submissionJournal?.list(agentId);
         if (!attempts) throw new Error("journal unavailable");
-        return privateArmingSubmissionCounts(attempts);
+        // A4a C1 (version 2 under D5): an unrelayed buy the witness alone released no longer names the arming refusal.
+        return privateArmingSubmissionCounts(attempts, { releasedUnrelayedFree: routingAccess.mode === "v2" && PRIVATE_EXIT_WITNESS_DECIDES });
       },
       // Phase 1 exits-only arming: the internal entries hold/release (never a wire control) and an immediate ensure-disarm.
       holdEntries: (agentId) => store.holdEntries(agentId),
@@ -525,6 +916,22 @@ export async function startRunnerDaemon(options: {
       // exits only; entries resume only under sealed settings).
       readOwnerPin: (agentId) => { pins().identity(agentId); },
       verifyAuthority: (agentId, signal) => verifyAuthority(agentId, signal),
+      // A2: in guardrails mode first_enable covers nothing (entries follow the latch; exits still arm).
+      readGuardrailsMode: guardrailsMode,
+      // A2 T6: the verified latch (the limits entries apply and the sealed stop-loss guardrail) or why none applies.
+      readGuardrails: (agentId) => {
+        const entry = entryGuardrails(agentId); const stop = guardrailStop(agentId, null);
+        if (entry.mode === "guardrails" && stop) {
+          return { state: "verified", version: entry.guardrails.version, limits: entry.guardrails.limits, maxStopLossBps: stop.maxStopLossBps };
+        }
+        let current: PrivateGuardrailsSealed | null | undefined;
+        try { current = guardrails().current(agentId); } catch { current = null; }
+        let latched: boolean;
+        try { latched = seals().latchRecorded(agentId); } catch { latched = true; }
+        return { state: "unverified", code: current === null || (latched && current !== undefined) ? "guardrails_unverifiable" : "guardrails_missing" };
+      },
+      // A2 security G1 item 3: this run's recovery read did not count (switched on only), so the card says the version on this computer applies.
+      readGuardrailsServerCheck: guardrailsServerCheck,
       readConfigGuard: configGuard,
       // M3.6 F-M36-1: report the arm with the next heartbeat (about 1 s), not at the 10 s interval, like every control change.
       arm: (input) => {
@@ -543,7 +950,7 @@ export async function startRunnerDaemon(options: {
   const executionFacts = (agentId: string): PrivateExecutionLiveFacts => {
     return privateExecutionLiveFacts(() => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); }, () => {
       const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
-      const policy = head.state === "compiled" && revision && revision.revisionId === head.revisionId ? deriveBehaviorRuleExecutionPolicy(revision, PRIVATE_RULE_EXECUTION_OPTIONS) : null;
+      const policy = head.state === "compiled" && revision && revision.revisionId === head.revisionId ? deriveBehaviorRuleExecutionPolicy(revision, liveOptions) : null;
       return { ruleRevisionId: head.revisionId, rulesShadowMode: policy ? policy.shadowMode : null };
     }, () => effectiveRpc(agentId).endpoint?.class ?? null);
   };
@@ -558,11 +965,16 @@ export async function startRunnerDaemon(options: {
   const dcaRules = (agentId: string): PrivateDcaRules | null => {
     const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
     if (head.state !== "compiled" || !revision || revision.revisionId !== head.revisionId) return null;
-    const policy = deriveBehaviorRuleExecutionPolicy(revision, PRIVATE_RULE_EXECUTION_OPTIONS);
+    // Delivery 3a-2 (M2): DCA stays off for an AI judgment head, also under the execution seam (whose options derive a policy for it); the
+    // add build refuses such a revision job_not_executable as well (readJudgmentRevision below).
+    if (privateJudgmentRevision(revision)) return null;
+    const policy = deriveBehaviorRuleExecutionPolicy(revision, liveOptions);
     const binding = policy?.dca ? toBehaviorRuleExecutionBinding(policy) : null;
     if (!policy || !binding) return null;
+    // A2 T6 (plan section 2.4): an add records (and its plan digest binds) the effective exit of this revision under the sealed guardrail.
     return { revisionId: revision.revisionId, rulesDigest: binding.rulesDigest.replace(/^sha256:/, ""), rules: revision.rules,
-      exit: binding.exitSnapshot, risks: policy.approval, maxPositions: privateStatedMaxPositions(revision) };
+      exit: privateEffectiveExit(binding.exitSnapshot, guardrailStop(agentId, revision.revisionId)), risks: policy.approval,
+      maxPositions: privateStatedMaxPositions(revision) };
   };
   const dcaAdds = (): PrivateDcaWorker | undefined => {
     const records = dcaRecords(); const ledgerPositions = positions();
@@ -575,9 +987,12 @@ export async function startRunnerDaemon(options: {
       ledger: ledger(),
       readValuation: (agentId, positionId) => exits()?.valuation(agentId, positionId),
       readExitWanted: (agentId, mint) => exits()?.exitWanted(agentId, mint) ?? true,
-      readEvidence: (agentId, mint, signal) => brain().dcaEvidence(agentId, mint, signal),
-      // The signal buy's top-holder facts, from the same entry-class reads (both Balchemy sources in agreement).
-      readHolderShares: (agentId, mint, counts, signal) => readPrivateHolderShares(rpcReader(agentId, "entry"), mint, counts, signal),
+      readEvidence: (agentId, mint, signal, evidenceOptions) => brain().dcaEvidence(agentId, mint, signal, evidenceOptions),
+      // The signal buy's top-holder facts: version 1 the same entry-class reads (both Balchemy sources in agreement); version 2 the
+      // gateway alone (F7; Balchemy data, never the witness).
+      readHolderShares: (agentId, mint, counts, signal) => readPrivateHolderShares(holderShareReader(agentId), mint, counts, signal),
+      // Data phase 0a: the signal buy's token-fact read (owner endpoint alone, else both Balchemy sources; none without a grant).
+      readTokenFacts: (agentId, mint, needs, nowMs, signal) => readPrivateTokenFacts(entryFactsReader(agentId), mint, needs, signal, () => nowMs),
       build: async (agentId, input, signal) => {
         // A2a entry choke point: a DCA add is a new buy, so it needs the sealed settings too (before any reservation).
         const unsealed = await entryAuthorityRefusal(agentId, signal);
@@ -591,15 +1006,19 @@ export async function startRunnerDaemon(options: {
           return refused;
         }
         return buildPrivateDcaCandidate({ directory: store.directory, localProfileId: options.ownerId, instanceId, ...capabilitySeam,
+          // Delivery 3a-1 (M2, audit F1): an add under a judgment revision refuses job_not_executable (a failed read refuses).
+          readJudgmentRevision: (id, revisionId) => privateJudgmentRevision(rules().readRevision(id, "solana", revisionId)),
           readLease: (id) => runtimeBridge.activeLease(id), readRuntime: readRuntimeState, readFacts: executionFacts,
           readWallet: (id) => tradingWallets().status(id), readBinding: (id) => bindings().record(id), ledger: ledger(),
           readKeptReservations: (id) => {
             submissions(); if (!submissionJournal) throw new Error("journal unavailable");
             return privateSubmissionKeptReservations(submissionJournal.list(id));
           },
+          readGuardrails: entryGuardrails,
           rpc, assess: (id, request, abort) => queryPrivateAssessmentReceipt({ directory: store.directory, localProfileId: options.ownerId,
             instanceId, readLease: (agent) => runtimeBridge.activeLease(agent), pacer: assessmentPacer }, id, request, abort) }, agentId, input, signal);
       },
+      readGuardrails: entryGuardrails,
       submit: (agentId, built, signal, expiry) => submissions().submit(agentId, built, signal, expiry) });
     return dcaWorker;
   };
@@ -624,7 +1043,8 @@ export async function startRunnerDaemon(options: {
         readRuntime: readRuntimeState, readFacts: executionFacts, readWallet: (agentId) => tradingWallets().status(agentId),
         readRpc: (agentId) => effectiveRpc(agentId), ledger: ledger(),
         readAttempts: (agentId) => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal.list(agentId); },
-        readHeldMints: heldMints, readMaxPositions: statedMaxPositions,
+        readHeldMints: heldMints, readMaxPositions: statedMaxPositions, checkEntryAge, checkEntryCurve, readEntryCurve: entryCurve,
+        readGuardrails: entryGuardrails, kernelEntry,
         build: async (agentId, job, signal) => {
           // A2a entry choke point (amendments section C): every new buy runs under settings the owner sealed (equal or tighter), checked
           // before any reservation. Exits are never checked here.
@@ -647,7 +1067,8 @@ export async function startRunnerDaemon(options: {
               submissions(); if (!submissionJournal) throw new Error("journal unavailable");
               return privateSubmissionKeptReservations(submissionJournal.list(id));
             },
-            rpc, checkEntry, readEntrySymbol: entrySymbol,
+            rpc, checkEntry, readEntrySymbol: entrySymbol, readEntryCreator: entryCreator, readEntryCurve: entryCurve, readEntryResearch: entryResearch,
+            readGuardrails: entryGuardrails,
             assess: (id, request, abort) => queryPrivateAssessmentReceipt({ directory: store.directory, localProfileId: options.ownerId,
               instanceId, readLease: (agent) => runtimeBridge.activeLease(agent), pacer: assessmentPacer }, id, request, abort) }, agentId, job, signal);
         },
@@ -668,6 +1089,15 @@ export async function startRunnerDaemon(options: {
     if (!executionStarted) { executionWorker.start(); executionStarted = true; }
     return executionWorker;
   };
+  /** Delivery 3b T10 (D-20261202-08): the review allowance. Position reviews, and the AI sells they propose (Review B RB-1: the exit worker
+   * re-reads it at propose() and right before an AI sell begins), go on only while the agent is live_armed (owner-paused entries included)
+   * and idle, never while arming holds them (reviewsHeld: unsealed owner settings or the D-20261129-29 exits-only form). A throw is false. */
+  const reviewsAllowed = (agentId: string): boolean => {
+    try {
+      const state = readRuntimeState(agentId);
+      return state?.mode === "live_armed" && state.armed === true && state.lifecycle === "idle" && !arming().reviewsHeld(agentId);
+    } catch { return false; }
+  };
   // S5c: the exit worker (gate -> position opening -> valuation -> trigger -> exit build -> the one exit signature -> relay).
   // Undefined, and never constructed, on the exits-off rollback build.
   const exits = (): PrivateExitWorker | undefined => {
@@ -681,10 +1111,11 @@ export async function startRunnerDaemon(options: {
       const intents = intentStore();
       // Exit-deciding: with two Balchemy-provided sources a sell may proceed on one when the other is unavailable (never on a
       // disagreement). Opening a position from the buy's finalized transaction is the same positive read (it gives the position its
-      // stop-loss): one source showing it landed without error is enough; a disagreement or a lone "not found" opens nothing.
+      // stop-loss): one source showing it landed without error is enough; a disagreement or a lone "not found" opens nothing. A4a (version
+      // 2): the one source is the witness (never the gateway alone, except liveness), and the witness decides a split (D5).
       const rpcFor = (agentId: string, readClass: PrivateRpcReadClass): PrivateSolanaReader | undefined => rpcReader(agentId, readClass);
       exitWorker = new PrivateExitWorker({ localProfileId: options.ownerId, agentIds, positions: exitPositions, ...capabilitySeam,
-        readAttempts: (agentId) => journal.list(agentId), ledger: ledger(), intents,
+        readAttempts: (agentId) => journal.list(agentId), ledger: ledger(), intents, readGuardrailStop: guardrailStop,
         readJob: (agentId, jobId, signal) => brain().readSignal(agentId, jobId, signal),
         readRuntime: readRuntimeState, readFacts: executionFacts,
         readTransaction: async (agentId, signature, signal) => {
@@ -707,6 +1138,10 @@ export async function startRunnerDaemon(options: {
         // ledger commit; never a signature, relay or journal write). Started only by a pass the exit gate admitted, never awaited by
         // it; `admitted` re-checks the gate before every commit.
         settleHeld: async (agentId, signal, admitted) => { await recovery()?.settleHeld(agentId, signal, admitted); },
+        // Review B RB-1: AI sells follow the review allowance (code exits never read it).
+        modelSellAllowed: reviewsAllowed,
+        // Delivery 3b T9/T10: the model-exits seam reaches propose() (absent in production: PRIVATE_MODEL_EXITS_ENABLED, off).
+        ...(judgment.modelExits === true ? { modelExits: true } : {}),
         ...((): { dca?: PrivateExitDcaHooks } => { const hooks = dcaExitHooks(); return hooks ? { dca: hooks } : {}; })() });
     }
     if (!exitStarted) { exitWorker.start(); exitStarted = true; }
@@ -717,10 +1152,13 @@ export async function startRunnerDaemon(options: {
   const exitRebindRules = (agentId: string): PrivateExitRebindRules | null => {
     const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
     if (head.state !== "compiled" || !head.revisionId || !revision || revision.revisionId !== head.revisionId || revision.chain !== "solana") return null;
-    const policy = deriveBehaviorRuleExecutionPolicy(revision, PRIVATE_RULE_EXECUTION_OPTIONS);
+    const policy = deriveBehaviorRuleExecutionPolicy(revision, liveOptions);
     const binding = policy ? toBehaviorRuleExecutionBinding(policy) : null;
     if (!policy || !binding) return null;
-    return { revisionId: revision.revisionId, rulesDigest: binding.rulesDigest.replace(/^sha256:/, ""), exit: binding.exitSnapshot };
+    // A2 T6 (plan section 2.5, APPLY): the new revision's stop-loss is lowered to the guardrail too, so the preview, the "already current"
+    // check and the re-bound snapshot all name the effective exit.
+    return { revisionId: revision.revisionId, rulesDigest: binding.rulesDigest.replace(/^sha256:/, ""),
+      exit: privateEffectiveExit(binding.exitSnapshot, guardrailStop(agentId, revision.revisionId)) };
   };
   const exitRebind = (): PrivateExitRebind | undefined => {
     const ledgerPositions = positions();
@@ -730,6 +1168,8 @@ export async function startRunnerDaemon(options: {
     if (!journal) throw new Error("journal unavailable");
     const intents = intentStore(); const records = dcaRecords();
     return new PrivateExitRebind({ positions: ledgerPositions, readRules: exitRebindRules, readAttempts: (agentId) => journal.list(agentId),
+      // Delivery 3a-1 (M9, audit F1): a judgment head refuses rules_mode_mismatch before anything else (a failed read refuses).
+      readJudgmentHead: (agentId) => privateJudgmentRevision(rules().readConfirmedRevision(agentId, "solana").revision),
       readIntents: (agentId) => intents.list(agentId), ...(records ? { readDcaAdds: (agentId: string) => records.read(agentId).adds } : {}) });
   };
   // M3: position readback and the owner's resolution of `runner:` holds over the same ledger, journal and own RPC the settlement
@@ -744,8 +1184,9 @@ export async function startRunnerDaemon(options: {
       positionRecovery = new PrivatePositionRecovery({ agentIds: store.agentIds() ?? [], positions: ledgerPositions,
         readAttempts: (agentId) => journal.list(agentId),
         // A held sell's own finalized transaction (one source may prove it landed; anything else both) and the balance settlement
-        // (a negative proof: whole on each source).
-        readRpc: (agentId) => rpcReader(agentId, "exit"),
+        // (a negative proof: whole on each source). A4a final review M2: the sell's own settlement reader (version 2: the witness's
+        // finalized answer decides as it is, D5; version 1 ignores the direction, exactly rpcReader(agentId, "exit")).
+        readRpc: (agentId) => settlementRpc(agentId, "exit", "sell"), proofClass,
         readBalanceRpc: (agentId) => rpcReader(agentId, "exit"),
         readWorker: (agentId) => {
           // A worker that cannot start holds every buy (the execution worker's entry hold refuses "unavailable").
@@ -757,9 +1198,41 @@ export async function startRunnerDaemon(options: {
           const entryHold = hold === null || hold === "attempt_released_unsettled" || hold === "position_held" || hold === "exit_pending"
             || hold === "position_unopened" || hold === "buy_unprotected" || hold === "ledger_full" ? hold : "unavailable";
           return { status: worker.status(agentId), entryHold };
-        } });
+        },
+        // Delivery 3b T10: the positions review line (display only), only while model exits are on.
+        ...(reviewsOn ? { readAiReview: (agentId: string, positionId: string) => positionReviewer?.aiReview(agentId, positionId) } : {}) });
     }
     return positionRecovery;
+  };
+  /** Delivery 3b T10 (D-20261202-08): the position reviewer, constructed after the brain and the exit worker and only while model exits are on
+   * (PRIVATE_MODEL_EXITS_ENABLED or the test seam); undefined otherwise and on the exits-off rollback build. It never values, builds or signs:
+   * a review hands its proposal to the exit worker. Reviews run while the agent is live_armed (owner-paused entries included), never while
+   * arming holds them (reviewsHeld: unsealed owner settings or the D-20261129-29 exits-only form). */
+  const reviewer = (): PrivatePositionReviewer | undefined => {
+    if (!reviewsOn || closing) return undefined;
+    if (!positionReviewer) {
+      const ledgerPositions = positions(); const worker = exits();
+      if (!ledgerPositions || !worker) return undefined;
+      const service = brain();
+      positionReviewer = new PrivatePositionReviewer({ agentIds: store.agentIds() ?? [],
+        positions: (agentId) => ledgerPositions.positions(agentId),
+        readRevision: (agentId, revisionId) => rules().readRevision(agentId, "solana", revisionId),
+        readHead: (agentId) => {
+          const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
+          return head.state === "compiled" && revision && revision.revisionId === head.revisionId ? revision : null;
+        },
+        reviewsAllowed,
+        modelReady: (agentId) => service.modelReady(agentId),
+        valuation: (agentId, positionId) => worker.valuation(agentId, positionId),
+        propose: (agentId, proposal) => worker.propose(agentId, proposal),
+        modelExitOutcome: (agentId, positionId) => worker.modelExitOutcome(agentId, positionId),
+        review: (agentId, messages, signal) => service.reviewPosition(agentId, messages, signal),
+        capacity: (agentId, messages) => service.reviewCapacity(agentId, messages),
+        // Numbers only (privateReviewFacts): never the reports' symbol, verdict or any text.
+        readFacts: async (agentId, mint, signal) => privateReviewFacts(await service.dcaEvidence(agentId, mint, signal, { tokenFacts: true })) });
+      positionReviewer.start();
+    }
+    return positionReviewer;
   };
   /** Heartbeat and status view of the keystore lock plus this build's fixed exit capability: closed enums only. A restarted
    * daemon reports a configured wallet "locked" until the owner unlocks it in the CLI; "held" (unverifiable local record) and
@@ -807,7 +1280,9 @@ export async function startRunnerDaemon(options: {
     privateRules ??= new PrivateRuleService({ directory: store.directory, localProfileId: options.ownerId,
       instanceId, agentIds: store.agentIds() ?? [], assertAvailable: () => {
         if (closing || !store.isAvailable()) throw new Error("private writer unavailable");
-      } });
+      }, ...(judgment.entries ? { judgmentEntries: true } : {}),
+      // Agent language layer L4: confirmed readings (compiler 1.7.0) are proposed only under the readings seam with the entries seam.
+      ...(privateJudgmentReadingsOn(judgment) ? { judgmentReadings: true } : {}) });
     return privateRules;
   };
   const brain = (): PrivateBrainService => {
@@ -821,8 +1296,21 @@ export async function startRunnerDaemon(options: {
       // Deferred past the decision and execution admission; the job is already durable, and enqueue never throws.
       onSignalTerminal: (job) => { setImmediate(() => { if (!closing) reportOutbox()?.enqueue(job); }); },
       readConfirmedRules: (agentId, chain) => rules().readConfirmedRevision(agentId, chain),
-      // K1: entry-class reads for the top-N holder share (two Balchemy-provided sources must agree).
-      readEntryRpc: (agentId) => rpcReader(agentId, "entry"),
+      // Delivery 3a-1: the owner's caps (read-only) a judgment signal binds and sizes from; the seam decides whether one is asked at all.
+      readSpendLimits: (agentId) => { const status = ledger().status(agentId, Date.now()); return { limits: status.limits, remaining: status.remaining }; },
+      // Stage K: the daily loss stop holds a signal before any model call.
+      kernelHold,
+      // Delivery 3b T10: the review holds and the review budget keep, only while model exits are on (absent: exactly the earlier service).
+      // A reviewer that cannot be constructed holds new AI buys and keeps the review share.
+      ...(reviewsOn ? {
+        reviewHold: (agentId: string) => { const service = reviewer(); return service ? service.hold(agentId) : "reviews_unavailable" as const; },
+        reviewKeep: (agentId: string) => { const service = reviewer(); return service ? service.keepNeeded(agentId) : true; },
+      } : {}),
+      judgment,
+      // K1: the top-N holder share reads (version 1: two Balchemy-provided sources must agree; version 2: the gateway alone, F7).
+      readEntryRpc: (agentId) => holderShareReader(agentId),
+      // Data phase 0a: the token-fact read of a tax filter or a creator list (owner endpoint alone, else both Balchemy sources).
+      readEntryFactsRpc: (agentId) => entryFactsReader(agentId),
       // K4: launchpad signals are decided only for a subscribed, live launchpad.
       launchpads: { prepare: (agentId, bindingDigest, signal) => launchpads().prepare(agentId, bindingDigest, signal),
         admitted: (agentId, receipt) => launchpadAdmitted(agentId, receipt) },
@@ -832,19 +1320,50 @@ export async function startRunnerDaemon(options: {
         localProfileId: options.ownerId, instanceId, readLease: (id) => runtimeBridge.activeLease(id), pacer: assessmentPacer },
         agentId, input, signal, timeoutMs),
       rules: { read: (agentId, chain) => rules().readForConversation(agentId, chain),
-        propose: (jobId, view, source) => rules().proposeForConversation(jobId, view, source) },
+        propose: (jobId, view, source) => rules().proposeForConversation(jobId, view, source),
+        // Canary finding 19: a dry compile before any proposal. The card skips its stop-loss check exactly when the guardrails status this
+        // daemon reports says enabled and mode "guardrails" (cockpit guardrailsMode "signed"), so the same predicate decides here;
+        // switched off (the shipped build) a stop-loss is always required.
+        check: (agentId, view, source) => checkConversationRuleDraft(view, source, !(guardrailsEnabled && guardrailsMode(agentId))) },
       // S4: the owner's chat may only propose caps; the proposal store has no ledger access.
       spendCaps: { propose: (agentId, caps) => spendCapProposals().propose(agentId, caps, Date.now()) },
+      // Cockpit UX T4/T8, review F-03: the first setup is open until the setup card's batch is saved: the Solana rules, the spend limits and
+      // the buy size (setup-steps.ts firstSetupOpen; the same facts the setup guide reads below); a fact that cannot be read counts as not saved.
+      readSetupOpen: async (agentId, signal) => {
+        const rulesState = rules().readConfirmedRevision(agentId, "solana").head.state === "empty" ? "empty" as const : "present" as const;
+        let limits: "set" | "unset" | "unknown" = "unknown";
+        try {
+          // In guardrails mode the signed guardrails are the limits (the legacy caps are not used), as the cockpit's limits reader says.
+          if (guardrailsEnabled && guardrailsMode(agentId)) limits = "set";
+          else {
+            const spend = ledger().status(agentId, Date.now());
+            limits = spend.configured && spend.limits.perTrade.kind !== "unset" && spend.limits.daily.kind !== "unset" ? "set" : "unset";
+          }
+        } catch { limits = "unknown"; }
+        let sizing: "set" | "missing" | "unknown" = "unknown";
+        try {
+          const response = await brain().handleSizing(parsePrivateSizingRequest({ channel: "private_sizing", version: 1, id: randomUUID(),
+            localProfileId: options.ownerId, instanceId, agentId, action: "status" }), signal);
+          sizing = response.ok && response.data.kind === "status" ? (response.data.status.policy !== null ? "set" : "missing") : "unknown";
+        } catch { sizing = "unknown"; }
+        return firstSetupOpen({ rules: rulesState, limits, sizing });
+      },
       // The cockpit guide's view of the setup: the same readers arming checks, reduced to closed values and public facts.
       readSetup: async (agentId, signal) => privateSetupContext(await readPrivateSetupFacts({
         paired: () => readPairingAdoption({ directory: store.directory, localProfileId: options.ownerId, agentId }) !== undefined,
         wallet: () => tradingWallets().status(agentId),
         walletLinked: () => bindings().record(agentId)?.state === "active",
-        rpc: () => privateSetupRpc(solanaRpc().status(agentId).endpoint?.class ?? null, balchemyRpc.status(agentId).state),
+        // A4a: version 2 reads the gateway status (a held grant's `state` stays ready while its token is expired; privateSetupRpcGateway).
+        rpc: () => privateSetupRpcFromStatus(solanaRpc().status(agentId).endpoint?.class ?? null, routingAccess.mode === "v1"
+          ? { provided: routingAccess.access.status(agentId) } : { gateway: routingAccess.access.status(agentId) }),
         rpcSourcesDisagree: () => balchemyRpc.status(agentId).reason === "rpc_sources_disagree",
         limits: () => { const spend = ledger().status(agentId, Date.now()); return spend.configured && spend.limits.perTrade.kind !== "unset" && spend.limits.daily.kind !== "unset"; },
         rules: () => { const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
-          return { present: head.state !== "empty", automatic: revision !== null && isBehaviorRuleApprovalAutomatic(revision, PRIVATE_RULE_EXECUTION_OPTIONS) }; },
+          // Main-session decision (28 Nov 2026): under the judgment seam a judgment head's approval is read from the record, exactly as
+          // the cockpit checklist reads it (privateRuleApproval); otherwise (production) the live execution options decide, as before.
+          return { present: head.state !== "empty", automatic: revision !== null && (judgment.entries && privateJudgmentRevision(revision)
+            ? privateRuleApproval(revision.compiled, revision.rules) === "automatic_within_limits"
+            : isBehaviorRuleApprovalAutomatic(revision, liveOptions)) }; },
         sizing: async () => {
           const response = await brain().handleSizing(parsePrivateSizingRequest({ channel: "private_sizing", version: 1, id: randomUUID(),
             localProfileId: options.ownerId, instanceId, agentId, action: "status" }), signal);
@@ -852,6 +1371,21 @@ export async function startRunnerDaemon(options: {
           return response.data.status.policy !== null;
         },
         armed: () => readRuntimeState(agentId)?.mode === "live_armed",
+        // Delivery 3a-1: only under the judgment entries seam, and only for a judgment head (otherwise the facts JSON is unchanged).
+        ...(judgment.entries ? { judgment: () => {
+          const { revision } = rules().readConfirmedRevision(agentId, "solana");
+          if (!privateJudgmentRevision(revision) || !revision) return null;
+          const spend = ledger().status(agentId, Date.now()).limits;
+          let sources = false;
+          try { sources = (launchpads().subscription(agentId)?.launchpadIds.length ?? 0) > 0; } catch { sources = false; }
+          let stop = false;
+          try { stop = privateRuleStopLossStated({ compilerVersion: revision.compilerVersion, status: revision.compilationStatus, chain: revision.chain,
+            source: revision.source, rules: revision.rules, rulesDigest: revision.rulesDigest, compiled: revision.compiled,
+            compiledDigest: revision.compiledDigest, diagnostics: revision.diagnostics }); } catch { stop = false; }
+          return { missing: [...(spend.perTrade.kind === "lamports" ? [] : ["per_trade_cap" as const]),
+            ...(spend.daily.kind === "lamports" ? [] : ["daily_cap" as const]), ...(sources ? [] : ["sources" as const]),
+            ...(stop ? [] : ["stop_loss" as const])] };
+        } } : {}),
       })),
     });
     return privateBrain;
@@ -903,8 +1437,8 @@ export async function startRunnerDaemon(options: {
   };
   /** Every current value the authority watermark covers (private-authority-seal.ts PrivateAuthorityCurrent). The model is the active
    * model, else the saved (vault) one, so a restart (model locked until unlocked) compares the same saved model. Throws when any of it
-   * cannot be read (every caller fails closed). */
-  const authorityCurrent = async (agentId: string, signal?: AbortSignal): Promise<PrivateAuthorityCurrent> => {
+   * cannot be read (every caller fails closed). `ownerIdentity` (A2 security F1, the seal card's status only): see repinIdentity. */
+  const authorityCurrent = async (agentId: string, signal?: AbortSignal, ownerIdentity?: PairingOwnerApprovalIdentity): Promise<PrivateAuthorityCurrent> => {
     const limits = ledger().status(agentId, Date.now()).limits;
     const sizing = await readSizingPolicy(agentId, signal);
     const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
@@ -920,10 +1454,16 @@ export async function startRunnerDaemon(options: {
     const autonomy = await autonomyStatus(agentId, signal);
     const subscription = launchpads().subscription(agentId);
     const price = budget.modelPrice;
-    return { caps: { perTrade: limits.perTrade, daily: limits.daily, perTradeBasis: limits.perTradeBasis, dailyBasis: limits.dailyBasis },
+    // A2: present only once a guardrails record (or an unreadable guardrails file) exists, so a legacy watermark stays v1 byte for byte.
+    const signedGuardrails = guardrails().current(agentId, ownerIdentity);
+    return { ...(signedGuardrails !== undefined ? { guardrails: signedGuardrails } : {}), caps: { perTrade: limits.perTrade, daily: limits.daily, perTradeBasis: limits.perTradeBasis, dailyBasis: limits.dailyBasis,
+      // Stage K (D-20261202-02): sealed inside the caps, present only when set.
+      ...(limits.openTotal ? { openTotal: limits.openTotal } : {}), ...(limits.dailyLoss ? { dailyLoss: limits.dailyLoss } : {}) },
       sizing: sizing ? { amountSol: sizing.amountSol, slippageBps: sizing.slippageBps } : null,
       rules: { revisionId: head.revisionId, parentRevisionId: revision ? revision.parentRevisionId : null, headProposal,
-        approvalMode: revision ? (isBehaviorRuleApprovalAutomatic(revision, PRIVATE_RULE_EXECUTION_OPTIONS) ? "automatic_within_limits" : "approval_required") : null },
+        approvalMode: revision ? (isBehaviorRuleApprovalAutomatic(revision, liveOptions) ? "automatic_within_limits" : "approval_required") : null },
+      // A4a: only the owner endpoint is sealed. The version 2 gateway origin and path, the witness hosts and the enforcement constant are
+      // compiled constants with no runtime override, and the gateway token is ephemeral and pinned to that origin: nothing to seal.
       rpc: endpoint ? { url: endpoint.url } : null, model,
       budget: { dailyLimitMicroUsd: budget.policy.dailyLimitMicroUsd },
       modelPrice: price ? { provider: price.provider, model: price.model, inputMicroUsdPerMillion: price.inputMicroUsdPerMillion,
@@ -935,8 +1475,69 @@ export async function startRunnerDaemon(options: {
    * `state_unavailable` (never covered: arming then arms exits-only, so a corrupt vault or mirror never blocks stop-loss and take-profit,
    * while every new buy and entries_resume stay refused until it reads again). */
   const verifyAuthority = async (agentId: string, signal?: AbortSignal): Promise<PrivateAuthorityCheck> => {
-    try { return seals().verify(agentId, await authorityCurrent(agentId, signal)); }
-    catch { return { ok: false, code: "state_unavailable" }; }
+    try {
+      const current = await authorityCurrent(agentId, signal);
+      const check = seals().verify(agentId, current);
+      if (!check.ok) return check;
+      // A2 latch (plan sections 2.2-2.3): sealed guardrails govern new buys only through the usage block of the spend ledger (v3, T5).
+      // Until that block exists and verifies, a latched agent's new buys stay held; exits are never checked here.
+      if (current.guardrails && !guardrailsUsageReady(agentId)) return { ok: false, code: "guardrails_unsealed" };
+      // A2 (switched on): the legacy mode holds only after this run's recovery read answered that Balchemy has no guardrails record.
+      if (guardrailsEnabled && !current.guardrails && guardrailsCheck.get(agentId) !== "none") return { ok: false, code: "guardrails_check_unavailable" };
+      return check;
+    } catch { return { ok: false, code: "state_unavailable" }; }
+  };
+  /** A2 T5: the v3 ledger's usage block verifies (its `guardrail_usage` tag and sums) and counts under the sealed latch (a block of an earlier
+   * record is moved to it first, with the K2 reset). A missing, broken or newer block, or a latch that cannot be read, is not ready (new buys
+   * held; the owner's rebuild_usage repairs a missing or broken one). */
+  const guardrailsUsageReady = (agentId: string): boolean => {
+    let sealed: PrivateGuardrailsSealed | null;
+    try { sealed = seals().sealedGuardrails(agentId); } catch { return false; }
+    return sealed !== null && ledger().syncUsage(agentId, usageLatch(sealed), Date.now()) === "ready";
+  };
+  /** The recovery read (plan section 2.2, H4) of one agent, switched on only: before arming, an entries resume and the seal step. A verified
+   * record is stored, never sealed here: the watermark shows it as looser (new buys held, exits armed) until the owner's seal card installs
+   * it with the passphrase (or a polled signature of a challenge this run opened seals it; a request never does, re-verify D2 N3). Never throws. */
+  const recoverGuardrails = async (agentId: string, signal?: AbortSignal): Promise<void> => {
+    if (!guardrailsEnabled) return;
+    let found: PrivateGuardrailsSealed | null;
+    try { found = await guardrails().recover(agentId, signal); }
+    catch (error: unknown) {
+      // G1 item 3: Balchemy answered, but its evidence did not verify here: said apart from no answer, so it never reads as a network problem.
+      guardrailsCheckMiss.set(agentId, isRecord(error) && error.code === "approval_mismatch" ? "unverified" : "unanswered");
+      guardrailsCheck.set(agentId, "unavailable"); return;
+    }
+    guardrailsCheck.set(agentId, found ? "found" : "none");
+    // A2 security G1 item 3: the newest signed version Balchemy reports anchors entries and every seal write for the rest of this run (a
+    // seal, mark and guardrails file put back together below it hold new buys; exits are never checked against it).
+    if (found) { try { seals().noteGuardrailsReported(agentId, found); } catch { /* Closing: nothing is armed or sealed any more. */ } }
+  };
+  /** True when `sealed` (the verified latch) already holds `next` or a newer record of the same trading-wallet binding. */
+  const guardrailsSealedAtLeast = (sealed: PrivateGuardrailsSealed | null, next: PrivateGuardrailsSealed): boolean =>
+    sealed !== null && sealed.walletBindingId === next.walletBindingId && sealed.version >= next.version;
+  /** The sealed latch version of the ACTIVE binding (0: none, or a latch of another binding): versions are per binding. */
+  const guardrailsFloor = (agentId: string, sealed: PrivateGuardrailsSealed | null): number => {
+    let active: { walletBindingId: string } | undefined;
+    try { active = activeBinding(agentId); } catch { active = undefined; }
+    return sealed && active && sealed.walletBindingId === active.walletBindingId ? sealed.version : 0;
+  };
+  /** Plan section 2.7 fourth re-seal path: a guardrails record verified against the pinned owner wallet re-seals only the guardrails field,
+   * and only when it is newer than the sealed latch of its binding (or the seal is v1). No valid seal: nothing here (the owner's seal card
+   * installs it). Never throws: the watermark then shows the record as looser until it is sealed. */
+  const sealNewerGuardrails = async (agentId: string, record: PrivateGuardrailsSealed): Promise<void> => {
+    try {
+      if (closing || !seals().exists(agentId)) return;
+      if (guardrailsSealedAtLeast(seals().sealedGuardrails(agentId), record)) return;
+      // D2 F1: a new signed record is sealed at exactly its signed values (a new record resets the local values): an untagged local value
+      // in the guardrails file is never sealed by this path.
+      const next: PrivateGuardrailsSealed = { ...structuredClone(record), local: structuredClone(record.signed) };
+      const current = await authorityCurrent(agentId);
+      // A2 T5: a first latch seeds the usage block first (a failure seals nothing: the record stays looser, the seal card retries).
+      seedGuardrailUsage(agentId, next);
+      seals().sealGuardrails(agentId, next, current);
+      // A later record moves the block to it (K2 reset) at once; otherwise the next authority check does.
+      guardrailsUsageReady(agentId);
+    } catch { /* The seal stays as it was. */ }
   };
   /** The entry choke point's refusal reason (null: covered). The stores keep their snapshot in memory once opened, but a record absent
    * at arm (an RPC, budget, launchpad or seal file) is probed on disk again at each read, so a file planted mid-run is caught here. */
@@ -948,24 +1549,50 @@ export async function startRunnerDaemon(options: {
    * values still satisfy is re-sealed at them (a tightening, `onlyIfTighter`); after a PROVEN raising change it is re-sealed only when the
    * looser fields are exactly that frame's own fields (`fields`), so nothing else is ever sealed by the way; a looser launchpad field only
    * when the current mirror ids are within the proven frame's ids (`proven`), else the hold stays and the seal card shows it. A missing or invalid seal is
-   * never created here (the owner's seal step is the only first seal), and a locked wallet leaves it as it was. Never throws. */
-  const resealAuthority = async (agentId: string, fields: readonly PrivateAuthorityField[], proof: SocketProofPass,
-    proven?: { launchpadIds: readonly string[] }): Promise<void> => {
-    if (!proof.gated || closing) return;
+   * never created here (the owner's seal step is the only first seal), and a locked wallet leaves it as it was. Never throws.
+   * A2 D2 F1: the sealed guardrails value is kept verbatim by every other channel's re-seal; `guardrailsLimits` (the owner socket's
+   * gate-classified tighten or relax_within_signed frame only) re-seals the sealed record with exactly the frame's local values, and only
+   * while the stored record is that same sealed record (never from the untagged file's local values, never another record).
+   * Review K-2b: a looser `caps` field is re-sealed after a proven frame only when no kernel limit the frame did NOT set or clear
+   * (`kernelKeys`: the keys the frame named) is removed or higher than its sealed value, so a limit dropped from the ledger outside Balchemy
+   * is never sealed away by an unrelated per-buy or daily raise: the hold stays for the owner's seal card and the result is `kernel_held`
+   * (the caller's reply says so). */
+  const resealAuthority = async (agentId: string, fields: readonly PrivateAuthoritySealField[], proof: SocketProofPass,
+    proven?: { launchpadIds: readonly string[] }, guardrailsLimits?: RunnerGuardrailsLimits,
+    kernelKeys: readonly PrivateKernelLimitKey[] = []): Promise<"kernel_held" | undefined> => {
+    if (!proof.gated || closing) return undefined;
     try {
       // No seal record (a partial one counts as present): nothing can be re-sealed here, so none of the other stores is read for it.
-      if (!seals().exists(agentId)) return;
-      const current = await authorityCurrent(agentId);
-      if (closing) return;
+      if (!seals().exists(agentId)) return undefined;
+      let current: PrivateAuthorityCurrent = await authorityCurrent(agentId);
+      if (closing) return undefined;
       const sealStore = seals();
+      if (guardrailsLimits) {
+        const sealed = sealStore.sealedGuardrails(agentId);
+        if (!sealed || !current.guardrails || !privateGuardrailsSameRecord(sealed, current.guardrails)) return undefined;
+        current = { ...current, guardrails: { ...structuredClone(sealed), local: privateGuardrailsTighter(sealed.signed, guardrailsLimits) } };
+      }
+      const guardrailsFrame = guardrailsLimits ? { guardrailsFrame: true } : {};
       const check = sealStore.verify(agentId, current);
-      if (check.ok) { sealStore.seal(agentId, current, { onlyIfTighter: true }); return; }
+      // A2 T8 (K3 = a): while a signed bankroll amount hides the launchpad field from the comparison, a re-seal writes only launchpad ids
+      // already sealed or named by this proven frame, so a Hub change is never sealed by the way (private-authority-seal.ts).
+      const provenLaunchpadIds = proof.proven && proven ? proven.launchpadIds : [];
+      if (check.ok) { sealStore.seal(agentId, current, { onlyIfTighter: true, provenLaunchpadIds, ...guardrailsFrame }); return undefined; }
       if (proof.proven && check.code === "authority_unsealed" && check.reason === "looser" && check.looser.every((field) => fields.includes(field))
         // The launchpad field is re-sealed only at ids the proven frame named: the mirror read now may already be another (proof-free) refresh.
         && (!check.looser.includes("launchpads") || (proven !== undefined && privateLaunchpadsWithinProven(current.launchpads.ids, proven.launchpadIds)))) {
-        sealStore.seal(agentId, current);
+        if (check.looser.includes("caps")) {
+          // Review K-2b: the sealed caps (present while `caps` is looser; absent, nothing is sealed) against the current kernel limits.
+          const sealedCaps = sealStore.status(agentId, current).sealedCaps;
+          if (!sealedCaps) return undefined;
+          for (const key of PRIVATE_KERNEL_LIMIT_KEYS) {
+            if (!kernelKeys.includes(key) && kernelCapRaise(sealedCaps[key], current.caps[key])) return "kernel_held";
+          }
+        }
+        sealStore.seal(agentId, current, { provenLaunchpadIds, ...guardrailsFrame });
       }
     } catch { /* The seal stays as it was: arming and new buys report authority_unsealed until the owner's seal step. */ }
+    return undefined;
   };
   /** Plan section A2: the socket proof of one frame (owner socket only; never applyControl, which is also the Hub path). Order: classify
    * against the stored value; a frame that raises nothing passes without any passphrase check (no free oracle); a raising frame needs the
@@ -1006,9 +1633,31 @@ export async function startRunnerDaemon(options: {
     if (closing) return { ok: false, code: "closing" };
     return { ok: true, proven: true };
   };
+  /** A2 security F1 (plan decision (a) of 25 Nov 2026): the owner identity the seal card re-pins when the sealed owner pin does not verify
+   * (missing, broken, or another pairing) while a guardrails record is stored but unreadable (a lost pin makes every guardrails record
+   * unverifiable), or G3: no guardrails file is stored although a latch was seen (the recovery read needs the pin too): the plaintext pairing record the card shows and pins. Undefined otherwise (legacy mode, a verifying pin, a locked wallet,
+   * a readable or no record), so every other card is exactly as before. Never throws. */
+  const repinIdentity = (agentId: string): PairingOwnerApprovalIdentity | undefined => {
+    try {
+      const stored = guardrails().current(agentId);
+      // A2 security G3: with no guardrails file at all (undefined) the pin is just as lost for the recovery read, which needs it; that applies
+      // only once a latch was seen (this run, or the persisted mark), so a first-ever pin of an agent without guardrails is unchanged.
+      if (stored === undefined ? !(guardrailsEnabled && seals().latchSeen(agentId)) : (!guardrailsMode(agentId) || stored !== null)) return undefined;
+      try { pins().identity(agentId); return undefined; }
+      catch (error: unknown) {
+        const code = isRecord(error) ? error.code : undefined;
+        if (code !== "owner_pin_missing" && code !== "owner_pin_invalid" && code !== "owner_pin_mismatch") return undefined;
+      }
+      return readPairingOwnerApprovalIdentity({ directory: store.directory, localProfileId: options.ownerId, agentId });
+    } catch { return undefined; }
+  };
   /** Plan section B3 (amendments section C): the owner's seal step. `status` shows what the card shows; `seal` needs the trading-wallet
    * passphrase regardless of PRIVATE_SOCKET_PROOF_ENFORCED, re-reads everything and refuses any difference from what was shown, then pins
-   * the owner wallet and seals the settings in one synchronous section (nothing is written when any check fails). */
+   * the owner wallet and seals the settings in one synchronous section (nothing is written when any check fails). A2 security F1: while
+   * repinIdentity applies, the card shows the guardrails checked against the pairing record it pins, and the seal writes the pin FIRST
+   * (after the passphrase and the card's own pairing checks), then runs the recovery read and re-reads the guardrails under the new pin; a
+   * later refusal then leaves only that pin written. Otherwise (switched on) a seal whose recovery read ran without a verifying pin (a fresh
+   * agent's first seal) runs that read once more after the pin and the watermark are written; it seals nothing. */
   const ownerPinExchange = async (request: PrivateOwnerPinRequest, signal: AbortSignal): Promise<PrivateOwnerPinResponse> => {
     const refusedWith = (error: unknown): PrivateOwnerPinResponse => {
       const code = isRecord(error) ? error.code : undefined;
@@ -1019,7 +1668,7 @@ export async function startRunnerDaemon(options: {
     try {
       const pinStore = pins(); const sealStore = seals();
       if (request.action === "status") {
-        const current = await authorityCurrent(agentId, signal);
+        const current = await authorityCurrent(agentId, signal, repinIdentity(agentId));
         return privateOwnerPinSuccess(request, { kind: "status", pin: pinStore.status(agentId), authority: sealStore.status(agentId, current) });
       }
       const wallet = tradingWallets().status(agentId);
@@ -1029,21 +1678,198 @@ export async function startRunnerDaemon(options: {
       if (request.passphrase === undefined) return privateOwnerPinFailure(request, "proof_required");
       try { await tradingWallets().verifyPassphrase(agentId, request.passphrase, signal); }
       catch (error: unknown) { return privateOwnerPinFailure(request, proofRefusal(error)); }
+      // A2 security G1 item 5: a held anti-rollback mark file refuses every seal write; named before anything (the pin included) is written.
+      if (sealStore.markHeld(agentId)) return privateOwnerPinFailure(request, "authority_mark_held");
+      const pinFields = { ownerAddress: request.ownerAddress, bindingDigest: request.bindingDigest, frontendOrigin: request.frontendOrigin,
+        serverAgentId: request.serverAgentId, chainId: request.chainId, runnerFingerprint: request.runnerFingerprint };
+      // A2 security F1: a lost or broken pin makes the guardrails unverifiable and every repair path needs the pin, so the card's pin is written
+      // first (its own checks of every shown pairing field apply) and the guardrails are re-read under it below.
+      let pin: ReturnType<PrivateOwnerPins["seal"]> | undefined;
+      if (repinIdentity(agentId)) pin = pinStore.seal(agentId, pinFields);
+      // PLAN-A2 T11 observation: the recovery read needs a verifying pin; without one (a fresh legacy agent's first seal) it never reaches
+      // Balchemy, so it is run once more after this step wrote the pin (below).
+      let pinVerified = true;
+      if (guardrailsEnabled) { try { pinStore.identity(agentId); } catch { pinVerified = false; } }
+      // A2 (switched on): the recovery read first, so a newer signed record Balchemy holds is stored (then shown: the digest the card showed no
+      // longer matches, and the card opens again with it) and an older record put back on disk is never sealed over it.
+      await recoverGuardrails(agentId, signal);
       const current = parsePrivateAuthorityCurrent(await authorityCurrent(agentId, signal));
       if (closing) return privateOwnerPinFailure(request, "closing");
+      // A2 latch: an unreadable guardrails state is never sealed (only a new signature repairs it); refused before the pin is written (unless the
+      // F1 re-pin above wrote it: a new request can then be opened under it).
+      if (current.guardrails === null) return privateOwnerPinFailure(request, "guardrails_unsealed");
+      // A2 security F3: a run that saw a sealed latch (F2: also an earlier run, through the persisted mark) never seals a state without guardrails
+      // while the recovery read has not answered that Balchemy holds none (both files removed: the seal step must not drop the stop cap).
+      if (guardrailsEnabled && current.guardrails === undefined && guardrailsCheck.get(agentId) !== "none" && sealStore.latchSeen(agentId)) {
+        return privateOwnerPinFailure(request, "guardrails_check_unavailable");
+      }
+      // A2 D2 F6: the recovery read did not answer, so a newer record Balchemy may hold is unknown: a record on disk that no verified sealed
+      // latch already covers (at least its version for its binding) is never sealed then (it could be an older record put back).
+      if (guardrailsEnabled && current.guardrails && guardrailsCheck.get(agentId) === "unavailable") {
+        let covered = false;
+        try { covered = guardrailsSealedAtLeast(sealStore.sealedGuardrails(agentId), current.guardrails); } catch { covered = false; }
+        if (!covered) return privateOwnerPinFailure(request, "guardrails_check_unavailable");
+      }
       // Synchronous from here: the shown settings, then the pin (it re-reads the pairing record, checks every shown pairing field (address,
-      // digest, Hub origin, Hub agent id, network id, runner key fingerprint) and the last six characters), then the watermark at exactly the
-      // values just compared.
+      // digest, Hub origin, Hub agent id, network id, runner key fingerprint)), then the watermark at exactly the values just compared.
       if (privateAuthorityViewDigest(privateAuthorityView(current)) !== request.authorityDigest) return privateOwnerPinFailure(request, "shown_mismatch");
-      const pin = pinStore.seal(agentId, { ownerAddress: request.ownerAddress, bindingDigest: request.bindingDigest, frontendOrigin: request.frontendOrigin,
-        serverAgentId: request.serverAgentId, chainId: request.chainId, runnerFingerprint: request.runnerFingerprint, suffix: request.suffix });
+      // A2 T5: sealing a first guardrails record seeds the usage block first (before the pin is written; nothing is sealed when it fails).
+      if (current.guardrails) {
+        try { seedGuardrailUsage(agentId, current.guardrails); } catch { return privateOwnerPinFailure(request, "state_unavailable"); }
+      }
+      pin ??= pinStore.seal(agentId, pinFields);
       let authority: ReturnType<PrivateAuthoritySeals["seal"]>;
       // The pin is already written: a watermark that could not be written leaves an unknown outcome (the card shows the status again).
       try { authority = sealStore.seal(agentId, current, { shownDigest: request.authorityDigest }); }
-      catch { return privateOwnerPinFailure(request, "write_outcome_unknown"); }
-      try { return privateOwnerPinSuccess(request, { kind: "sealed", pin, authority }); }
+      catch (error: unknown) {
+        // A2: the seal refused to drop the guardrails latch or move it to an older record (nothing of the seal was written).
+        const code = isRecord(error) ? error.code : undefined;
+        return privateOwnerPinFailure(request, code === "guardrails_unsealed" || code === "authority_mark_held" ? code : "write_outcome_unknown");
+      }
+      // PLAN-A2 T11 observation: the read above ran without a verifying pin, so it could not answer; it runs once under the pin just written,
+      // so a legacy agent Balchemy holds no record for is not held until a second seal step. Nothing here is sealed: an unanswered read keeps
+      // legacy buys held (guardrails_check_unavailable); a record found is stored and shown as looser (new buys held) until the seal card
+      // installs it.
+      if (guardrailsEnabled && !pinVerified && guardrailsCheck.get(agentId) === "unavailable") await recoverGuardrails(agentId, signal);
+      // A2 security G1 item 3 (display only): sealed under guardrails while this exchange's recovery read did not count (F6 let it through
+      // only because the sealed latch already covers the record on disk).
+      const serverCheck = current.guardrails ? guardrailsServerCheck(agentId) : undefined;
+      try { return privateOwnerPinSuccess(request, { kind: "sealed", pin, authority, ...(serverCheck ? { serverCheck } : {}) }); }
       catch { return privateOwnerPinFailure(request, "write_outcome_unknown"); }
     } catch (error: unknown) { return refusedWith(error); }
+  };
+  /** A2 guardrails channel (plan section 2.7), after the socket gate. `request`: the recovery read (a newer record not sealed yet refuses
+   * `authority_unsealed`: the seal card installs it, re-verify D2 N3), a re-check of an unproven frame against what is sealed now (looser: `proof_required`), then one create at the next version.
+   * `poll`: verified against the pinned owner wallet, stored, then sealed through the fourth path. `tighten` / `relax_within_signed`: the local
+   * values, then the re-seal of a gated save. `settle_unaccounted` / `rebuild_usage`: the usage block arrives with T5. Never throws. */
+  /** A2 T7: the usage block under the SEALED latch for `status` (the panel and the settle list): null without a latch or when the block
+   * cannot be read or checked now (a locked wallet), never a guessed 0. Unaccounted: open entries no open position carries. Never throws. */
+  const guardrailsStatusUsage = (agentId: string): PrivateGuardrailsStatusUsage | null => {
+    try {
+      if (!seals().sealedGuardrails(agentId)) return null;
+      const view = ledger().usageView(agentId);
+      if (!view) return null;
+      const tracked = new Set((positions()?.positions(agentId) ?? []).filter((item) => item.state !== "closed").map((item) => item.entry.reservationId));
+      // D3 F4: a buy still in flight or awaiting its position is not unaccounted.
+      for (const id of usageInFlight(agentId)) tracked.add(id);
+      const open = (ledger().usageOpenEntries(agentId) ?? []).filter((item) => !tracked.has(item.reservationId));
+      return { ...view, unaccounted: open.slice(0, PRIVATE_GUARDRAILS_UNACCOUNTED_MAX),
+        unaccountedMore: Math.max(0, open.length - PRIVATE_GUARDRAILS_UNACCOUNTED_MAX) };
+    } catch { return null; }
+  };
+  /** A2 T7 `stop_preview` (read only; plan sections 2.5 and 2.7, M8): what a stop-loss guardrail of `next` does to each open position at the
+   * exit worker's last complete valuation (no new price is read and the worker is never started for it). The current stop is the one the
+   * exit applies now (the snapshot capped by the sealed guardrail); the next one is the snapshot capped by `next`. No valuation, one for
+   * other units or an old one: `unknown` (it may sell). It never feeds the socket gate's class (that counts open trades only). */
+  const guardrailsStopPreview = (agentId: string, next: number, nowMs: number): { items: PrivateGuardrailsStopPreviewItem[]; more: number } => {
+    const open = (positions()?.positions(agentId) ?? []).filter((item) => item.state !== "closed");
+    let sealedStop: number | null = null;
+    try { sealedStop = guardrailStop(agentId, null)?.maxStopLossBps ?? null; } catch { sealedStop = null; }
+    const items = open.map((position): PrivateGuardrailsStopPreviewItem => {
+      // Delivery 3a-1: a position read with no automatic stop (null) shows its current stop as none; the candidate guardrail is its next one.
+      const stopBps = privateCappedExit(position.exit, sealedStop).stopLossBps;
+      const nextStopBps = privateCappedExit(position.exit, next).stopLossBps ?? next;
+      const valuation = exitWorker?.valuation(agentId, position.positionId);
+      const base = { tokenMint: position.tokenMint, costLamports: position.costLamports, stopBps, nextStopBps };
+      if (!valuation) return { ...base, outcome: "unknown", valueLamports: null, observedAt: null };
+      const seen = { valueLamports: valuation.valueLamports, observedAt: valuation.observedAtMs };
+      const remaining = BigInt(position.remainingUnits); const original = BigInt(position.originalUnits);
+      if (valuation.units !== position.remainingUnits || remaining <= 0n || nowMs - valuation.observedAtMs > PRIVATE_GUARDRAILS_PREVIEW_MAX_AGE_MS) {
+        return { ...base, outcome: "unknown", ...seen };
+      }
+      // private-exit-triggers.ts: norm = floor(value x original / remaining); stop-loss when norm x 10000 <= cost x (10000 - stop).
+      const norm = BigInt(valuation.valueLamports) * original / remaining;
+      const sells = norm * 10_000n <= BigInt(position.costLamports) * BigInt(10_000 - nextStopBps);
+      return { ...base, outcome: sells ? "sells" : "keeps", ...seen };
+    });
+    return { items: items.slice(0, PRIVATE_GUARDRAILS_PREVIEW_MAX), more: Math.max(0, items.length - PRIVATE_GUARDRAILS_PREVIEW_MAX) };
+  };
+  const guardrailsExchange = async (request: PrivateGuardrailsRequest, gate: SocketProofPass, signal: AbortSignal): Promise<PrivateGuardrailsResponse> => {
+    const agentId = request.agentId;
+    const refused = (error: unknown): PrivateGuardrailsResponse => {
+      const code = isRecord(error) ? error.code : undefined;
+      return privateGuardrailsFailure(request, typeof code === "string" && (PRIVATE_GUARDRAILS_CHANNEL_ERRORS as readonly string[]).includes(code)
+        ? code as PrivateGuardrailsChannelError : "state_unavailable");
+    };
+    try {
+      const guardrailStore = guardrails();
+      if (request.action === "status") {
+        const current = guardrailStore.current(agentId);
+        return privateGuardrailsSuccess(request, { kind: "status", status: { enabled: guardrailsEnabled, mode: guardrailsMode(agentId) ? "guardrails" : "legacy",
+          check: guardrailsCheck.get(agentId) ?? null, signed: guardrailStore.signed(agentId), effective: guardrailsStatusEffective(agentId, current),
+          usage: guardrailsStatusUsage(agentId) } });
+      }
+      if (!guardrailsEnabled) return privateGuardrailsFailure(request, "guardrails_unavailable");
+      if (request.action === "stop_preview") {
+        const preview = guardrailsStopPreview(agentId, request.maxStopLossBps, Date.now());
+        return privateGuardrailsSuccess(request, { kind: "stop_preview", items: preview.items, more: preview.more });
+      }
+      if (request.action === "settle_unaccounted" || request.action === "rebuild_usage") {
+        // A2 T5 (plan sections 2.3, 2.7): both after the passphrase proof, under a verified sealed latch only.
+        const sealed = seals().sealedGuardrails(agentId);
+        if (!sealed) return privateGuardrailsFailure(request, "not_signed");
+        if (request.action === "rebuild_usage") {
+          const usage = ledger().rebuildUsage(agentId, usageLatch(sealed), usageHoldings(agentId), Date.now());
+          return privateGuardrailsSuccess(request, { kind: "usage", usage });
+        }
+        // Only an entry no open position carries (a position the ledger tracks settles through its exits). D3 F4: nor one whose buy is still in
+        // flight or awaits its position (it will open one); an unreadable journal refuses (state_unavailable).
+        const tracked = (positions()?.positions(agentId).some((item) => item.state !== "closed" && item.entry.reservationId === request.reservationId) ?? false)
+          || usageInFlight(agentId).has(request.reservationId);
+        if (tracked) return privateGuardrailsFailure(request, "usage_entry_tracked");
+        return privateGuardrailsSuccess(request, { kind: "usage", usage: ledger().settleUnaccounted(agentId, request.reservationId, Date.now()) });
+      }
+      if (request.action === "request") {
+        const limits = request.limits;
+        const link = await guardrailStore.request(agentId, limits, signal, async (recovered) => {
+          guardrailsCheck.set(agentId, recovered ? "found" : "none");
+          // D1 F2, re-verify D2 N3: a newer record Balchemy holds (stored by the recovery read) is never sealed by a request: the owner was
+          // shown only the new request's values, never the recovered ones. It refuses authority_unsealed (nothing is created), so the client
+          // opens the seal card, which shows the recovered values and seals them with the passphrase, then sends the request again.
+          if (recovered && !guardrailsSealedAtLeast(seals().sealedGuardrails(agentId), recovered)) throw new PrivateGuardrailsSocketRefusal("authority_unsealed");
+          const sealed = seals().sealedGuardrails(agentId);
+          // The frame was classified before the read: one that is looser than what is sealed now needs the proof it did not carry.
+          if (!gate.proven && proofEnforced && privateGuardrailsRequestRaises(sealed, limits)) throw new PrivateGuardrailsSocketRefusal("proof_required");
+          return guardrailsFloor(agentId, sealed);
+        });
+        // D2 F3: only a challenge this daemon run opened through the socket gate is sealed when its signature arrives.
+        const opened = gatedChallenges.get(agentId) ?? [];
+        gatedChallenges.set(agentId, [...opened.filter((id) => id !== link.challengeId), link.challengeId].slice(-GATED_CHALLENGES_MAX));
+        return privateGuardrailsSuccess(request, { kind: "link", link });
+      }
+      if (request.action === "poll") {
+        let floor = 0;
+        try { floor = guardrailsFloor(agentId, seals().sealedGuardrails(agentId)); } catch { floor = 0; }
+        const state = await guardrailStore.poll(agentId, request.challengeId, floor, signal);
+        if (state !== "approved") return privateGuardrailsSuccess(request, { kind: "poll", state });
+        const current = guardrailStore.current(agentId);
+        if (current) {
+          guardrailsCheck.set(agentId, "found");
+          // D2 F3: a challenge opened elsewhere (another process, or before a restart) is stored, never sealed here: the seal card shows it.
+          if ((gatedChallenges.get(agentId) ?? []).includes(request.challengeId)) await sealNewerGuardrails(agentId, current);
+        }
+        // D2 F5: `sealed` only when the verified sealed latch now holds this record (the client says "sealed" only then).
+        let sealed = false;
+        try { sealed = !!current && guardrailsSealedAtLeast(seals().sealedGuardrails(agentId), current); } catch { sealed = false; }
+        return privateGuardrailsSuccess(request, { kind: "poll", state, sealed });
+      }
+      const saved = request.action === "tighten" ? guardrailStore.tighten(agentId, request.limits) : guardrailStore.relax(agentId, request.limits);
+      await resealAuthority(agentId, ["guardrails"], gate, undefined, request.limits);
+      // Re-verify D2 N4: the receipt answers what is in force (the sealed latch's effective values while one verifies) and `sealed`: true only
+      // when the verified latch now holds exactly the saved values of this same record (the re-seal may seal nothing: another record is
+      // stored, another field is looser than the seal, no seal record, a locked wallet).
+      const after = guardrailStore.current(agentId);
+      let sealed = false;
+      // A2 security F4: whether `effective` is what is in force (a sealed latch verifies now); otherwise it is only the saved values.
+      let inForceKnown = false;
+      try {
+        const latch = seals().latchRecorded(agentId) ? seals().sealedGuardrails(agentId) : null;
+        inForceKnown = !!latch && !!after;
+        sealed = !!latch && !!after && privateGuardrailsSameRecord(latch, after)
+          && JSON.stringify(privateGuardrailsEffective(latch)) === JSON.stringify(saved);
+      } catch { sealed = false; inForceKnown = false; }
+      return privateGuardrailsSuccess(request, { kind: "applied", effective: guardrailsStatusEffective(agentId, after) ?? saved, sealed, inForceKnown });
+    } catch (error: unknown) { return refused(error); }
   };
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
@@ -1081,6 +1907,28 @@ export async function startRunnerDaemon(options: {
     const open = summary ? summary.open + summary.pending + summary.held + summary.unopened : 0;
     return open + privateSubmissionArmingCounts(attempts).unfinished + ledger().status(agentId, Date.now()).open.length;
   };
+  /** Delivery 3a-1 (M9, blocking fix): a judgment head cannot be armed in 3a-1, not even for exits only, and a restart disarms. So the first
+   * AI-mode revision after a legacy (or empty) head is refused while the agent is armed, has a position that is not closed, an unfinished
+   * buy or sell or an open reservation (tradeExposure), or an unsettled DCA add: no open position may lose its automatic sells to a head it
+   * cannot arm. A switch back to legacy is never refused. Decided from the stored proposal; a state that cannot be read refuses.
+   * Delivery 3a-2 (T5b): only while the judgment execution switch is off. With it on a judgment head can be armed, so an open legacy position
+   * keeps its exit snapshot and its automatic sells, so only a head without the owner's typed worst-case stop (T5d, D-20261129-07; arming
+   * refuses it) is refused while a position is open (judgment_stop_required). D-20261129-29 (N1): in guardrails mode a judgment head arms
+   * for exits only and never buys, so its strategy change is refused while anything is open (judgment_guardrails_open). */
+  const judgmentSwitchRefusal = (agentId: string, chain: "solana" | "base", proposalId: string): "positions_open" | "judgment_stop_required"
+    | "judgment_disarm_required" | "judgment_guardrails_open" | "state_unavailable" | null =>
+    privateJudgmentSwitchRefusal({ switches: () => rules().readJudgmentSwitch(agentId, chain, proposalId),
+      armed: () => privateJudgmentArmed(readRuntimeState(agentId)),
+      exposure: () => tradeExposure(agentId),
+      dcaUnsettled: () => dcaRecords()?.read(agentId).adds.some(privateDcaAddUnsettled) === true,
+      // T5d (D-20261129-07): with execution on, a switch without the owner's typed stop is refused while anything legacy is still open.
+      // Review F1: every confirm of a judgment head (also AI to AI and a judgment rollback) is checked, not only the switch.
+      // D-20261129-30 (review A F-2): an AI-mode strategy change (not an approval setting) of an armed agent is refused before any hold.
+      // D-20261129-29 (N1): the same guardrails mode arming reads (never throws; an unreadable guardrails file reads as guardrails mode).
+      ...(judgment.execution === true ? { ownerStop: () => rules().readJudgmentOwnerStop(agentId, chain, proposalId),
+        judgmentHead: () => rules().readJudgmentHead(agentId, chain, proposalId),
+        strategyChange: () => rules().readProposalKind(agentId, chain, proposalId).kind !== "approval",
+        guardrailsMode: () => guardrailsMode(agentId) } : {}) });
   /** The saved reply of a change with its entries outcome attached when the agent was armed (otherwise unchanged). Never throws. */
   const settleChange = <T>(change: PrivateChangeHold | undefined, saved: boolean, response: T, attach: (entries: PrivateChangeEntries) => T): T => {
     if (!change) return response;
@@ -1101,8 +1949,9 @@ export async function startRunnerDaemon(options: {
     // Stores first, then the services over them, then the workers (the exit and execution workers run the new agent's first pass at
     // once, reading the stores above), then the Hub bridges.
     const extended: ReadonlyArray<{ addAgent(agentId: string): void } | undefined> = [decisionOutbox, solanaRpcSettings, balchemyRpc,
-      tradingKeystore, ownerPinStore, authoritySealStore, tradingBindings, spendLedger, positionLedger, submissionJournal, executionIntents, dcaStore, spendCapProposalStore, ownerApprovalStore, launchpadStore,
-      privateRules, privateBrain, privateIntents, submissionService, armingService, positionRecovery, executionWorker, exitWorker,
+      tradingKeystore, ownerPinStore, authoritySealStore, guardrailsStore, tradingBindings, spendLedger, positionLedger, submissionJournal, executionIntents, dcaStore, spendCapProposalStore, ownerApprovalStore, launchpadStore,
+      kernelDayLossStore,
+      privateRules, privateBrain, privateIntents, submissionService, armingService, positionRecovery, executionWorker, exitWorker, positionReviewer,
       autoBind, ceilingWorker, runtimeBridge, controlBridge, signalsBridge, decisionReports];
     let complete = true;
     // A store that could not learn the id keeps refusing it (unknown_agent): fail closed for that store only; a retry completes it.
@@ -1123,7 +1972,7 @@ export async function startRunnerDaemon(options: {
     const reply = (response: RunnerResponse | PrivateBrainResponse | PrivateRuleResponse | PrivateIntentResponse | PrivateSignalResponse
       | PrivateAutonomyResponse | PrivateModelBudgetResponse | PrivateSizingResponse | PrivateTradingWalletResponse | PrivateSolanaRpcResponse | PrivateTradingBindingResponse
       | PrivateSubmissionResponse | PrivateArmingResponse | PrivatePositionResponse | PrivateSetupResponse | PrivateLaunchpadResponse
-      | PrivateExitRebindResponse | PrivateOwnerPinResponse): void => {
+      | PrivateExitRebindResponse | PrivateOwnerPinResponse | PrivateGuardrailsResponse): void => {
       if (finished || socket.destroyed) return;
       finished = true;
       socket.end(encodeFrame(response), () => socket.destroy());
@@ -1275,12 +2124,27 @@ export async function startRunnerDaemon(options: {
           if (request.localProfileId !== options.ownerId) { reply(privateArmingFailure(request, "profile_conflict")); return; }
           if (request.instanceId !== instanceId) { reply(privateArmingFailure(request, "instance_conflict")); return; }
           if (!store.agentIds()?.includes(request.agentId)) { reply(privateArmingFailure(request, "unknown_agent")); return; }
+          // A2 (plan section 2.7, M10): in guardrails mode the legacy spend limits and their first_enable approval are not used; their
+          // frames refuse before the gate and change nothing (the owner changes a limit through private_guardrails).
+          if ((request.action === "limits_set" || request.action === "approval_request") && guardrailsMode(request.agentId)) {
+            reply(privateArmingFailure(request, "guardrails_active")); return;
+          }
+          // D-20261202-04 (reader release first): while the switch is off, a limits_set that sets a kernel limit amount is refused before the
+          // gate (no proof is read and nothing is written); a clear (`none`) of a stored one still goes through.
+          if (request.action === "limits_set" && !(options.kernelLimits === true || PRIVATE_KERNEL_LIMITS_ENABLED) && privateKernelLimitsSetting(request)) {
+            reply(privateArmingFailure(request, "invalid_request")); return;
+          }
           // A2a gate: limits_set raising either cap (higher, `none`, or over `unset`) and every entries_resume need the proof; arm's own
           // passphrase is the arm's (self-proving), never a gate field and never stripped.
           const proof = request.action === "limits_set" || request.action === "entries_resume" ? request.passphrase : undefined;
-          const caps = request.action === "limits_set" ? { perTrade: request.perTrade, daily: request.daily } : undefined;
+          // Stage K (D-20261202-02): the kernel limits are compared as the save would store them (an omitted key keeps the stored value, a
+          // clear removes it), the same merge the ledger writes under its revision CAS.
+          const caps = request.action === "limits_set" ? request : undefined;
           gated({ channel: "private_arming", action: request.action, agentId: request.agentId, passphrase: proof,
-            ...(caps ? { raises: () => capsRaise(ledger().status(request.agentId, Date.now()).limits, caps) } : {}) },
+            ...(caps ? { raises: () => {
+              const stored = ledger().status(request.agentId, Date.now()).limits;
+              return capsRaise(stored, { perTrade: caps.perTrade, daily: caps.daily, ...privateSpendKernelNext(stored, caps) });
+            } } : {}) },
           (code) => reply(privateArmingFailure(request, code)), (gate) => {
             const active = proof === undefined ? request : parsePrivateArmingRequest(withoutProof(request, "passphrase"));
             if (active.action === "precheck" || active.action === "arm" || active.action === "limits_quote" || active.action === "wallet_balance"
@@ -1299,9 +2163,18 @@ export async function startRunnerDaemon(options: {
             try { service = arming(); } catch { change?.finish(false); end(); reply(privateArmingFailure(active, "state_unavailable")); return; }
             const operation = new AbortController(); const abort = (): void => operation.abort();
             socket.once("close", abort);
-            void service.handle(active, operation.signal).then(async (response) => {
-              const saved = response.ok && response.data.kind === "limits_set";
-              if (saved) await resealAuthority(active.agentId, ["caps"], gate);
+            // A2 (switched on): the recovery read before a precheck, an arm and an entries resume (plan section 2.2, H4).
+            const handled = guardrailsEnabled && (active.action === "precheck" || active.action === "arm" || active.action === "entries_resume")
+              ? recoverGuardrails(active.agentId, operation.signal).then(() => service.handle(active, operation.signal))
+              : service.handle(active, operation.signal);
+            void handled.then(async (saveResponse) => {
+              const saved = saveResponse.ok && saveResponse.data.kind === "limits_set";
+              // Review K-2b: the kernel limits this frame set or cleared; another one looser than the seal keeps the hold (kernelSealHeld).
+              const named = active.action === "limits_set" ? active : undefined;
+              const kernelKeys = PRIVATE_KERNEL_LIMIT_KEYS.filter((key) => named?.[key] !== undefined);
+              const held = saved ? await resealAuthority(active.agentId, ["caps"], gate, undefined, undefined, kernelKeys) : undefined;
+              const response = held === "kernel_held" && saveResponse.ok && saveResponse.data.kind === "limits_set"
+                ? privateArmingSuccess(active, { ...saveResponse.data, kernelSealHeld: true }) : saveResponse;
               reply(settleChange(change, saved, response, (entries) => response.ok && response.data.kind === "limits_set"
                 ? privateArmingSuccess(active, { ...response.data, entries }) : response));
             }, () => { change?.finish(false); reply(privateArmingFailure(active, "state_unavailable")); })
@@ -1459,9 +2332,11 @@ export async function startRunnerDaemon(options: {
             let response: PrivateSolanaRpcResponse;
             try {
               const settings = solanaRpc();
-              // The status also carries the Balchemy-provided connection (closed state, provider names only; never a URL or token).
+              // The status also carries the Balchemy-provided connection (closed state, provider names only; never a URL or token). A4a:
+              // a version 2 daemon sends its gateway status (private-balchemy-gateway.ts: closed states only, never a host, origin or
+              // token) under the protocol's own `gateway` key instead; a reply never carries both keys.
               if (active.action === "status") response = privateSolanaRpcSuccess(active, { kind: "status", status: settings.status(active.agentId),
-                provided: balchemyRpc.status(active.agentId) });
+                ...(routingAccess.mode === "v1" ? { provided: routingAccess.access.status(active.agentId) } : { gateway: routingAccess.access.status(active.agentId) }) });
               else {
                 const { status } = settings.set(active.agentId, { operationId: active.operationId, expectedRevision: active.expectedRevision, url: active.url });
                 response = privateSolanaRpcSuccess(active, { kind: "set", operationId: active.operationId, expectedRevision: active.expectedRevision, status });
@@ -1631,6 +2506,8 @@ export async function startRunnerDaemon(options: {
             const commit = (): { response: PrivateRuleResponse; saved: boolean } | undefined => {
               const end = beginConfig(active.agentId);
               try {
+                const switchRefusal = judgmentSwitchRefusal(active.agentId, active.chain, active.proposalId);
+                if (switchRefusal) return { saved: false, response: privateRuleFailure(active, switchRefusal) };
                 // Rules of an armed agent: new entries pause until the confirm settles; they resume only if the new revision still
                 // passes the entry prerequisites (executable, stop-loss, not shadow mode, no per-trade approval) and caps coverage.
                 const change = changeHolds.begin(active.agentId);
@@ -1679,6 +2556,14 @@ export async function startRunnerDaemon(options: {
               } else if (active.action === "chat_create" || active.action === "chat_read" || active.action === "chat_cancel") {
                 void activeBrain.handleChat(active).then(reply,
                   () => reply(privateBrainFailure(active, "state_unavailable")));
+              } else if (active.action === "setup_interpret") {
+                // L3: the setup interpret call awaits one model call; the service tracks and aborts it (cancelAgent, close).
+                void activeBrain.handleInterpret(active).then(reply,
+                  () => reply(privateBrainFailure(active, "state_unavailable")));
+              } else if (active.action === "plan_read" || active.action === "plan_confirm") {
+                // L5: chat plans (refused by the service while PRIVATE_CHAT_PLANS_ENABLED is off); the read-only work runs in the service.
+                void activeBrain.handlePlan(active).then(reply,
+                  () => reply(privateBrainFailure(active, "state_unavailable")));
               } else settle(activeBrain.handle(active));
             } catch { reply(privateBrainFailure(active, "state_unavailable")); }
           });
@@ -1695,6 +2580,38 @@ export async function startRunnerDaemon(options: {
           // The status reads every sealed store and the seal one scrypt: the arming deadline either way.
           proofDeadline();
           void ownerPinExchange(request, proofAbort.signal).then(reply, () => reply(privateOwnerPinFailure(request, "state_unavailable")));
+          return;
+        }
+        if (typeof raw === "object" && raw !== null && "channel" in raw && raw.channel === "private_guardrails") {
+          // A2 guardrails (owner socket only; Hub, the SDK and the backend never reach it). A frame's passphrase is the socket proof only:
+          // verified, stripped and never stored, logged or replied.
+          const request = parsePrivateGuardrailsRequest(raw);
+          if (closing) { reply(privateGuardrailsFailure(request, "closing")); return; }
+          if (request.localProfileId !== options.ownerId) { reply(privateGuardrailsFailure(request, "profile_conflict")); return; }
+          if (request.instanceId !== instanceId) { reply(privateGuardrailsFailure(request, "instance_conflict")); return; }
+          if (!store.agentIds()?.includes(request.agentId)) { reply(privateGuardrailsFailure(request, "unknown_agent")); return; }
+          const proof = request.action === "status" || request.action === "poll" || request.action === "stop_preview" ? undefined : request.passphrase;
+          // request: raising when any limit is looser than the SEALED signed one or nothing signed is sealed (an unverifiable seal counts as
+          // raising). tighten: raising for a looser value, or for any stop-loss tightening while a position or trade is open (M8: it can start
+          // a sell; no price is read, an unreadable exposure counts as open), both against the SEALED latch once one exists (D2 F1: an edit of
+          // the untagged guardrails file never makes an equal-value frame look free; an unverifiable latch is raising).
+          const agentId = request.agentId;
+          const requested = request.action === "request" ? request.limits : undefined;
+          const tightened = request.action === "tighten" ? request.limits : undefined;
+          const raises = requested ? () => privateGuardrailsRequestRaises(seals().sealedGuardrails(agentId), requested)
+            : tightened ? () => privateGuardrailsTightenRaises(tightenBaseline(agentId), tightened, () => tradeExposure(agentId)) : undefined;
+          gated({ channel: "private_guardrails", action: request.action, agentId, passphrase: proof, ...(raises ? { raises } : {}) },
+            (code) => reply(privateGuardrailsFailure(request, code)), (gate) => {
+              const active = proof === undefined ? request : parsePrivateGuardrailsRequest(withoutProof(request, "passphrase"));
+              // A recovery read and a spaced create, or one read: the arming deadline.
+              clearTimeout(deadline);
+              deadline = setTimeout(() => socket.destroy(), PRIVATE_ARMING_TIMEOUT_MS);
+              deadline.unref(); socket.setTimeout(PRIVATE_ARMING_TIMEOUT_MS);
+              const operation = new AbortController(); const abort = (): void => operation.abort();
+              socket.once("close", abort);
+              void guardrailsExchange(active, gate, operation.signal).then(reply, () => reply(privateGuardrailsFailure(active, "state_unavailable")))
+                .finally(() => socket.off("close", abort));
+            });
           return;
         }
         const request = parseLocalRequest(raw);
@@ -1798,9 +2715,42 @@ export async function startRunnerDaemon(options: {
       try { void submissions().reconcile(agentId, protectionAbort.signal).catch(() => undefined); } catch { /* The next pass retries. */ }
     }
   };
+  // OBS1 T4 (shipped off): the CLI telemetry sender. Fire and forget: nothing below awaits it, and it never sits on a decision, signing,
+  // entry or exit path. The counters are the runner's own cumulative ones (the sender turns them into per-interval deltas).
+  const zeroLanes = { entry: 0, exit: 0, display: 0 };
+  // The state is the sibling `cli-telemetry` of this runner's own directory (the CLI that launched it wrote the notice marker there),
+  // never `os.homedir()` of whatever environment the child got. The origin is the paired lease's own; none known, nothing is sent.
+  const telemetryState = { stateDirectory: path.join(path.dirname(store.directory), TELEMETRY_DIRECTORY_NAME) };
+  let telemetryOrigin: string | undefined;
+  const rememberTelemetryOrigin = (): void => {
+    for (const agentId of store.agentIds() ?? []) {
+      const lease = runtimeBridge.activeLease(agentId);
+      if (lease) { telemetryOrigin = lease.frontendOrigin; return; }
+    }
+  };
+  const inertTelemetry: Pick<TelemetrySender, "active" | "recordLifecycle" | "start" | "stop" | "finish"> = {
+    active: false, recordLifecycle: () => undefined, start: () => undefined, stop: () => undefined, finish: () => undefined };
+  let telemetry = inertTelemetry;
+  let disposeCrashRecord: (() => void) | undefined;
+  if (telemetryActive(options.telemetry)) {
+    const [{ createTelemetrySender }, { installCrashRecord }] = await Promise.all([import("../telemetry/telemetry-sender.js"), import("../telemetry/crash-record.js")]);
+    telemetry = createTelemetrySender({ ...options.telemetry, ...telemetryState,
+      // The last origin a lease had stays valid for the final send, after the bridge closed and its leases are gone.
+      resolveOrigin: () => { try { rememberTelemetryOrigin(); } catch { /* Keep the last known origin. */ } return telemetryOrigin; },
+      rpcCounters: () => {
+        const witness = routingAccess.mode === "v2" ? routingAccess.witness.counters() : undefined;
+        return { witnessRateLimited: witness?.rateLimited ?? zeroLanes, witnessBudgetOnly: witness?.budgetOnly ?? zeroLanes,
+          executionSignCurveUnknown: executionWorker?.counters().signCurveUnknown ?? 0, dcaSignCurveUnknown: dcaWorker?.counters().signCurveUnknown ?? 0 };
+      } });
+    disposeCrashRecord = options.telemetry?.crashRecord === false ? undefined : installCrashRecord({ ...options.telemetry, ...telemetryState });
+  }
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
     closing = true;
+    if (telemetry.active) { try { rememberTelemetryOrigin(); } catch { /* Keep the last known origin. */ } }
+    telemetry.recordLifecycle("stop");
+    telemetry.stop();
+    disposeCrashRecord?.();
     if (protectionTimer) clearInterval(protectionTimer);
     if (balchemyRpcTimer) clearInterval(balchemyRpcTimer);
     if (setupTimer) clearInterval(setupTimer);
@@ -1819,12 +2769,14 @@ export async function startRunnerDaemon(options: {
       // Execution first: no new build or signature starts while the brain, journal and ledger close beneath it.
       await executionWorker?.close();
       // S5c: no new exit starts while the brain, submissions and position ledger close beneath it.
+      await positionReviewer?.close();
       await exitWorker?.close();
       await privateBrain?.close();
       decisionOutbox?.close();
       await submissionService?.close();
       executionIntents?.close();
       dcaStore?.close();
+      kernelDayLossStore?.close();
       positionLedger?.close();
       submissionJournal?.close();
       spendLedger?.close();
@@ -1832,12 +2784,15 @@ export async function startRunnerDaemon(options: {
       // A2a: the pin and seal stores close before the keystore they tag with.
       ownerPinStore?.close();
       authoritySealStore?.close();
+      guardrailsStore?.close();
       await tradingBindings?.close();
       await tradingKeystore?.close();
       solanaRpcSettings?.close();
       launchpadStore?.close();
       privateRules?.close();
       store.close(); resolveClosed();
+      // After the state, journal and ledger are closed, on the next turn of the event loop, never awaited.
+      telemetry.finish();
     })();
     return closePromise;
   };
@@ -1881,6 +2836,8 @@ export async function startRunnerDaemon(options: {
   try { execution(); } catch { /* A held intent store executes nothing; the next use retries the start. */ }
   // S5c exits, after recovery cleared never-signed pending exits; undefined (nothing constructed) on the exits-off rollback build.
   try { exits(); } catch { /* Retried on the next status read or buy (entry hold); until then every buy is held. */ }
+  // Delivery 3b T10: the position reviewer, only while model exits are on (a failed start holds new AI buys and is retried on their next use).
+  try { reviewer(); } catch { /* Retried by the brain's review hold. */ }
   // Phase 1 keep-awake: needed while any agent is live_armed or holds an open, exit-pending or held position (a restart starts
   // disarmed, so open positions alone keep the computer awake until the owner arms again or they close).
   if (options.keepAwake) keepAwake = new PrivateKeepAwake({ ...options.keepAwake, needed: () => {
@@ -1897,6 +2854,9 @@ export async function startRunnerDaemon(options: {
   if (options.balchemyRpc) {
     balchemyRpcTimer = setInterval(() => { try { if (!closing) balchemyRpc.pass(); } catch { /* The next pass retries. */ } }, BALCHEMY_RPC_PASS_MS);
     balchemyRpcTimer.unref();
+    // A4a final review m5 (version 2 only): every witness host's network is checked once at start, so the first exit never waits on a
+    // genesis read. Not awaited; it never throws.
+    if (routingAccess.mode === "v2") void routingAccess.witness.verify().catch(() => undefined);
   }
   // K2 one-visit setup: the automatic link after pairing and the spend-ceiling worker (each does nothing until it is due).
   if (autoBind && ceilingWorker) {
@@ -1908,5 +2868,7 @@ export async function startRunnerDaemon(options: {
     }, SETUP_PASS_MS);
     setupTimer.unref();
   }
+  telemetry.recordLifecycle("start");
+  telemetry.start();
   return { socketPath, instanceId, closed, close };
 }

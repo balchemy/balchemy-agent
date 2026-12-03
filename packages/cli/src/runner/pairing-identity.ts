@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import {
   RunnerPairingClient, pairingBindingDigest, runnerPairingReadMessage, validateRunnerPairingBinding,
   validateRunnerPairingResponse, type LocalAgentPairingBindingV1,
@@ -20,7 +20,12 @@ import {
   runnerFirstEnableNonceMessage, type RunnerFirstEnableRequest, type RunnerFirstEnableNonce,
   runnerFirstEnableReadNonceMessage, type RunnerFirstEnableReadRequest, type RunnerFirstEnableReadNonce,
   runnerCeilingReadNonceMessage, type RunnerCeilingReadRequest, type RunnerCeilingReadNonce,
+  runnerGuardrailsNonceMessage, type RunnerGuardrailsRequest, type RunnerGuardrailsNonce,
+  runnerGuardrailsReadNonceMessage, type RunnerGuardrailsReadRequest, type RunnerGuardrailsReadNonce,
   runnerRpcAccessNonceMessage, type RunnerRpcAccessNonce,
+  runnerRpcGatewayAccessNonceMessage, type RunnerRpcGatewayAccessNonce,
+  readRunnerRpcGatewayTokenBinding, runnerRpcGatewayKeyThumbprint, runnerRpcGatewayProofHeader, runnerRpcGatewayProofMessage,
+  RUNNER_RPC_GATEWAY_PROOF_HEADER, type RunnerRpcGatewayTokenBinding,
 } from "@balchemyai/agent-sdk";
 import { PROFILE_FILE } from "./metadata.js";
 import { exactKeys, isId, isRecord } from "./protocol.js";
@@ -438,13 +443,51 @@ export function signPairingIntentReadProof(options: PairingIdentityOptions, inpu
     if (!isRecord(input) || !exactKeys(input, ["frontendOrigin", "nonce"]) || !isRecord(input.nonce)) unavailable();
     checkUnlocked(location);
     const record = requireRecord(location);
-    const approval = readApprovalRecord(location, record);
-    const adoption = readAdoptionRecord(location, record, approval);
     const message = RunnerPairingClient.intentReadMessage(input.nonce, expectedIdentity(record, input.frontendOrigin));
-    const frontendOrigin = new URL(input.frontendOrigin).origin;
-    if (adoption || (approval && (approval.frontendOrigin !== frontendOrigin
-      || Date.parse(approval.binding.expiresAt) > Date.now()
-      || Date.parse(input.nonce.issuedAt) < Date.parse(approval.binding.expiresAt)))) unavailable();
+    intentReadAllowed(location, record, input.frontendOrigin, input.nonce.issuedAt);
+    checkProfile(location);
+    checkUnlocked(location);
+    return signCheckedMessage(record, message);
+  })!;
+}
+
+/** Delivery 2 B.7: the public SDK's v2 nonces (code registration and the v2 intent read), without a separate package export. */
+export type PairingCodeRegisterNonce = Parameters<typeof RunnerPairingClient.codeRegisterMessage>[0];
+export type PairingIntentV2ReadNonce = Parameters<typeof RunnerPairingClient.intentV2ReadMessage>[0];
+/** The intent-read gate of the v1 and v2 intent-read signers and the code-registration signer: refused once a receipt is adopted, while an unexpired approval is pinned (that
+ * ceremony finishes through its own receipt read) and, after an approval expired, for a nonce issued before its expiry. */
+function intentReadAllowed(location: Location, record: IdentityRecord, frontendOrigin: string, issuedAt: string): void {
+  const approval = readApprovalRecord(location, record);
+  const adoption = readAdoptionRecord(location, record, approval);
+  const origin = new URL(frontendOrigin).origin;
+  if (adoption || (approval && (approval.frontendOrigin !== origin || Date.parse(approval.binding.expiresAt) > Date.now()
+    || Date.parse(issuedAt) < Date.parse(approval.binding.expiresAt)))) unavailable();
+}
+/**
+ * Delivery 2 B.7: only the public SDK's fixed, expiring code-registration purpose reaches this signer (it registers the DIGEST of the code
+ * this terminal shows; the code itself is never signed or sent). Same lock, profile and adoption checks as the intent read.
+ */
+export function signPairingCodeRegisterProof(options: PairingIdentityOptions, input: { frontendOrigin: string; nonce: PairingCodeRegisterNonce }): string {
+  return withLocation(options, false, (location) => {
+    if (!isRecord(input) || !exactKeys(input, ["frontendOrigin", "nonce"]) || !isRecord(input.nonce)) unavailable();
+    checkUnlocked(location);
+    const record = requireRecord(location);
+    const message = RunnerPairingClient.codeRegisterMessage(input.nonce,
+      { ...expectedIdentity(record, input.frontendOrigin), pairingCodeDigest: input.nonce.pairingCodeDigest });
+    intentReadAllowed(location, record, input.frontendOrigin, input.nonce.issuedAt);
+    checkProfile(location);
+    checkUnlocked(location);
+    return signCheckedMessage(record, message);
+  })!;
+}
+/** Delivery 2 B.7: only the public SDK's fixed, expiring v2 intent-read purpose reaches this signer; the v1 intent read's rules apply. */
+export function signPairingIntentV2ReadProof(options: PairingIdentityOptions, input: { frontendOrigin: string; nonce: PairingIntentV2ReadNonce }): string {
+  return withLocation(options, false, (location) => {
+    if (!isRecord(input) || !exactKeys(input, ["frontendOrigin", "nonce"]) || !isRecord(input.nonce)) unavailable();
+    checkUnlocked(location);
+    const record = requireRecord(location);
+    const message = RunnerPairingClient.intentV2ReadMessage(input.nonce, expectedIdentity(record, input.frontendOrigin));
+    intentReadAllowed(location, record, input.frontendOrigin, input.nonce.issuedAt);
     checkProfile(location);
     checkUnlocked(location);
     return signCheckedMessage(record, message);
@@ -727,6 +770,68 @@ export function signRunnerRpcAccessProof(options: PairingIdentityOptions, input:
   })!;
 }
 
+/** A4a: signs only the fixed-purpose RPC gateway access nonce (grant version 2: purpose rpc-access.v2, audience
+ * rpc-access/v2/grant, the version 2 request digest) for the adopted agent and this instance's live lease epoch. It authorizes
+ * nothing beyond receiving one short-lived gateway token. The version 1 signer cannot sign this nonce, nor this one a version 1. */
+export function signRunnerRpcGatewayProof(options: PairingIdentityOptions, input: { instanceId: string; epoch: number; nonce: RunnerRpcGatewayAccessNonce }): string {
+  return withLocation(options, false, (location) => {
+    if (!isRecord(input) || !exactKeys(input, ["instanceId", "epoch", "nonce"])) unavailable();
+    checkUnlocked(location);
+    const record = requireRecord(location);
+    const approval = readApprovalRecord(location, record);
+    const adoption = readAdoptionRecord(location, record, approval);
+    if (!adoption) unavailable();
+    const message = runnerRpcGatewayAccessNonceMessage(input.nonce, { frontendOrigin: adoption.frontendOrigin,
+      agentId: adoption.receipt.agentId, bindingDigest: adoption.receipt.bindingDigest,
+      runnerPublicKey: record.runnerPublicKey, instanceId: input.instanceId, epoch: input.epoch });
+    checkProfile(location);
+    checkUnlocked(location);
+    return signCheckedMessage(record, message);
+  })!;
+}
+
+/** A4c (PLAN-A4C §2.8, owner decision D1 = a): the request signer of ONE gateway grant. `headers(body)` returns exactly
+ * `{ "x-balchemy-rpc-proof": "v1.<key>.<nonce>.<signature>" }` over the SDK's fixed message for this token's `jti`, a new random nonce
+ * and these body bytes; it signs nothing else and throws once closed. `close()` drops the key (idempotent). */
+export interface RunnerRpcGatewayRequestSigner {
+  headers(body: string): Readonly<Record<string, string>>;
+  close(): void;
+}
+/** A4c: opens the request signer of one received gateway grant, after the same checks signRunnerRpcGatewayProof makes (unlocked,
+ * identity record, approval, adoption, profile) and only for a token bound to this adopted identity: its `sub`, `bnd` and `cnf.jkt` equal
+ * the adopted agent, its binding digest and the thumbprint of this runner key, and its `ins` and `epo` equal this instance's live lease.
+ * The claims are read, not verified (the gateway verifies the token). The identity is checked once per grant (M3), so a lock, an
+ * unpairing or a profile change stops request signing at the next grant, at the latest when this token expires. */
+export function openRunnerRpcGatewayRequestSigner(options: PairingIdentityOptions, input: { instanceId: string; epoch: number; token: string }): RunnerRpcGatewayRequestSigner {
+  return withLocation(options, false, (location) => {
+    if (!isRecord(input) || !exactKeys(input, ["instanceId", "epoch", "token"]) || typeof input.token !== "string") unavailable();
+    checkUnlocked(location);
+    const record = requireRecord(location);
+    const approval = readApprovalRecord(location, record);
+    const adoption = readAdoptionRecord(location, record, approval);
+    if (!adoption) unavailable();
+    let binding: RunnerRpcGatewayTokenBinding;
+    try { binding = readRunnerRpcGatewayTokenBinding(input.token); } catch { return unavailable(); }
+    if (binding.sub !== adoption.receipt.agentId || binding.bnd !== adoption.receipt.bindingDigest || binding.ins !== input.instanceId
+      || binding.epo !== input.epoch || binding.jkt !== runnerRpcGatewayKeyThumbprint(record.runnerPublicKey)) unavailable();
+    checkProfile(location);
+    checkUnlocked(location);
+    const bytes = Buffer.from(record.privateKey, "base64");
+    let key: KeyObject | undefined;
+    try { key = createPrivateKey({ key: bytes, type: "pkcs8", format: "der" }); } finally { bytes.fill(0); }
+    const jti = binding.jti; const runnerPublicKey = record.runnerPublicKey;
+    return Object.freeze({
+      headers(body: string): Readonly<Record<string, string>> {
+        if (!key || typeof body !== "string") unavailable();
+        const nonce = randomBytes(16).toString("hex");
+        const signature = sign(null, Buffer.from(runnerRpcGatewayProofMessage(jti, nonce, body), "utf8"), key).toString("base64");
+        return Object.freeze({ [RUNNER_RPC_GATEWAY_PROOF_HEADER]: runnerRpcGatewayProofHeader(runnerPublicKey, nonce, signature) });
+      },
+      close(): void { key = undefined; },
+    });
+  })!;
+}
+
 /** Signs only one bounded decision report (fixed purpose, exact report digest) for the adopted agent; never free text. */
 export function signRunnerDecisionReportProof(options: PairingIdentityOptions, input: {
   instanceId: string; epoch: number; report: RunnerDecisionReport; nonce: RunnerDecisionReportNonce;
@@ -911,6 +1016,25 @@ export function signRunnerFirstEnableReadProof(options: PairingIdentityOptions, 
   instanceId: string; epoch: number; request: RunnerFirstEnableReadRequest; nonce: RunnerFirstEnableReadNonce;
 }): string {
   return signAdoptedRelayProof(options, input, (target) => runnerFirstEnableReadNonceMessage(input.nonce,
+    { ...target, instanceId: input.instanceId, epoch: input.epoch, request: input.request }));
+}
+
+/** A2 guardrails (plan A2 section 2.1): signs only the fixed guardrails create nonce for one exact request (this profile's active
+ * trading-wallet binding, the next guardrails version and the requested limits) of this adopted identity, instance and epoch. It asks
+ * Balchemy to open an owner-approval challenge; only the owner's paired wallet can approve it, and it never signs a transaction. */
+export function signRunnerGuardrailsProof(options: PairingIdentityOptions, input: {
+  instanceId: string; epoch: number; request: RunnerGuardrailsRequest; nonce: RunnerGuardrailsNonce;
+}): string {
+  return signAdoptedRelayProof(options, input, (target) => runnerGuardrailsNonceMessage(input.nonce,
+    { ...target, instanceId: input.instanceId, epoch: input.epoch, request: input.request }));
+}
+
+/** A2 guardrails: signs only the fixed read-only guardrails read nonce (one challenge, or the highest-version approval for one
+ * trading-wallet binding) of this adopted identity, instance and epoch. */
+export function signRunnerGuardrailsReadProof(options: PairingIdentityOptions, input: {
+  instanceId: string; epoch: number; request: RunnerGuardrailsReadRequest; nonce: RunnerGuardrailsReadNonce;
+}): string {
+  return signAdoptedRelayProof(options, input, (target) => runnerGuardrailsReadNonceMessage(input.nonce,
     { ...target, instanceId: input.instanceId, epoch: input.epoch, request: input.request }));
 }
 

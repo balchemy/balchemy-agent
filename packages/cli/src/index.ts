@@ -17,10 +17,13 @@ import {
   TerminalError,
   toTerminalError,
 } from "./errors.js";
+import { createCliTelemetry, isReadOnlyTelemetryPath } from "./telemetry/cli-telemetry.js";
+import { DEFAULT_WEB_ORIGIN } from "./web-origin.js";
+import { PACKAGE_VERSION } from "./package-version.js";
 
 const require = createRequire(import.meta.url);
-const CLI_MANIFEST = require("../package.json") as { version?: string; engines?: { node?: string } };
-const CLI_VERSION = CLI_MANIFEST.version ?? "unknown";
+const CLI_MANIFEST = require("../package.json") as { engines?: { node?: string } };
+const CLI_VERSION = PACKAGE_VERSION;
 /** Minimum Node major, parsed from package.json "engines.node" (for example ">=20.0.0"). */
 const REQUIRED_NODE_MAJOR = Number.parseInt(/(\d+)/.exec(CLI_MANIFEST.engines?.node ?? "")?.[1] ?? "20", 10);
 const parsed = parseCliArgs(process.argv.slice(2));
@@ -32,6 +35,15 @@ if (parsed.flags.noColor) {
 const reporter = createReporter(parsed.flags);
 let cmd = commandKey(parsed.commandPath);
 let args = parsed.args;
+// The cockpit: `balchemy` alone in a real terminal. Scripts, --json, --dry-run and `balchemy init` keep the read-only overview
+// and the explicit launcher.
+const cockpitPath = cmd === "" && args.length === 0 && Boolean(process.stdin.isTTY && process.stdout.isTTY) && !parsed.flags.json && !parsed.flags.ci
+  && !parsed.flags.quiet && !parsed.flags.dryRun && !parsed.flags.yes && !parsed.flags.force;
+// OBS1 T4: CLI telemetry ships switched off (PRIVATE_CLI_TELEMETRY_ENABLED): then this loads nothing and is inert. Paths that promise
+// not to change files (--dry-run, doctor, runner status, the bare overview, help, version) are inert even when it is on.
+const telemetry = await createCliTelemetry({ readOnly: isReadOnlyTelemetryPath({ cmd, cockpit: cockpitPath, dryRun: parsed.flags.dryRun,
+  help: parsed.flags.help, version: parsed.flags.version }) });
+const commandStartedAt = Date.now();
 
 function ask(rl: readline.Interface, question: string, defaultVal = ""): Promise<string> {
   return new Promise((resolve) => {
@@ -87,7 +99,7 @@ function printHelp(): void {
     -v, --version                    Show version
         --json                       Emit valid JSON only; never enters TUI
     -q, --quiet                      Suppress non-essential human output
-        --verbose                    Show expanded non-secret details
+        --verbose                    Alias of --debug
         --debug                      Show redacted technical details
         --ci                         Non-interactive mode; fail closed on prompts
         --dry-run                    Preview file/action plans without writing
@@ -124,6 +136,12 @@ async function printRunnerHelp(): Promise<void> {
   // Every arming and exits sentence follows this build's fixed exits capability.
   const { PRIVATE_EXECUTION_CAPABILITIES } = await import("./runner/private-execution-gate.js");
   const exitsAvailable = PRIVATE_EXECUTION_CAPABILITIES.exits === true;
+  // A2 T7: the guardrails command is listed only in a build that ships the guardrails switched on (unfinished options are not shown).
+  const { PRIVATE_GUARDRAILS_ENABLED } = await import("./runner/private-guardrails.js");
+  const guardrailsHelp = PRIVATE_GUARDRAILS_ENABLED ? `    balchemy runner guardrails <id> [action]  Your five wallet-signed guardrails (they override your directive)
+      status | tighten | raise   (--bankroll SOL|none --per-trade SOL|none --open-sol SOL|none --open-trades N|none --stop-loss PERCENT --daily SOL|none)
+      settle <reservation-id> | rebuild   (the usage counter; typed confirmation and passphrase)
+` : "";
   reporter.write(`
   ${C.G}B${C.T}alchemy ${C.W}local runner${C.R}  ${C.D}v${CLI_VERSION}${C.R}
   ${C.D}A background process on this computer that runs your agents. It stops when this computer restarts or shuts down,
@@ -140,7 +158,7 @@ async function printRunnerHelp(): Promise<void> {
 
   ${C.W}SET UP AN AGENT${C.R}
     balchemy runner pair <id> [step] Link the agent to your Hub account (identity only); step is the Challenge ID or confirm
-    balchemy runner owner-pin <id>   Seal your Hub wallet and settings on this computer (whole address shown, its last 6 characters, passphrase)
+    balchemy runner owner-pin <id>   Seal your Hub wallet and settings on this computer (whole address shown, Enter, passphrase)
     balchemy runner model <id>       Connect your AI model (key kept in memory; masked)
     balchemy runner model-save <id>  Save the model key encrypted with a passphrase
     balchemy runner model-unlock <id> Unlock the saved model key after a restart
@@ -155,10 +173,10 @@ async function printRunnerHelp(): Promise<void> {
     balchemy runner sizing <id> [--amount-sol N --slippage-bps N]  Buy size the agent would use
     balchemy runner rpc <id> status | set  Your own Solana RPC (URL at a hidden prompt; shown as host only)
     balchemy runner signals <id> [--launchpads pumpfun,...|none]  Launchpad signal sources (public launches; never a buy by itself)
-
+${guardrailsHelp}
   ${C.W}TRADING WALLET${C.R}
     balchemy runner wallet <id> <action>  A local encrypted Solana wallet, separate from your Hub wallet
-      create | import | unlock | lock | status | recover | bind   (unlock again after every runner start)
+      create | import | unlock | lock | status | recover | bind | reveal   (unlock again after every runner start; reveal shows the key again)
       limits [--per-trade SOL|N%|none] [--daily SOL|N%|none]   Optional spend caps (typed confirmation; none = no limit)
       limits review <proposal>   Review a spend cap proposed in chat (same typed confirmation)
       acknowledge-copy   Review and acknowledge a trade signed outside Balchemy (lifts the wallet hold)
@@ -237,6 +255,7 @@ const KNOWN_COMMANDS = [
   "runner wallet",
   "runner rpc",
   "runner signals",
+  "runner guardrails",
   "runner trades",
   "runner positions",
   "init",
@@ -376,16 +395,19 @@ async function main(): Promise<void> {
   const removed = removedCommandError(parsed.commandPath[0]);
   if (removed) throw removed;
 
-  // The cockpit: `balchemy` alone in a real terminal. Scripts, --json, --dry-run and `balchemy init` keep the read-only overview
-  // and the explicit launcher below.
-  if (cmd === "" && args.length === 0 && Boolean(process.stdin.isTTY && process.stdout.isTTY) && !parsed.flags.json && !parsed.flags.ci
-    && !parsed.flags.quiet && !parsed.flags.dryRun && !parsed.flags.yes && !parsed.flags.force) {
+  telemetry.begin();
+  if (cockpitPath) {
     const { runCockpit } = await import("./cockpit/cockpit-flow.js");
     const { createCockpitDeps } = await import("./cockpit/cockpit-runtime.js");
     const { runnerDirectory } = await import("./runner/lifecycle.js");
-    await runCockpit(createCockpitDeps(runnerDirectory(), process.env.BALCHEMY_WEB_ORIGIN ?? "https://balchemy.ai"));
+    // The cockpit shows the telemetry notice on its own screen (once per CLI version) before anything can be sent.
+    await runCockpit({ ...createCockpitDeps(runnerDirectory(), process.env.BALCHEMY_WEB_ORIGIN ?? DEFAULT_WEB_ORIGIN),
+      telemetryNotice: (write) => telemetry.cockpitNotice(write) });
     return;
   }
+  // Every other path (runner start, --json, --ci, scripts): the notice goes to stderr once per CLI version, never to stdout, and
+  // the marker is saved; the background runner sends nothing without that marker.
+  await telemetry.stderrNotice();
   if (cmd === "" || cmd === "init") {
     const { runLocalEntry } = await import("./local-entry.js");
     const result = await runLocalEntry({ args, flags: parsed.flags,
@@ -439,7 +461,7 @@ async function main(): Promise<void> {
         process.stdout.write(text, (error) => error ? reject(error) : resolve());
       });
       const directory = runnerDirectory();
-      // Real terminal only: the whole Hub wallet address to compare, its typed last 6 characters, then the hidden wallet passphrase.
+      // Real terminal only: the whole Hub wallet address to compare, Enter, then the hidden wallet passphrase.
       const result = await runPrivateOwnerPinCommand({ args, flags: parsed.flags, directory, interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), write,
         describeRules: (agentId, revisionId) => readSetupRulesReview(directory, agentId, revisionId) });
       await write(formatPrivateOwnerPinResult(result));
@@ -570,6 +592,35 @@ async function main(): Promise<void> {
       else reporter.write(formatPrivateLaunchpadResult(result, args[0]!));
       return;
     }
+    case "runner guardrails": {
+      const { runPrivateGuardrailsCommand, formatPrivateGuardrailsResult, readPrivateGuardrailsPlan } = await import("./runner/private-guardrails-ui.js");
+      const { runnerDirectory } = await import("./runner/lifecycle.js");
+      const { openBrowser } = await import("./browser.js");
+      const write = (text: string): Promise<void> => new Promise((resolve, reject) => {
+        process.stdout.write(text, (error) => error ? reject(error) : resolve());
+      });
+      const directory = runnerDirectory();
+      const result = await runPrivateGuardrailsCommand({ args, directory, interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY)
+        && !parsed.flags.json && !parsed.flags.ci, write, openUrl: openBrowser, plan: (agentId) => readPrivateGuardrailsPlan(directory, agentId),
+        // Re-verify D2 N3: a newer signed record found by a raise opens the seal card in this terminal (the same card as runner owner-pin).
+        seal: async (agentId, prompt) => {
+          const { runPrivateOwnerPinSeal, formatPrivateOwnerPinResult } = await import("./runner/private-owner-pin-ui.js");
+          const { readSetupRulesReview } = await import("./cockpit/cockpit-setup.js");
+          const { readPrivateBrainTarget } = await import("./runner/private-brain-client.js");
+          let target: ReturnType<typeof readPrivateBrainTarget>;
+          try { target = readPrivateBrainTarget(directory, agentId); } catch { return false; }
+          const sealed = await runPrivateOwnerPinSeal({ target, write, prompt: await prompt(),
+            describeRules: (id, revisionId, guardrails) => readSetupRulesReview(directory, id, revisionId, undefined, guardrails) });
+          await write(formatPrivateOwnerPinResult(sealed));
+          return sealed.kind === "sealed";
+        } });
+      // A2 security F4: a change saved but not sealed is not in force, so it is not reported as a success (JSON ok and the exit code).
+      const ok = result.kind !== "outcome_unknown" && result.kind !== "refused" && !(result.kind === "applied" && result.sealed === false);
+      if (parsed.flags.json) reporter.json(jsonEnvelope({ ok, command: cmd, version: CLI_VERSION, data: result as unknown as JsonValue }));
+      else await write(formatPrivateGuardrailsResult(result, args[0]!));
+      if (!ok) process.exitCode = 1;
+      return;
+    }
     case "runner sizing": {
       const { runPrivateSizingCommand, formatPrivateSizingResult } = await import("./runner/private-sizing-ui.js");
       const { runnerDirectory } = await import("./runner/lifecycle.js");
@@ -647,8 +698,11 @@ async function main(): Promise<void> {
       const write = (text: string): Promise<void> => new Promise((resolve, reject) => {
         process.stdout.write(text, (error) => error ? reject(error) : resolve());
       });
+      // A2 D2 F2: in guardrails mode the review also shows what runs under the guardrails (nothing is added otherwise).
+      const { readPrivateGuardrailsReviewContext } = await import("./runner/private-guardrails-ui.js");
       const result = await runPrivateRuleCommand({ args, flags: parsed.flags, directory: runnerDirectory(),
-        interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), write });
+        interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), write,
+        guardrails: (agentId) => readPrivateGuardrailsReviewContext(runnerDirectory(), agentId) });
       await write(parsed.flags.json ? `${privateRuleJson(jsonEnvelope({ ok: result.kind !== "outcome_unknown" && result.kind !== "review_blocked", command: cmd,
         version: CLI_VERSION, data: result as unknown as JsonValue }))}\n` : formatRuleCommandResult(result));
       if (result.kind === "outcome_unknown") process.exitCode = 1;
@@ -716,8 +770,16 @@ async function main(): Promise<void> {
       const { runnerDirectory } = await import("./runner/lifecycle.js");
       if (!parsed.flags.dryRun && args[1] && args[1] !== "confirm") ensureInteractive("balchemy runner pair approval");
       const data = await runPairingCommand({
-        directory: runnerDirectory(), frontendOrigin: process.env.BALCHEMY_WEB_ORIGIN ?? "https://balchemy.ai",
+        directory: runnerDirectory(), frontendOrigin: process.env.BALCHEMY_WEB_ORIGIN ?? DEFAULT_WEB_ORIGIN,
         args, dryRun: parsed.flags.dryRun,
+        // `confirm` shows its card and adopts only after a typed LINK; with --json or no terminal it refuses (nothing is asked or read).
+        confirmEarlier: args[1] === "confirm" && !parsed.flags.json && !parsed.flags.ci && process.stdin.isTTY && process.stdout.isTTY
+          ? async (card) => {
+            const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+            try { return await ask(rl, [`Link this local agent (${card.localAgentId}) to your Hub account?`, `Site: ${card.site}`, `Owner account: ${card.ownerId}`,
+              `Server agent: ${card.agentId}`, `Wallet (${card.walletChain}): ${card.walletAddress}`, `Runner ID: ${card.runnerFingerprint.match(/.{1,8}/g)?.join(" ")}`,
+              "This links your identity only; it grants no trading.", "Type LINK only if that is your wallet and this site; anything else stops: "].join("\n")); } finally { rl.close(); }
+          } : undefined,
         approve: async (preview) => {
           ensureInteractive("balchemy runner pair approval");
           // Only validated public binding fields enter this approval screen.
@@ -733,7 +795,7 @@ async function main(): Promise<void> {
       if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION, data: data as unknown as JsonValue }));
       else {
         if (data.state === "awaiting_browser") {
-          reporter.write(`Open this pairing link in your browser:\n${data.url}\nRunner fingerprint: ${data.runnerFingerprint.match(/.{1,8}/g)?.join(" ")}\n`);
+          reporter.write(`Open this pairing link in your browser:\n${data.url}\nRunner ID: ${data.runnerFingerprint.match(/.{1,8}/g)?.join(" ")}\n`);
           reporter.write(`In the browser, choose your verified wallet. Hub then shows a Challenge ID.\nRun: balchemy runner pair ${args[0]} <paste the Challenge ID>\n`);
         } else if (data.state === "awaiting_wallet") {
           reporter.write(`Paste this single-purpose proof into the pairing page:\n${JSON.stringify(data.proof)}\n`);
@@ -741,6 +803,7 @@ async function main(): Promise<void> {
         } else if (data.state === "paired") reporter.write([`Paired. ${args[0]} is linked to your Hub account (agent ${data.agentId}; identity only, no trading).`,
           `Next: connect your AI model with balchemy runner model ${args[0]}, then create a trading wallet with balchemy runner wallet ${args[0]} create.`,
           "Once that wallet is unlocked, the runner links it to your Hub account by itself (nothing to type).", ""].join("\n"));
+        else if (data.state === "cancelled" && args[1] === "confirm") reporter.write("Not linked. This device did not adopt that pairing. If its wallet is not yours, do not pair this local agent again: pair a new local agent instead.\n");
         else if (data.state === "cancelled") reporter.write("Pairing cancelled before local approval.\n");
         else reporter.write(`Pairing ${data.action} preview; no files or requests created.\n`);
       }
@@ -786,7 +849,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err: unknown) => {
+main().then(() => {
+  // Only the real cockpit path is "cockpit"; a bare non-terminal overview, --help and --version never reach this (read only).
+  telemetry.completed({ cockpit: cockpitPath, cmd, outcome: process.exitCode ? "error" : "ok", durationMs: Date.now() - commandStartedAt });
+}, (err: unknown) => {
+  // `process.exit` follows at once, so nothing queued could be sent from here: the closed-set record of this error is written locally
+  // and the next daemon or cockpit start sends it (PLAN-OBS1 T4; an earlier unsent record is kept).
+  telemetry.failed(err);
   const terminalError = toTerminalError(err);
   if (parsed.flags.json) {
     reporter.json(jsonEnvelope({

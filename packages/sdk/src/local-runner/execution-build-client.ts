@@ -44,7 +44,7 @@ export interface RunnerExecutionDcaRequest {
   walletAddress: string; inputMint: string; outputMint: string; grossInputAmount: string; slippageBps: number; minOutBound: string;
   maxPriorityFeeLamports: string; feeRateBps: number; feePolicyDigest: string; dailyCap: RunnerDailyCap;
 }
-export const RUNNER_EXIT_TRIGGERS = ["stop_loss", "take_profit", "trailing_stop", "manual"] as const;
+export const RUNNER_EXIT_TRIGGERS = ["stop_loss", "take_profit", "trailing_stop", "manual", "model_exit"] as const;
 export type RunnerExitTrigger = typeof RUNNER_EXIT_TRIGGERS[number];
 /** Buy builds an exit may name as the entries that opened the position. */
 export const RUNNER_EXIT_MAX_ENTRY_BUILDS = 16;

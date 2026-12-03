@@ -40,8 +40,10 @@ const AUTHORITY_TAG_DOMAIN = "balchemy.local-agent.authority-tag.v1";
 const MAX_AUTHORITY_TAG_FIELDS = 64;
 const MAX_AUTHORITY_TAG_FIELD_LENGTH = 16 * 1024;
 const AUTHORITY_TAG = /^[0-9a-f]{64}$/;
-/** The two fixed purposes; never a generic MAC. */
-export type PrivateAuthorityTagPurpose = "owner_pin" | "authority_watermark";
+/** The fixed purposes; never a generic MAC. A2 T5: `guardrail_usage` tags the spend ledger's guardrail usage block (the same HKDF family,
+ * its own purpose and therefore its own derived key). A2 security F2: `authority_mark` tags the authority watermark's persisted
+ * anti-rollback mark (private-authority-seal.ts). */
+export type PrivateAuthorityTagPurpose = "owner_pin" | "authority_watermark" | "guardrail_usage" | "authority_mark";
 /** The in-process codes: every wire code plus `throttled`, which the private_trading_wallet channel, the socket gate and arming report
  * as `proof_throttled`. */
 export type PrivateTradingKeystoreErrorCode = PrivateTradingWalletError | "throttled";
@@ -207,6 +209,37 @@ export function parseTradingWalletSecret(text: string): Buffer {
   catch { secret.fill(0); throw new PrivateTradingKeystoreError("invalid_request"); }
 }
 export function encodeTradingWalletSecret(secret: Uint8Array): string { checkedSecret(secret).seed.fill(0); return encodeBase58(secret); }
+
+/** K6 (owner decision of 27 Nov 2026): shows an agent's secret key again after setup. Runs in the owner's CLI process only, never in the
+ * daemon and never over IPC: the sealed envelope is read read-only from the runner folder (no-follow, private-file checks, as
+ * readTradingWalletAddresses reads it), opened with the passphrase the owner just typed, checked against its own address, and returned as
+ * the base58 export (the Phantom and Solflare import format). Nothing is written. A wrong passphrase is `unlock_failed`; no wallet is
+ * `wallet_missing`. The daemon's wrong-passphrase throttle does not apply here: the sealed file is readable by this OS user anyway, so the
+ * cost of a guess stays one scrypt derivation (N=2^17), as for any copy of the file. Every buffer is zeroed. */
+export async function revealTradingWalletSecret(directory: string, scope: TradingWalletScope, passphrase: string): Promise<string> {
+  if (typeof directory !== "string" || !path.isAbsolute(directory) || !isRecord(scope) || !isId(scope.localProfileId) || !isId(scope.agentId)
+    || !isTradingWalletPassphrase(passphrase)) fail("invalid_request");
+  const resolved = path.resolve(directory);
+  checkDirectory(resolved);
+  const filename = path.join(resolved, tradingWalletFiles(scope.agentId).snapshotFile);
+  let envelope: TradingWalletEnvelope;
+  try {
+    if (!exists(filename)) fail("wallet_missing");
+    envelope = parseTradingWalletEnvelope(readOwnedJson(filename, MAX_ENVELOPE_BYTES).value, { localProfileId: scope.localProfileId, agentId: scope.agentId });
+  } catch (error: unknown) {
+    if (error instanceof PrivateTradingKeystoreError) throw error;
+    return fail("state_unavailable");
+  }
+  const key = await derive(passphrase, envelope.salt);
+  let opened: Buffer | undefined; let publicKey: Buffer | undefined; let secret: Buffer | undefined;
+  try {
+    opened = openSeed(envelope, key);
+    publicKey = publicBytes(keyFromSeed(opened));
+    if (encodeBase58(publicKey) !== envelope.address) fail("state_unavailable");
+    secret = Buffer.concat([opened, publicKey]);
+    return encodeBase58(secret);
+  } finally { key.fill(0); opened?.fill(0); publicKey?.fill(0); secret?.fill(0); }
+}
 export function tradingWalletAddress(secret: Uint8Array): string { const checked = checkedSecret(secret); checked.seed.fill(0); return checked.address; }
 
 /** Seals in the owner's CLI process; only this envelope is sent to the daemon. */
@@ -577,7 +610,7 @@ export class PrivateTradingKeystore {
   /** Checks and frames one authority-tag request; the slot must be open, unlocked and verified in this run. */
   #tagInput(agentId: string, purpose: PrivateAuthorityTagPurpose, fields: readonly string[]): { slot: Extract<Slot, { kind: "open" }>; message: Buffer } {
     this.#available(); this.#agent(agentId);
-    if ((purpose !== "owner_pin" && purpose !== "authority_watermark") || !Array.isArray(fields) || fields.length < 1
+    if ((purpose !== "owner_pin" && purpose !== "authority_watermark" && purpose !== "guardrail_usage" && purpose !== "authority_mark") || !Array.isArray(fields) || fields.length < 1
       || fields.length > MAX_AUTHORITY_TAG_FIELDS || fields.some((item: unknown) => typeof item !== "string" || item.length > MAX_AUTHORITY_TAG_FIELD_LENGTH
         || Buffer.from(item, "utf8").toString("utf8") !== item)) fail("invalid_request");
     const slot = this.#slot(agentId);

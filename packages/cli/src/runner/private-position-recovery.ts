@@ -65,11 +65,13 @@ import { privateBalanceCandidate, privateRunnerHoldRule, privateRunnerOutcomeRef
 import { PrivatePositionError, privateOwnerUnmanaged, privateUnmanagedMints, PRIVATE_POSITIONS_MAX_OWNER_UNMANAGED, type PrivatePosition,
   type PrivatePositionLedger, type PrivatePositionSettlement } from "./private-positions.js";
 import type { PrivateExitWorkerStatus } from "./private-exit-worker.js";
+import type { PrivateAiReview } from "./private-position-review.js";
 import { isPrivateSubmissionTerminal, privateSubmissionLateHoldOwed, privateSubmissionOwnerClosed, privateSubmissionReleased,
   type PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import type { PrivateSolanaRpc } from "./private-solana-rpc.js";
 import { isRecord, RUNNER_EXIT_SUMMARY_HELD_LIMIT, type RunnerExitEntryHold, type RunnerExitSummary } from "./protocol.js";
 import { addRunnerAgent } from "./agent-roster.js";
+import type { PrivateProceedsClass } from "./private-guardrail-usage.js";
 
 export const PRIVATE_POSITION_PROOF_PROVEN = ["finalized_sale", "finalized_failed"] as const;
 export const PRIVATE_POSITION_PROOF_UNKNOWN = ["rpc_missing", "rpc_unavailable", "transaction_malformed", "balances_missing",
@@ -101,6 +103,9 @@ export interface PrivatePositionView {
   settlement: Omit<PrivatePositionSettlement, "reservationId"> | null;
   /** Process-local: the last automatic wallet-balance check of this held position that changed nothing, or null. */
   balance: PrivatePositionBalanceStatus | null;
+  /** Delivery 3b T10, process-local and display only: the position's last AI review outcome (or the exit worker's AI sell outcome after it).
+   * Sent only when present, so a readback without reviews is byte-identical; never stored and never reported off the runner. */
+  aiReview?: PrivateAiReview;
 }
 export interface PrivatePositionBalanceStatus { reason: string; tries: number; nextAt: number }
 /** A completed buy the runner does not manage: it completed before automatic exits were enabled. */
@@ -180,11 +185,17 @@ export interface PrivatePositionRecoveryOptions {
   readBalanceRpc?(agentId: string): PrivateBalanceRpc | undefined;
   /** The exit worker's process-local status and entry hold; undefined while it is not running. */
   readWorker?(agentId: string): { status: PrivateExitWorkerStatus; entryHold: RunnerExitEntryHold | null } | undefined;
+  /** Delivery 3b T10: the position reviewer's line of one position (process-local, display only; present only while model exits are on).
+   * A throw or undefined shows none. */
+  readAiReview?(agentId: string, positionId: string): PrivateAiReview | undefined;
   now?(): number;
   /** Test seam: the per-position settleHeld budget (defaults to PRIVATE_POSITION_BALANCE_POSITION_BUDGET_MS). */
   balanceBudgetMs?: number;
   /** Test seam (fake clock): schedules the budget's expiry and returns its cancel; defaults to an unref'd setTimeout. */
   balanceTimer?(ms: number, expire: () => void): () => void;
+  /** A2 T5 (D3 F3): the proceeds class bound to a `readRpc` reader at its handout (undefined: none known); an owner resolution "sold"
+   * passes the class of the reader that proved it to completeExit. */
+  proofClass?(reader: object): PrivateProceedsClass | undefined;
 }
 
 const RUNNER_HOLD = "runner:";
@@ -201,7 +212,7 @@ const SELL_FACTS: Readonly<Record<PrivateSellFactsRefusal, PrivatePositionProof>
   wsol_account_missing: conflicting("wsol_account_missing"), wsol_account_mismatch: conflicting("wsol_account_mismatch"),
   wsol_not_closed: conflicting("wsol_not_closed"), proceeds_negative: conflicting("proceeds_negative") });
 
-export function privatePositionView(position: PrivatePosition, balance: PrivatePositionBalanceStatus | null = null): PrivatePositionView {
+export function privatePositionView(position: PrivatePosition, balance: PrivatePositionBalanceStatus | null = null, aiReview?: PrivateAiReview): PrivatePositionView {
   const pending = position.pendingExit; const settled = position.settlement;
   return { positionId: position.positionId, tokenMint: position.tokenMint, state: position.state, holdReason: position.holdReason,
     resolvable: resolvable(position), originalUnits: position.originalUnits, remainingUnits: position.remainingUnits, costLamports: position.costLamports,
@@ -209,7 +220,8 @@ export function privatePositionView(position: PrivatePosition, balance: PrivateP
     pendingExit: pending ? { reservationId: pending.reservationId, trigger: pending.trigger, level: pending.level, units: pending.units, createdAt: pending.createdAt } : null,
     exits: position.exits.length, createdAt: position.createdAt, updatedAt: position.updatedAt,
     settlement: settled ? { result: settled.result, reason: settled.reason, heldFor: settled.heldFor, at: settled.at } : null,
-    balance: resolvable(position) && balance ? { ...balance } : null };
+    balance: resolvable(position) && balance ? { ...balance } : null,
+    ...(aiReview ? { aiReview: { at: aiReview.at, outcome: aiReview.outcome, sellBps: aiReview.sellBps } } : {}) };
 }
 function delayFor(failures: number): number {
   return Math.min(PRIVATE_POSITION_BALANCE_RETRY_MAX_MS, PRIVATE_POSITION_BALANCE_RETRY_BASE_MS * 2 ** Math.min(Math.max(failures - 1, 0), 20));
@@ -287,6 +299,9 @@ export class PrivatePositionRecovery {
   /** Owner decision of 19 Nov 2026 (agent-roster.ts): an agent added to the running daemon. Only extends this instance's agent list;
    * nothing of another agent is read, rebuilt or reset. Idempotent; throws (changing nothing) on an invalid id or past 64 agents. */
   addAgent(agentId: string): void { addRunnerAgent(this.#agentIds, agentId); }
+  #aiReview(agentId: string, positionId: string): PrivateAiReview | undefined {
+    try { return this.#options.readAiReview?.(agentId, positionId); } catch { return undefined; }
+  }
   #balanceStatus(agentId: string, position: PrivatePosition): PrivatePositionBalanceStatus | null {
     const found = this.#balance.get(agentId)?.get(position.positionId);
     return found && found.reservationId === position.pendingExit?.reservationId ? { reason: found.reason, tries: found.tries, nextAt: found.nextAt } : null;
@@ -432,7 +447,8 @@ export class PrivatePositionRecovery {
         opening: worker.status.opening.slice(0, PRIVATE_POSITION_WORKER_LIMIT).map((item) => ({ buildDigest: item.buildDigest,
           reservationId: digests?.get(item.buildDigest) ?? null, reason: item.reason, tries: item.tries, kind: item.kind })),
         backoffTotal: worker.status.backoff.length, backoff: worker.status.backoff.slice(0, PRIVATE_POSITION_WORKER_LIMIT).map((item) => ({ ...item })) } : null,
-      total: positions.length, positions: positions.slice(0, PRIVATE_POSITION_READBACK_LIMIT).map((item) => privatePositionView(item, this.#balanceStatus(agentId, item))),
+      total: positions.length, positions: positions.slice(0, PRIVATE_POSITION_READBACK_LIMIT).map((item) => privatePositionView(item, this.#balanceStatus(agentId, item),
+        this.#aiReview(agentId, item.positionId))),
       managedSince: managed ? managed.recordedAt : null, unmanagedTotal: unmanaged.length, unmanaged: unmanaged.slice(0, PRIVATE_POSITION_UNMANAGED_LIMIT),
       ownerUnmanagedTotal: owner.length, ownerUnmanaged: owner.slice(0, PRIVATE_POSITION_UNMANAGED_LIMIT), ...(late.length > 0 ? { lateLandings: late } : {}) };
   }
@@ -472,7 +488,8 @@ export class PrivatePositionRecovery {
     return this.#exclusive(agentId, async () => {
       const target = this.#target(agentId, positionId, reservationId);
       if ("refusal" in target) return unchanged(target.refusal, null, target.view);
-      const proof = await this.#prove(agentId, target.position, signal);
+      const seen: { rpc?: ProofRpc } = {};
+      const proof = await this.#prove(agentId, target.position, signal, seen);
       if (proof === "state_unavailable") return unchanged("state_unavailable", null, privatePositionView(target.position));
       if (proof.outcome !== "proven") return unchanged(null, proof, privatePositionView(target.position));
       if (proof.result !== input.result) return unchanged("proof_changed", proof, privatePositionView(target.position));
@@ -485,7 +502,8 @@ export class PrivatePositionRecovery {
       let after: PrivatePosition;
       try {
         after = proof.result === "sold"
-          ? this.#options.positions.completeExit(agentId, positionId, reservationId, { soldUnits: pending.units, proceedsLamports: proof.proceedsLamports }, this.#now())
+          ? this.#options.positions.completeExit(agentId, positionId, reservationId, { soldUnits: pending.units, proceedsLamports: proof.proceedsLamports }, this.#now(),
+            this.#proofClass(seen.rpc))
           : this.#options.positions.failExit(agentId, positionId, reservationId, "proven_negative", `owner:resolved_${proof.reason}`, this.#now());
       } catch { return unchanged("state_unavailable", proof, null); }
       return { positionId, applied: true, refusal: null, proof, position: privatePositionView(after) };
@@ -566,7 +584,8 @@ export class PrivatePositionRecovery {
     if (reservationId !== null && position.pendingExit?.reservationId !== reservationId) return { refusal: "hold_changed", view };
     return { position };
   }
-  async #prove(agentId: string, position: PrivatePosition, signal?: AbortSignal): Promise<PrivatePositionProof | "state_unavailable"> {
+  /** `seen` (D3 F3): receives the reader the proof was read from. */
+  async #prove(agentId: string, position: PrivatePosition, signal?: AbortSignal, seen?: { rpc?: ProofRpc }): Promise<PrivatePositionProof | "state_unavailable"> {
     let attempt: PrivateSubmissionAttempt | undefined;
     try {
       const reservationId = position.pendingExit?.reservationId;
@@ -574,6 +593,12 @@ export class PrivatePositionRecovery {
     } catch { return "state_unavailable"; }
     let rpc: ProofRpc | undefined;
     try { rpc = this.#options.readRpc(agentId); } catch { rpc = undefined; }
+    if (seen && rpc) seen.rpc = rpc;
     return provePrivateHeldExit(position, attempt, rpc, signal);
+  }
+  /** D3 F3: the class bound to `reader` at its handout; never throws (none known: no proceeds counted). */
+  #proofClass(reader: ProofRpc | undefined): PrivateProceedsClass | undefined {
+    if (!reader) return undefined;
+    try { return this.#options.proofClass?.(reader); } catch { return undefined; }
   }
 }

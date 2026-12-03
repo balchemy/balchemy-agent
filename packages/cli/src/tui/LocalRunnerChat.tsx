@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 import { applyPromptEditorInput, getPromptViewport, isTranscriptPageDownInput, isTranscriptPageUpInput,
-  type PromptEditorState, type PromptInputKey } from "./ChatPanel.js";
+  type PromptEditorState, type PromptInputKey } from "./prompt-editor.js";
 import { wrapText } from "./text-layout.js";
 import { enterInteractiveScreen, leaveInteractiveScreen, openInteractiveTerminal } from "./terminal-session.js";
 import { requestPrivateBrain, type PrivateBrainTarget } from "../runner/private-brain-client.js";

@@ -1,16 +1,21 @@
 /** Proposal cards inside a stored chat reply. Only code appends a card line, after it saved an unconfirmed proposal or
  * validated a buy size. Every model-written reply passes through `withoutSetupCardLines`, so a model (or text it repeats
  * from research or a user message) can never forge one. The cockpit reads only the last line, through a closed parser.
- * A card is an offer to open the owner's own review command; it confirms or saves nothing. Older CLIs show it as text. */
+ * A card is an offer to open the owner's own review command; it confirms or saves nothing. Older CLIs show it as text.
+ * Agent language layer L5 (design 2.7, 2.11): `chat_plan` names a plan the runner's code built and stored from the owner's chat message; the
+ * card reads it back from the runner (plan_read) and runs only its read-only steps after the owner's typed RUN. The parser is always on (an
+ * older CLI shows the line as text); only the writer is behind PRIVATE_CHAT_PLANS_ENABLED. */
 import { parsePrivateSolAmount, privateSizingSlippageUsable } from "./private-sizing.js";
 
 export const SETUP_CARD_PREFIX = "[balchemy-card] ";
 export type SetupReplyCard =
   | { kind: "limits_review"; proposalId: string }
   | { kind: "rules_review"; proposalId: string }
-  | { kind: "sizing"; amountSol: string; slippageBps: number };
+  | { kind: "sizing"; amountSol: string; slippageBps: number }
+  | { kind: "chat_plan"; planId: string };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const PLAN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 function solAmount(value: unknown): value is string {
   try { return typeof value === "string" && parsePrivateSolAmount(value).amountSol === value; } catch { return false; }
 }
@@ -28,6 +33,7 @@ export function parseSetupCard(value: unknown): SetupReplyCard | undefined {
     && Number.isSafeInteger(item.slippageBps) && privateSizingSlippageUsable(item.slippageBps as number)) {
     return { kind: "sizing", amountSol: item.amountSol, slippageBps: item.slippageBps as number };
   }
+  if (item.kind === "chat_plan" && keys === "kind,planId" && typeof item.planId === "string" && PLAN_ID.test(item.planId)) return { kind: "chat_plan", planId: item.planId };
   return undefined;
 }
 export function setupCardLine(card: SetupReplyCard): string {

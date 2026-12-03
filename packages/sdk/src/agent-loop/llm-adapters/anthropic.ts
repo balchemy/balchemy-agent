@@ -12,10 +12,24 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** Claude 5 family ids (haiku, sonnet, opus, fable, mythos; optional minor and date suffix). These models think adaptively
+ * when the request has no `thinking` field, so they get `output_config.effort: "low"`; every other id is sent unchanged
+ * (the 4.x family rejects `effort`). Deliberately not every `claude-*` id. */
+const CLAUDE_5_DEFAULT_THINKING_MODEL = /^claude-(?:haiku|sonnet|opus|fable|mythos)-5(?:-\d{1,2})?(?:-\d{8})?$/;
+
+function thinksByDefault(model: string): boolean {
+  return CLAUDE_5_DEFAULT_THINKING_MODEL.test(model);
+}
+
+/** Thinking blocks carry the model's reasoning, never language output: they are skipped without reading their content. */
+function isThinkingBlock(block: Record<string, unknown> | null): boolean {
+  return block?.type === 'thinking' || block?.type === 'redacted_thinking';
+}
+
 function parseAnthropicResponse(value: unknown): LlmResponse {
   const record = asRecord(value);
   const content = Array.isArray(record?.content) ? record.content : [];
-  const blocks = content.map(asRecord);
+  const blocks = content.map(asRecord).filter((block) => !isThinkingBlock(block));
   const usage = asRecord(record?.usage);
   const text = blocks.map((block) => typeof block?.text === 'string' ? block.text : '').join('');
   const model = record?.model;
@@ -101,6 +115,7 @@ export class AnthropicAdapter implements LlmAdapter {
     }, JSON.stringify({
       model: this.activeModel,
       max_tokens: tokenLimit,
+      ...(thinksByDefault(this.activeModel) ? { output_config: { effort: 'low' } } : {}),
       ...(systemMsg ? { system: systemMsg.content } : {}),
       messages: conversationMsgs.map(m => ({
         role: m.role,

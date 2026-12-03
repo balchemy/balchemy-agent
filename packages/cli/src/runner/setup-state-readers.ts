@@ -11,9 +11,10 @@ import { readPrivateBrainTarget } from "./private-brain-client.js";
 import { readPrivateModelStatus } from "./private-brain-ui.js";
 import { privateRuleApproval, runPrivateRuleCommand } from "./private-rule-commands.js";
 import { runPrivateSizingCommand } from "./private-sizing-ui.js";
+import { readPrivateGuardrailsStatus } from "./private-guardrails-ui.js";
 import { runPrivateModelBudgetCommand } from "./private-model-budget-ui.js";
 import { runPrivateSolanaRpcCommand } from "./private-solana-rpc-ui.js";
-import { privateSetupRpc } from "./private-setup-context.js";
+import { privateSetupRpcFromStatus } from "./private-setup-context.js";
 import { runPrivateTradingWalletCommand } from "./private-trading-keystore-ui.js";
 import type { SetupBindingState, SetupStateReaders, SetupWalletState } from "./setup-state.js";
 
@@ -51,9 +52,15 @@ export function createSetupStateReaders(directory: string): SetupStateReaders {
     async rpc(agentId) {
       const result = await runPrivateSolanaRpcCommand({ ...read, args: [agentId, "status"] });
       if (result.kind !== "status") throw unreadable("RPC setting");
-      return privateSetupRpc(result.status.endpoint?.class ?? null, result.provided?.state ?? null);
+      // A4a: a version 2 daemon's reply carries `gateway` (never with `provided`); version 1 exactly as before.
+      return privateSetupRpcFromStatus(result.status.endpoint?.class ?? null, result);
     },
     async limits(agentId) {
+      // A2 T7: in guardrails mode the signed guardrails are the spend limits (the legacy caps are not used and their frame refuses
+      // guardrails_active), so a verified record counts as set and the limits card is never offered.
+      let guardrails: Awaited<ReturnType<typeof readPrivateGuardrailsStatus>>;
+      try { guardrails = await readPrivateGuardrailsStatus(readPrivateBrainTarget(directory, agentId)); } catch { guardrails = undefined; }
+      if (guardrails?.mode === "guardrails" && guardrails.effective) return "set";
       const result = await runPrivateSpendLimitsCommand({ ...read, args: [agentId, "limits"] });
       if (result.kind !== "status") throw unreadable("Spend limits");
       return result.limits.perTrade.kind === "unset" || result.limits.daily.kind === "unset" ? "unset" : "set";

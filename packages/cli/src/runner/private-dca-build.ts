@@ -32,6 +32,7 @@ import { PRIVATE_EXECUTION_MAX_PRIORITY_FEE_LAMPORTS, type PrivateExecutionBuild
 import { assetRef } from "./private-research-evidence.js";
 import { privateDcaJobId, type PrivateDcaEvidence } from "./private-dca.js";
 import type { PrivateDcaAdd } from "./private-dca-store.js";
+import type { PrivateGuardrailsEntryState } from "./private-effective-plan.js";
 
 export interface PrivateDcaBuildOptions {
   directory: string; localProfileId: string; instanceId: string;
@@ -47,6 +48,16 @@ export interface PrivateDcaBuildOptions {
   fetchFn?: typeof fetch;
   now?(): number;
   capabilities?: PrivateExecutionCapabilities;
+  /** A2 T6 (plan section 2.6): the agent's guardrails as an entry applies them (the daemon's one reader). `guardrails`: the daily cap the
+   * server needs is the effective guardrails daily (still an amount, or dca_daily_cap_required) and the legacy caps are not used; `refused`
+   * refuses with the latch's code; a throw refuses state_unavailable. Absent or `legacy`: the legacy caps, as before. The add's amount is
+   * already the effective one (the worker lowered it when it created the record); the reservation re-applies every limit. */
+  readGuardrails?(agentId: string): PrivateGuardrailsEntryState;
+  /** Delivery 3a-1 (M2, defence in depth): true when the add's rule revision is an AI judgment head (DCA is off in AI mode); such an add
+   * refuses `job_not_executable` before anything else, and a throw refuses `state_unavailable`. Absent: not checked here; a judgment head
+   * then still never reaches a build, because the production execution options do not declare `judgment.v1` (no DCA policy and no
+   * executable head is derived for it, so no add is created for it and the live gate refuses a changed or non-executable head). */
+  readJudgmentRevision?(agentId: string, ruleRevisionId: string): boolean;
 }
 export interface PrivateDcaBuildInput {
   add: PrivateDcaAdd;
@@ -56,9 +67,21 @@ export interface PrivateDcaBuildInput {
   /** The worker's re-check of the add's own gates (pending exit of the mint, parent lot, campaign, typed rules), run before the lease
    * and again right before the reservation; a non-null reason refuses (nothing reserved), a throw refuses state_unavailable. */
   checkAdd?(): string | null;
+  /** Data phase 0b: the signal buy's choke-point re-check of the facts that move (the bonding curve progress), on the worker's own fresh
+   * read; run with checkAdd before the lease and again right before the reservation (the worker decides the curve once more in its
+   * expiry, just before the signature, on a read made after the build: audit F1). A non-null reason refuses (nothing reserved), a throw
+   * refuses state_unavailable. */
+  checkEntry?(): string | null;
+  /** Audit F3 of phase 0b: awaited before each checkEntry run (the first right before it, the second directly after the assessment and
+   * before its freshness check, review M1); the worker re-reads its curve record once when it went stale (the sealed-settings check and
+   * the assessment can outlast its 30 s TTL), never using a stale value. A throw is ignored (checkEntry then decides the facts it has); a
+   * cancellation refuses build_unavailable (nothing reserved). */
+  refreshEntry?(signal?: AbortSignal): Promise<void>;
 }
 const LEDGER_REFUSALS: readonly string[] = ["limits_missing", "per_trade_cap_exceeded", "daily_cap_exceeded", "reservation_capacity_exhausted",
-  "wallet_busy", "reservation_conflict", "reservation_released", "reservation_committed", "clock_rollback"];
+  "wallet_busy", "reservation_conflict", "reservation_released", "reservation_committed", "clock_rollback",
+  // A2 T5 (plan section 2.3, M10): the signed guardrails' own refusals at the reservation.
+  "open_trades_cap_exceeded", "open_exposure_cap_exceeded", "bankroll_exceeded", "guardrails_unsealed", "guardrails_check_unavailable"];
 function identity(lease: Readonly<RunnerRuntimeActiveLease>): string {
   return JSON.stringify([lease.frontendOrigin, lease.agentId, lease.bindingDigest, lease.runnerPublicKey, lease.instanceId, lease.epoch]);
 }
@@ -83,9 +106,15 @@ export async function buildPrivateDcaCandidate(options: PrivateDcaBuildOptions, 
   const add = input.add;
   if (add.state !== "running" || add.mint === PRIVATE_ASSESSMENT_INPUT_MINT || add.slippageBps > PRIVATE_ASSESSMENT_MAX_SLIPPAGE_BPS
     || input.evidence.length < 1 || input.evidence.length > 2) return refuse("job_not_executable");
+  if (options.readJudgmentRevision) {
+    let judgment: boolean;
+    try { judgment = options.readJudgmentRevision(agentId, add.ruleRevisionId); } catch { return refuse("state_unavailable"); }
+    if (judgment !== false) return refuse("job_not_executable");
+  }
   const plan = privateDcaPlanFacts(add);
+  // A DCA add's amount is the owner's own rule amount (never the model's).
   const gatePlan: PrivateExecutionGatePlan = { runtimeVersion: add.runtimeVersion, ruleRevisionId: add.ruleRevisionId, risks: input.risks,
-    exit: { stopLossBps: add.exit.stopLossBps } };
+    exit: { stopLossBps: add.exit.stopLossBps }, amountSource: "rule" };
   const gate = (): PrivateExecutionGateRefusal | null => {
     let runtime: RunnerAgentState | undefined; let facts: PrivateExecutionLiveFacts | undefined;
     try { runtime = options.readRuntime(agentId); } catch { return "runtime_unavailable"; }
@@ -93,9 +122,16 @@ export async function buildPrivateDcaCandidate(options: PrivateDcaBuildOptions, 
     return privateExecutionGate(runtime, { step: "entry_build", agentId, plan: gatePlan, facts }, options.capabilities);
   };
   const own = (): string | null => { if (!input.checkAdd) return null; try { return input.checkAdd(); } catch { return "state_unavailable"; } };
+  const entry = (): string | null => { if (!input.checkEntry) return null; try { return input.checkEntry(); } catch { return "state_unavailable"; } };
   const evidenceStale = (): boolean => input.evidence.some((item) => !(now() < Date.parse(item.staleAt)));
+  const refresh = async (): Promise<boolean> => {
+    if (!input.refreshEntry) return true;
+    try { await input.refreshEntry(signal); } catch { /* checkEntry decides the facts it has. */ }
+    return !signal?.aborted;
+  };
   const blocked = gate(); if (blocked) return refuse(blocked);
-  const first = own(); if (first) return refuse(first);
+  if (!(await refresh())) return refuse("build_unavailable");
+  const first = own() ?? entry(); if (first) return refuse(first);
   if (evidenceStale()) return refuse("evidence_stale");
   const lease = options.readLease(agentId);
   if (!lease || lease.instanceId !== options.instanceId || !(lease.remainingMs > 0)) return refuse("lease_unavailable");
@@ -129,6 +165,9 @@ export async function buildPrivateDcaCandidate(options: PrivateDcaBuildOptions, 
     const receipt = await assess(agentId, derived.request, signal);
     assessment = privateSignalAssessmentEvidence(plan, receipt.response, receipt.receivedAt);
   } catch { return refuse("assessment_unavailable"); }
+  // Review M1: the curve refresh directly after the assessment, before its outcome and freshness checks, so everything from fresh() to
+  // the reservation and the build request stays synchronous (an assessment past its 15 s window never reserves).
+  if (!(await refresh())) return refuse("build_unavailable");
   if (assessment.outcome !== "complete" || !assessment.quote || !assessment.pretrade) return refuse("assessment_incomplete");
   if (!fresh(assessment, now())) return refuse("assessment_unavailable");
   if (assessment.pretrade.verdict === "block") return refuse("pretrade_blocked");
@@ -139,22 +178,34 @@ export async function buildPrivateDcaCandidate(options: PrivateDcaBuildOptions, 
   if (!current || identity(current) !== pinned || !(current.remainingMs > 0)) return refuse("lease_unavailable");
   if (signal?.aborted) return refuse("build_unavailable");
   const stillArmed = gate(); if (stillArmed) return refuse(stillArmed);
-  const stillOwn = own(); if (stillOwn) return refuse(stillOwn);
+  const stillOwn = own() ?? entry(); if (stillOwn) return refuse(stillOwn);
   if (evidenceStale()) return refuse("evidence_stale");
 
   let limits: ReturnType<PrivateDcaBuildOptions["ledger"]["status"]>["limits"];
   try { limits = options.ledger.status(agentId, now()).limits; } catch (error: unknown) {
     return refuse(error instanceof PrivateSpendLedgerError && error.code === "clock_rollback" ? "clock_rollback" : "state_unavailable");
   }
-  if (limits.perTrade.kind === "unset" || limits.daily.kind === "unset") return refuse("limits_missing");
-  if (limits.daily.kind !== "lamports") return refuse("dca_daily_cap_required");
+  let guardrails: PrivateGuardrailsEntryState = { mode: "legacy" };
+  if (options.readGuardrails) { try { guardrails = options.readGuardrails(agentId); } catch { return refuse("state_unavailable"); } }
+  if (guardrails.mode === "refused") return refuse(guardrails.code);
+  let daily: string;
+  if (guardrails.mode === "guardrails") {
+    // Balchemy's gate needs a SIGNED daily amount for an add; the cap reported is the effective one (never above the signed one).
+    const effectiveDaily = guardrails.guardrails.limits.daily;
+    if (guardrails.guardrails.signedDaily.kind !== "lamports" || effectiveDaily.kind !== "lamports") return refuse("dca_daily_cap_required");
+    daily = effectiveDaily.lamports;
+  } else {
+    if (limits.perTrade.kind === "unset" || limits.daily.kind === "unset") return refuse("limits_missing");
+    if (limits.daily.kind !== "lamports") return refuse("dca_daily_cap_required");
+    daily = limits.daily.lamports;
+  }
   const request: RunnerExecutionDcaRequest = { version: 1, chain: "solana", direction: "buy", reservationId: add.reservationId, planDigest: add.planDigest,
     assessmentDigest: assessment.assessmentDigest, dca: { parentEntryBuildDigest: add.parentEntryBuildDigest, ruleRevisionId: add.ruleRevisionId,
       rulesDigest: add.rulesDigest, dcaPlanDigest: add.planDigest },
     evidence: input.evidence.map((item) => ({ kind: item.kind, serverEvidenceId: item.serverEvidenceId, snapshotDigest: item.snapshotDigest, staleAt: item.staleAt })),
     walletAddress: wallet.address, inputMint: PRIVATE_ASSESSMENT_INPUT_MINT, outputMint: add.mint, grossInputAmount: add.amountLamports,
     slippageBps: add.slippageBps, minOutBound: assessment.quote.minOut, maxPriorityFeeLamports: PRIVATE_EXECUTION_MAX_PRIORITY_FEE_LAMPORTS.toString(),
-    feeRateBps: assessment.fee.rateBps, feePolicyDigest: assessment.fee.policyDigest, dailyCap: { kind: "lamports", lamports: limits.daily.lamports } };
+    feeRateBps: assessment.fee.rateBps, feePolicyDigest: assessment.fee.policyDigest, dailyCap: { kind: "lamports", lamports: daily } };
   let requestDigest: string;
   try { requestDigest = runnerExecutionRequestDigest(request); } catch { return refuse("request_unrepresentable"); }
   let keep: readonly string[];
@@ -168,7 +219,8 @@ export async function buildPrivateDcaCandidate(options: PrivateDcaBuildOptions, 
   try {
     try {
       options.ledger.reserve(agentId, { reservationId: add.reservationId, walletAddress: wallet.address, amountLamports: add.amountLamports,
-        jobId: privateDcaJobId(add.planDigest), planDigest: add.planDigest, assessmentDigest: assessment.assessmentDigest, requestDigest }, now(), keep);
+        jobId: privateDcaJobId(add.planDigest), planDigest: add.planDigest, assessmentDigest: assessment.assessmentDigest, requestDigest }, now(), keep,
+        { mint: add.mint });
     } catch (error: unknown) {
       return refuse(error instanceof PrivateSpendLedgerError && LEDGER_REFUSALS.includes(error.code) ? error.code : "state_unavailable");
     }

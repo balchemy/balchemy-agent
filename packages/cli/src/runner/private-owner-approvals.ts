@@ -18,13 +18,16 @@ import * as path from "node:path";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { AgentSdkError, RUNNER_OWNER_APPROVAL_CHAIN_IDS, runnerFirstEnableApprovalMessage, runnerFirstEnableChallengeCheckCode, runnerFirstEnableFields,
-  runnerFirstEnableLocalCheckCode,
+import { AgentSdkError, RUNNER_OWNER_APPROVAL_CHAIN_IDS, RUNNER_OWNER_APPROVAL_TTL_MS, runnerFirstEnableApprovalMessage,
+  runnerFirstEnableChallengeCheckCode, runnerFirstEnableFields, runnerFirstEnableLocalCheckCode,
   RunnerOwnerApprovalClient, type RunnerCapBasis, type RunnerFirstEnableCaps, type RunnerFirstEnableChallenge, type RunnerFirstEnableExpectedTarget,
   type RunnerFirstEnableFields, type RunnerFirstEnableReadRequest, type RunnerFirstEnableReadResponse, type RunnerFirstEnableRequest,
-  type RunnerFirstEnableUnverifiedEvidence, type RunnerOwnerApprovalChainId, type RunnerSignableCap } from "@balchemyai/agent-sdk";
+  type RunnerFirstEnableUnverifiedEvidence, type RunnerOwnerApprovalChainId, type RunnerSignableCap,
+  RunnerGuardrailsClient, type RunnerGuardrailsChallenge, type RunnerGuardrailsExpectedTarget, type RunnerGuardrailsReadRequest,
+  type RunnerGuardrailsReadResponse, type RunnerGuardrailsRequest } from "@balchemyai/agent-sdk";
 import { OwnedJsonSnapshot } from "./owned-json-snapshot.js";
-import { signRunnerFirstEnableProof, signRunnerFirstEnableReadProof, type PairingOwnerApprovalIdentity } from "./pairing-identity.js";
+import { signRunnerFirstEnableProof, signRunnerFirstEnableReadProof, signRunnerGuardrailsProof, signRunnerGuardrailsReadProof,
+  type PairingOwnerApprovalIdentity } from "./pairing-identity.js";
 import { isId, isRecord } from "./protocol.js";
 import { decodeBase58, encodeBase58, isSolanaAddress } from "./solana-base58.js";
 import type { PrivateCapBasis, PrivateCapChoice } from "./private-spend-cap.js";
@@ -229,7 +232,7 @@ function parseRequest(value: unknown): PrivateOwnerApprovalRequestRecord {
   if (!isRecord(value) || !exactKeys(value, keys)) fail();
   const r = value;
   if (typeof r.challengeId !== "string" || !UUID.test(r.challengeId) || typeof r.nonce !== "string" || !HEX.test(r.nonce) || !iso(r.issuedAt)
-    || !iso(r.expiresAt) || Date.parse(r.expiresAt as string) - Date.parse(r.issuedAt as string) !== 10 * 60_000) fail();
+    || !iso(r.expiresAt) || Date.parse(r.expiresAt as string) - Date.parse(r.issuedAt as string) !== RUNNER_OWNER_APPROVAL_TTL_MS) fail();
   return { ...parseKeyAndCaps(r), challengeId: r.challengeId as string, nonce: r.nonce as string, issuedAt: r.issuedAt as string,
     expiresAt: r.expiresAt as string };
 }
@@ -264,11 +267,15 @@ export interface PrivateOwnerApprovalTransportOptions {
 const leaseIdentity = (value: { frontendOrigin: string; agentId: string; bindingDigest: string; runnerPublicKey: string }): string =>
   JSON.stringify([value.frontendOrigin, value.agentId, value.bindingDigest, value.runnerPublicKey]);
 
-/** The production transport: the current runner lease pins the target and epoch; the lease must be this pairing's and must not
- * change (or run out) between the first check and the answer (the `queryPrivateAssessmentReceipt` fence). */
-export function privateOwnerApprovalTransport(options: PrivateOwnerApprovalTransportOptions): PrivateOwnerApprovalTransport {
-  const fenced = async <T>(agentId: string, identity: PairingOwnerApprovalIdentity, signal: AbortSignal | undefined, timeoutMs: number,
-    body: (client: RunnerOwnerApprovalClient, lease: Readonly<RunnerRuntimeActiveLease>, abort: AbortSignal) => Promise<T>): Promise<T> => {
+/** Builds the SDK client of one fenced exchange: `fencedSigner` wraps every runner-key signature in the lease fence. */
+type FencedClient<C> = (lease: Readonly<RunnerRuntimeActiveLease>, timeoutMs: number, fencedSigner: <R>(sign: () => R) => R,
+  scope: { directory: string; localProfileId: string; agentId: string }) => C;
+/** One bounded, lease-fenced exchange: the current runner lease pins the target and epoch; the lease must be this pairing's and must not
+ * change (or run out) between the first check and the answer (the `queryPrivateAssessmentReceipt` fence). Shared by the first_enable and
+ * (A2) guardrails transports. */
+function leaseFenced(options: PrivateOwnerApprovalTransportOptions) {
+  return async <C, T>(agentId: string, identity: PairingOwnerApprovalIdentity, signal: AbortSignal | undefined, timeoutMs: number,
+    makeClient: FencedClient<C>, body: (client: C, lease: Readonly<RunnerRuntimeActiveLease>, abort: AbortSignal) => Promise<T>): Promise<T> => {
     const now = options.monotonicNow ?? (() => performance.now());
     const initial = options.readLease(agentId);
     if (!initial || initial.instanceId !== options.instanceId || !Number.isSafeInteger(initial.epoch) || initial.epoch < 1
@@ -295,13 +302,7 @@ export function privateOwnerApprovalTransport(options: PrivateOwnerApprovalTrans
     const scope = { directory: options.directory, localProfileId: options.localProfileId, agentId };
     try {
       fence();
-      const client = new RunnerOwnerApprovalClient({ frontendOrigin: initial.frontendOrigin, agentId: initial.agentId, bindingDigest: initial.bindingDigest,
-        runnerPublicKey: initial.runnerPublicKey, instanceId: initial.instanceId, apiBaseUrl: `${initial.frontendOrigin}/api`, timeoutMs: timeout,
-        ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
-        signer: (nonce, expected) => fencedSigner(() => signRunnerFirstEnableProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
-          request: expected.request, nonce })),
-        readSigner: (nonce, expected) => fencedSigner(() => signRunnerFirstEnableReadProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
-          request: expected.request, nonce })) });
+      const client = makeClient(initial, timeout, fencedSigner, scope);
       const result = await body(client, initial, controller.signal);
       fence();
       return result;
@@ -315,6 +316,21 @@ export function privateOwnerApprovalTransport(options: PrivateOwnerApprovalTrans
         error instanceof AgentSdkError && typeof error.status === "number" ? error.status : undefined);
     } finally { clearTimeout(timer); signal?.removeEventListener("abort", abort); controller.abort(); }
   };
+}
+
+/** The production first_enable transport over the shared lease fence. */
+export function privateOwnerApprovalTransport(options: PrivateOwnerApprovalTransportOptions): PrivateOwnerApprovalTransport {
+  const exchange = leaseFenced(options);
+  const makeClient: FencedClient<RunnerOwnerApprovalClient> = (initial, timeout, fencedSigner, scope) => new RunnerOwnerApprovalClient({
+    frontendOrigin: initial.frontendOrigin, agentId: initial.agentId, bindingDigest: initial.bindingDigest, runnerPublicKey: initial.runnerPublicKey,
+    instanceId: initial.instanceId, apiBaseUrl: `${initial.frontendOrigin}/api`, timeoutMs: timeout, ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    signer: (nonce, expected) => fencedSigner(() => signRunnerFirstEnableProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
+      request: expected.request, nonce })),
+    readSigner: (nonce, expected) => fencedSigner(() => signRunnerFirstEnableReadProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
+      request: expected.request, nonce })) });
+  const fenced = <T>(agentId: string, identity: PairingOwnerApprovalIdentity, signal: AbortSignal | undefined, timeoutMs: number,
+    body: (client: RunnerOwnerApprovalClient, lease: Readonly<RunnerRuntimeActiveLease>, abort: AbortSignal) => Promise<T>): Promise<T> =>
+    exchange(agentId, identity, signal, timeoutMs, makeClient, body);
   return {
     create: (agentId, identity, request, signal, timeoutMs) => fenced(agentId, identity, signal, timeoutMs, async (client, lease, abort) => {
       const challenge = await client.requestFirstEnable(request, lease.epoch, abort);
@@ -325,6 +341,36 @@ export function privateOwnerApprovalTransport(options: PrivateOwnerApprovalTrans
     }),
     read: (agentId, identity, request, signal, timeoutMs) => fenced(agentId, identity, signal, timeoutMs,
       (client, lease, abort) => client.readFirstEnable(request, lease.epoch, abort)),
+  };
+}
+
+/** A2 guardrails (plan A2 section 2.1, T4): the network half of the guardrails store (private-guardrails.ts): one bounded, lease-fenced
+ * runner-signed create, or read (one challenge, or with `challengeId` null the HIGHEST-version approval for the binding: the recovery
+ * read). It returns unverified evidence only; the store verifies every signature against the pinned owner wallet itself. */
+export interface PrivateGuardrailsTransport {
+  create(agentId: string, identity: PairingOwnerApprovalIdentity, request: RunnerGuardrailsRequest, signal: AbortSignal | undefined, timeoutMs: number):
+    Promise<{ challenge: Readonly<RunnerGuardrailsChallenge>; expected: RunnerGuardrailsExpectedTarget }>;
+  read(agentId: string, identity: PairingOwnerApprovalIdentity, request: RunnerGuardrailsReadRequest, signal: AbortSignal | undefined, timeoutMs: number):
+    Promise<Readonly<RunnerGuardrailsReadResponse>>;
+}
+export function privateGuardrailsTransport(options: PrivateOwnerApprovalTransportOptions): PrivateGuardrailsTransport {
+  const exchange = leaseFenced(options);
+  const makeClient: FencedClient<RunnerGuardrailsClient> = (initial, timeout, fencedSigner, scope) => new RunnerGuardrailsClient({
+    frontendOrigin: initial.frontendOrigin, agentId: initial.agentId, bindingDigest: initial.bindingDigest, runnerPublicKey: initial.runnerPublicKey,
+    instanceId: initial.instanceId, apiBaseUrl: `${initial.frontendOrigin}/api`, timeoutMs: timeout, ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    signer: (nonce, expected) => fencedSigner(() => signRunnerGuardrailsProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
+      request: expected.request, nonce })),
+    readSigner: (nonce, expected) => fencedSigner(() => signRunnerGuardrailsReadProof(scope, { instanceId: options.instanceId, epoch: expected.epoch,
+      request: expected.request, nonce })) });
+  return {
+    create: (agentId, identity, request, signal, timeoutMs) => exchange(agentId, identity, signal, timeoutMs, makeClient, async (client, lease, abort) => {
+      const challenge = await client.requestGuardrails(request, lease.epoch, abort);
+      const expected: RunnerGuardrailsExpectedTarget = { frontendOrigin: lease.frontendOrigin, agentId: lease.agentId, bindingDigest: lease.bindingDigest,
+        runnerPublicKey: lease.runnerPublicKey, instanceId: lease.instanceId, epoch: lease.epoch, request };
+      return { challenge, expected };
+    }),
+    read: (agentId, identity, request, signal, timeoutMs) => exchange(agentId, identity, signal, timeoutMs, makeClient,
+      (client, lease, abort) => client.readGuardrails(request, lease.epoch, abort)),
   };
 }
 
@@ -481,7 +527,7 @@ export class PrivateOwnerApprovals {
     let local: string;
     try { local = runnerFirstEnableChallengeCheckCode(challenge, expected); } catch { return fail("approval_mismatch"); }
     if (local !== challenge.checkCode || !UUID.test(challenge.challengeId) || !iso(challenge.expiresAt)) fail("approval_mismatch");
-    if (!HEX.test(challenge.nonce) || !iso(challenge.issuedAt) || Date.parse(challenge.expiresAt) - Date.parse(challenge.issuedAt) !== 10 * 60_000) fail("approval_mismatch");
+    if (!HEX.test(challenge.nonce) || !iso(challenge.issuedAt) || Date.parse(challenge.expiresAt) - Date.parse(challenge.issuedAt) !== RUNNER_OWNER_APPROVAL_TTL_MS) fail("approval_mismatch");
     // Durable before the owner sees the link: a poll (even after a restart) is bound to exactly this challenge and these terms.
     this.#mutate(agentId, (snapshot) => {
       const entry: PrivateOwnerApprovalRequestRecord = { ...this.#key(facts), challengeId: challenge.challengeId, nonce: challenge.nonce,

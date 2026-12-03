@@ -1,8 +1,8 @@
 /** A2a owner-local IPC of the seal step (channel `private_owner_pin`, the owner's 0600 socket only; Hub, the SDK and the backend never
  * reach it). `status` reads what the seal card shows: every field the pin seals from the plaintext pairing record (owner wallet,
  * binding digest, Hub origin, Hub agent id, network id and the runner key fingerprint, in full, to be compared with Hub), the current
- * pin with the same fields, and the authority values with their digest. `seal` echoes what the card showed (every pairing field, the
- * last six characters the owner typed, the authority digest) plus the trading-wallet passphrase as the socket proof (optional in the
+ * pin with the same fields, and the authority values with their digest. `seal` echoes what the card showed (every pairing field and
+ * the authority digest; Delivery 2 C: no last-six suffix any more) plus the trading-wallet passphrase as the socket proof (optional in the
  * frame: absent answers `proof_required`); the daemon re-reads everything and refuses any difference. The passphrase is never stored
  * or echoed. Replies carry public facts only. Strict closed shapes both ways. */
 import * as fs from "node:fs";
@@ -13,16 +13,18 @@ import { encodeFrame, FrameReader, isId, isTimestamp, MAX_FRAME_BYTES } from "./
 import type { PrivateBrainTarget } from "./private-brain-client.js";
 import { isTradingWalletPassphrase } from "./private-trading-keystore-protocol.js";
 import { isSolanaAddress } from "./solana-base58.js";
-import { parsePrivateAuthorityView, type PrivateAuthoritySealState, type PrivateAuthorityView } from "./private-authority-seal.js";
-import { PRIVATE_AUTHORITY_ERRORS, PRIVATE_AUTHORITY_FIELDS, PRIVATE_SOCKET_PROOF_ERRORS, SOCKET_PROOF_CLIENT_TIMEOUT_MS,
-  type PrivateAuthorityField } from "./private-socket-proof.js";
+import { parsePrivateAuthorityCaps, parsePrivateAuthorityView, type PrivateAuthorityCaps, type PrivateAuthoritySealState,
+  type PrivateAuthorityView } from "./private-authority-seal.js";
+import { PRIVATE_AUTHORITY_ERRORS, PRIVATE_AUTHORITY_SEAL_FIELDS, PRIVATE_GUARDRAILS_ERRORS, PRIVATE_SOCKET_PROOF_ERRORS, SOCKET_PROOF_CLIENT_TIMEOUT_MS,
+  type PrivateAuthoritySealField } from "./private-socket-proof.js";
+import { PRIVATE_GUARDRAILS_SERVER_CHECKS, type PrivateGuardrailsServerCheck } from "./private-guardrails-protocol.js";
 
 export interface PrivateOwnerPinBinding {
   channel: "private_owner_pin"; version: 1; id: string; localProfileId: string; instanceId: string; agentId: string;
 }
 export type PrivateOwnerPinRequest = PrivateOwnerPinBinding & ({ action: "status" }
   | { action: "seal"; ownerAddress: string; bindingDigest: string; frontendOrigin: string; serverAgentId: string; chainId: string;
-    runnerFingerprint: string; suffix: string; authorityDigest: string; passphrase?: string });
+    runnerFingerprint: string; authorityDigest: string; passphrase?: string });
 export type PrivateOwnerWallet = { chain: "solana" | "base"; address: string };
 /** Every field a pin seals from the pairing record (private-owner-pin.ts sameIdentity), as the card shows it: the runner key as its
  * fingerprint (runner-key-fingerprint.ts, what Hub's pairing page showed). */
@@ -57,12 +59,20 @@ export interface PrivateOwnerPinView {
 }
 export const PRIVATE_AUTHORITY_SEAL_STATES = ["unsealed", "sealed_locked", "sealed", "looser", "invalid", "held"] as const;
 export interface PrivateAuthoritySealView {
-  state: PrivateAuthoritySealState; current: PrivateAuthorityView; currentDigest: string; looser: PrivateAuthorityField[]; sealedAt: number | null;
+  state: PrivateAuthoritySealState; current: PrivateAuthorityView; currentDigest: string; looser: PrivateAuthoritySealField[]; sealedAt: number | null;
+  /** Review K-2: the sealed spend limits, only when `looser` names `caps`. */
+  sealedCaps?: PrivateAuthorityCaps;
 }
-export type PrivateOwnerPinData = { kind: "status" | "sealed"; pin: PrivateOwnerPinView; authority: PrivateAuthoritySealView };
+/** `serverCheck` (A2 security G1 item 3, a seal of guardrails only, display only): this seal's recovery read did not count (no answer, or
+ * evidence that did not verify), so the guardrails version on this computer was sealed, unchecked against the newest one Balchemy holds. */
+export type PrivateOwnerPinData = { kind: "status" | "sealed"; pin: PrivateOwnerPinView; authority: PrivateAuthoritySealView;
+  serverCheck?: PrivateGuardrailsServerCheck };
+/** A2: `guardrails_unsealed` when the seal step would drop the guardrails latch or seal an unreadable or older guardrails record. */
 export const PRIVATE_OWNER_PIN_CHANNEL_ERRORS = ["invalid_request", "profile_conflict", "instance_conflict", "unknown_agent", "closing",
-  "state_unavailable", "write_outcome_unknown", "not_paired", "wallet_missing", "shown_mismatch", "suffix_mismatch",
-  ...PRIVATE_SOCKET_PROOF_ERRORS, ...PRIVATE_AUTHORITY_ERRORS] as const;
+  "state_unavailable", "write_outcome_unknown", "not_paired", "wallet_missing", "shown_mismatch",
+  // A2 security G1 item 5: the agent's anti-rollback mark file is held (partial or foreign); nothing was sealed or deleted.
+  "authority_mark_held",
+  ...PRIVATE_SOCKET_PROOF_ERRORS, ...PRIVATE_AUTHORITY_ERRORS, ...PRIVATE_GUARDRAILS_ERRORS] as const;
 export type PrivateOwnerPinChannelError = typeof PRIVATE_OWNER_PIN_CHANNEL_ERRORS[number];
 export type PrivateOwnerPinResponse = PrivateOwnerPinBinding & ({ ok: true; data: PrivateOwnerPinData } | { ok: false; error: PrivateOwnerPinChannelError });
 
@@ -85,12 +95,6 @@ function bounded(value: unknown): void { try { if (Buffer.byteLength(JSON.string
 export function isPrivateOwnerAddress(value: unknown): value is string {
   return isSolanaAddress(value) || (typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value));
 }
-/** The last six characters the owner types; a Base address compares without case (its checksum casing is display only). */
-export function privateOwnerSuffixMatches(address: string, suffix: string): boolean {
-  if (typeof address !== "string" || typeof suffix !== "string" || suffix.length !== 6 || address.length < 6) return false;
-  const tail = address.slice(-6);
-  return address.startsWith("0x") ? tail.toLowerCase() === suffix.toLowerCase() : tail === suffix;
-}
 function wallet(value: unknown): PrivateOwnerWallet {
   exact(value, ["chain", "address"]);
   if ((value.chain !== "solana" && value.chain !== "base") || !isPrivateOwnerAddress(value.address)
@@ -100,14 +104,14 @@ function wallet(value: unknown): PrivateOwnerWallet {
 
 const SEAL_PAIRING = ["ownerAddress", "bindingDigest", "frontendOrigin", "serverAgentId", "chainId", "runnerFingerprint"] as const;
 export function parsePrivateOwnerPinRequest(value: unknown): PrivateOwnerPinRequest {
-  exact(value, [...BINDING, "action"], [...SEAL_PAIRING, "suffix", "authorityDigest", "passphrase"]); binding(value);
+  exact(value, [...BINDING, "action"], [...SEAL_PAIRING, "authorityDigest", "passphrase"]); binding(value);
   if (value.action === "status") exact(value, [...BINDING, "action"]);
   else if (value.action === "seal") {
-    exact(value, [...BINDING, "action", ...SEAL_PAIRING, "suffix", "authorityDigest"], ["passphrase"]);
+    exact(value, [...BINDING, "action", ...SEAL_PAIRING, "authorityDigest"], ["passphrase"]);
     if (!isPrivateOwnerAddress(value.ownerAddress) || typeof value.bindingDigest !== "string" || !HEX.test(value.bindingDigest)
       || !isPrivateOwnerOrigin(value.frontendOrigin) || !isId(value.serverAgentId) || !isPrivateOwnerChainId(value.chainId)
       || typeof value.runnerFingerprint !== "string" || !HEX.test(value.runnerFingerprint)
-      || typeof value.suffix !== "string" || !/^[0-9A-Za-z]{6}$/.test(value.suffix) || typeof value.authorityDigest !== "string"
+      || typeof value.authorityDigest !== "string"
       || !HEX.test(value.authorityDigest) || (Object.hasOwn(value, "passphrase") && !isTradingWalletPassphrase(value.passphrase))) invalid();
   } else invalid();
   bounded(value);
@@ -142,25 +146,35 @@ function pinView(value: unknown): PrivateOwnerPinView {
   return { state, pairing, pinned };
 }
 function authorityView(value: unknown): PrivateAuthoritySealView {
-  exact(value, ["state", "current", "currentDigest", "looser", "sealedAt"]);
+  exact(value, ["state", "current", "currentDigest", "looser", "sealedAt"], ["sealedCaps"]);
   if (!(PRIVATE_AUTHORITY_SEAL_STATES as readonly unknown[]).includes(value.state) || typeof value.currentDigest !== "string" || !HEX.test(value.currentDigest)
     || !Array.isArray(value.looser) || (value.sealedAt !== null && !isTimestamp(value.sealedAt))) invalid();
-  const looser = (value.looser as unknown[]).map((item) => (PRIVATE_AUTHORITY_FIELDS as readonly unknown[]).includes(item) ? item as PrivateAuthorityField : invalid());
+  const looser = (value.looser as unknown[]).map((item) => (PRIVATE_AUTHORITY_SEAL_FIELDS as readonly unknown[]).includes(item) ? item as PrivateAuthoritySealField : invalid());
   if (new Set(looser).size !== looser.length || (value.state === "looser") !== (looser.length > 0)) invalid();
   let current: PrivateAuthorityView;
   try { current = parsePrivateAuthorityView(value.current); } catch { return invalid(); }
-  return { state: value.state as PrivateAuthoritySealState, current, currentDigest: value.currentDigest, looser, sealedAt: value.sealedAt as number | null };
+  let sealedCaps: PrivateAuthorityCaps | undefined;
+  if (Object.hasOwn(value, "sealedCaps")) {
+    if (!looser.includes("caps")) invalid();
+    try { sealedCaps = parsePrivateAuthorityCaps(value.sealedCaps); } catch { return invalid(); }
+  }
+  return { state: value.state as PrivateAuthoritySealState, current, currentDigest: value.currentDigest, looser, sealedAt: value.sealedAt as number | null,
+    ...(sealedCaps ? { sealedCaps } : {}) };
 }
 export function parsePrivateOwnerPinResponse(value: unknown): PrivateOwnerPinResponse {
   exact(value, [...BINDING, "ok"], ["data", "error"]); binding(value);
   if (value.ok === true) {
     exact(value, [...BINDING, "ok", "data"]);
     const data = value.data;
-    exact(data, ["kind", "pin", "authority"]);
+    exact(data, ["kind", "pin", "authority"], ["serverCheck"]);
     if (data.kind !== "status" && data.kind !== "sealed") invalid();
-    const parsed: PrivateOwnerPinData = { kind: data.kind, pin: pinView(data.pin), authority: authorityView(data.authority) };
-    // A seal answers only with a verified pin and seal.
+    const serverCheck = Object.hasOwn(data, "serverCheck")
+      ? (PRIVATE_GUARDRAILS_SERVER_CHECKS as readonly unknown[]).includes(data.serverCheck) ? data.serverCheck as PrivateGuardrailsServerCheck : invalid()
+      : undefined;
+    const parsed: PrivateOwnerPinData = { kind: data.kind, pin: pinView(data.pin), authority: authorityView(data.authority), ...(serverCheck ? { serverCheck } : {}) };
+    // A seal answers only with a verified pin and seal. G1 item 3: the note only on a seal of guardrails.
     if (parsed.kind === "sealed" && (parsed.pin.state !== "pinned" || parsed.authority.state !== "sealed")) invalid();
+    if (serverCheck && (parsed.kind !== "sealed" || !parsed.authority.current.guardrails)) invalid();
     bounded(value);
     return Object.freeze({ channel: "private_owner_pin", version: 1, id: value.id as string, localProfileId: value.localProfileId as string,
       instanceId: value.instanceId as string, agentId: value.agentId as string, ok: true, data: parsed }) as PrivateOwnerPinResponse;

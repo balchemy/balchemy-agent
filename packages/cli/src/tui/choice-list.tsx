@@ -2,7 +2,7 @@
  * catalogs). The pure state functions below hold every rule; the component only renders and forwards keys. */
 import React from "react";
 import { Box, Text } from "ink";
-import type { PromptInputKey } from "./ChatPanel.js";
+import type { PromptInputKey } from "./prompt-editor.js";
 import { wrapText } from "./text-layout.js";
 
 export interface Choice { value: string; label: string; hint?: string }

@@ -8,7 +8,10 @@
  *    what an unknown outcome means); at most three frames are sent.
  * The typed confirmation phrase of every command stays BEFORE the first send (the callers ask it first, unchanged).
  * The passphrase is a local variable of one exchange only: it is never written, logged, stored, returned, placed in history, rows, model
- * memory, a result object or an error message, and a thrown error never carries it. */
+ * memory, a result object or an error message, and a thrown error never carries it. The one exception is the cockpit's session
+ * (K5, owner decision of 27 Nov 2026): a hidden prompt may carry a `SocketProofSession`, the passphrase this cockpit process already
+ * verified in this run. The exchange then offers it first like a `known` one (a refusal drops it and asks the prompt once), and hands back
+ * a passphrase the daemon accepted. The session lives in the cockpit process's memory only (never on disk, in a log or in a message). */
 import { TerminalError } from "../errors.js";
 import type { PrivateBrainTarget } from "./private-brain-client.js";
 import { privateTradingWalletBinding, PrivateTradingWalletTransportError, requestPrivateTradingWallet,
@@ -20,8 +23,42 @@ import { isTradingWalletPassphrase, parsePrivateTradingWalletRequest, validatePr
 export const SOCKET_PROOF_PROMPT = "Trading wallet passphrase (confirms this change; not stored): ";
 /** Frames one exchange may send (the first one without the proof). */
 export const SOCKET_PROOF_ATTEMPTS = 3;
-/** A hidden prompt: null when the owner closed it (Esc, Ctrl+C, closed input). */
-export type SocketProofSecret = (label: string) => Promise<string | null>;
+/** K5: the passphrase one cockpit run verified, in that cockpit process's memory only. */
+export interface SocketProofSession {
+  /** The passphrase held now, or undefined (also once it sat unused for the idle time: it is then dropped). */
+  peek(): string | undefined;
+  /** Keeps a passphrase the daemon just accepted (a value that is not a passphrase at all is ignored); restarts the idle time. */
+  remember(value: string): void;
+  /** Drops it: a refusal of it, an agent switch, a runner restart, the end of the cockpit run. */
+  forget(): void;
+}
+/** K5 (security consult A.1 of 27 Nov 2026): the session passphrase is wiped after 15 minutes without an accepted use. */
+export const SOCKET_PROOF_SESSION_IDLE_MS = 15 * 60_000;
+/** `now` (tests): the clock. The wipe is checked at every read and also runs on an unref'd timer, so an idle cockpit drops it by itself. */
+export function socketProofSession(options: { idleMs?: number; now?: () => number } = {}): SocketProofSession {
+  const idleMs = options.idleMs ?? SOCKET_PROOF_SESSION_IDLE_MS;
+  const now = options.now ?? Date.now;
+  let value: string | undefined; let at = 0; let timer: ReturnType<typeof setTimeout> | undefined;
+  const forget = (): void => { value = undefined; at = 0; if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+  return {
+    peek: () => { if (value !== undefined && now() - at >= idleMs) forget(); return value; },
+    remember: (next) => {
+      if (!isTradingWalletPassphrase(next)) return;
+      value = next; at = now();
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(forget, idleMs); timer.unref?.();
+    },
+    forget,
+  };
+}
+/** A hidden prompt: null when the owner closed it (Esc, Ctrl+C, closed input). `session` (K5, cockpit only): the passphrase this run already
+ * verified, offered before the prompt is asked. Only a cockpit site that runs after the owner's own typed phrase or keypress (handled by
+ * code, never a model reply) attaches a session; a wrapper that builds a new function drops it, so that path simply asks again. */
+export type SocketProofSecret = ((label: string) => Promise<string | null>) & { readonly session?: SocketProofSession };
+/** The cockpit's hidden prompt that offers `session` first (exchangeWithSocketProof reads it). */
+export function sessionProofSecret(session: SocketProofSession, ask: (label: string) => Promise<string | null>): SocketProofSecret {
+  return Object.assign((label: string) => ask(label), { session });
+}
 /** The proof refusals a client ends with (everything else is the daemon's own answer, handled by the caller). */
 export const SOCKET_PROOF_REFUSALS = ["proof_required", "passphrase_rejected", "proof_throttled", "wallet_locked"] as const;
 export type SocketProofRefusal = typeof SOCKET_PROOF_REFUSALS[number];
@@ -62,15 +99,21 @@ export interface SocketProofExchange<Req, Res> {
 }
 
 const PROOF_CODES: ReadonlySet<string> = new Set<string>(SOCKET_PROOF_REFUSALS);
-type Obtained = { value: string; known: boolean } | "cancelled" | "none";
+/** `held`: the value came from the cockpit's session (K5). */
+type Obtained = { value: string; known: boolean; held?: boolean } | "cancelled" | "none";
 
 export async function exchangeWithSocketProof<Req, Res>(options: SocketProofExchange<Req, Res>): Promise<SocketProofOutcome<Res>> {
   const attempts = Math.max(1, Math.min(SOCKET_PROOF_ATTEMPTS, options.attempts ?? SOCKET_PROOF_ATTEMPTS));
-  let knownLeft = options.known !== undefined && isTradingWalletPassphrase(options.known);
+  // K5: the card's own passphrase first; without one, the passphrase the cockpit session holds (both are tried before any prompt).
+  const session = options.secret?.session;
+  const own = options.known !== undefined && isTradingWalletPassphrase(options.known) ? options.known : undefined;
+  const sessionValue = own === undefined ? session?.peek() : undefined;
+  const first = own ?? (sessionValue !== undefined && isTradingWalletPassphrase(sessionValue) ? sessionValue : undefined);
+  let knownLeft = first !== undefined;
   let prompted = false;
-  /** The next passphrase: the card's own first, then one prompt. A typed value is checked for shape before anything is sent. */
+  /** The next passphrase: the card's own (or the session's) first, then one prompt. A typed value is checked for shape before anything is sent. */
   const obtain = async (): Promise<Obtained> => {
-    if (knownLeft) { knownLeft = false; return { value: options.known as string, known: true }; }
+    if (knownLeft) { knownLeft = false; return { value: first as string, known: true, held: own === undefined }; }
     if (!options.secret || prompted) return "none";
     prompted = true;
     const typed = await options.secret(options.label ?? SOCKET_PROOF_PROMPT);
@@ -78,17 +121,19 @@ export async function exchangeWithSocketProof<Req, Res>(options: SocketProofExch
   };
   const refused = (code: SocketProofRefusal): SocketProofOutcome<Res> => ({ kind: "refused", code });
   /** Ends on cancel or no prompt; a value that is not a passphrase at all is a rejection (nothing is sent with it). */
-  const take = async (whenNone: SocketProofRefusal): Promise<{ value: string; known: boolean } | SocketProofOutcome<Res>> => {
+  const take = async (whenNone: SocketProofRefusal): Promise<{ value: string; known: boolean; held?: boolean } | SocketProofOutcome<Res>> => {
     const next = await obtain();
     if (next === "cancelled") return { kind: "cancelled" };
     if (next === "none") return refused(whenNone);
     return isTradingWalletPassphrase(next.value) ? next : refused("passphrase_rejected");
   };
-  let passphrase: string | undefined; let fromKnown = false;
+  let passphrase: string | undefined; let fromKnown = false; let fromHeld = false;
+  /** K5: a refusal of the session's passphrase drops it (the owner is asked once instead, and only an accepted one is kept again). */
+  const dropHeld = (): void => { if (fromHeld) session?.forget(); };
   if (options.proveFirst) {
-    const first = await take("proof_required");
-    if ("kind" in first) return first;
-    passphrase = first.value; fromKnown = first.known;
+    const proof = await take("proof_required");
+    if ("kind" in proof) return proof;
+    passphrase = proof.value; fromKnown = proof.known; fromHeld = proof.held === true;
   }
   let unlocked = false; let last: SocketProofRefusal = "proof_required";
   for (let sent = 0; sent < attempts; sent++) {
@@ -97,40 +142,52 @@ export async function exchangeWithSocketProof<Req, Res>(options: SocketProofExch
     try { request = options.build(passphrase); } catch { throw new Error("Invalid local owner request"); }
     const response = await options.send(request);
     const code = options.error(response);
-    if (code === undefined || !PROOF_CODES.has(code)) return { kind: "response", response };
+    if (code === undefined || !PROOF_CODES.has(code)) {
+      // K5: a passphrase the daemon accepted (it was sent and the frame applied) is the one the cockpit session keeps.
+      if (code === undefined && passphrase !== undefined) session?.remember(passphrase);
+      return { kind: "response", response };
+    }
     last = code as SocketProofRefusal;
-    if (code === "proof_throttled") return refused("proof_throttled");
+    if (code === "proof_throttled") { dropHeld(); return refused("proof_throttled"); }
     if (code === "proof_required") {
       // The daemon refused a frame that carried a proof: never loop on it.
-      if (passphrase !== undefined) return refused("proof_required");
+      if (passphrase !== undefined) { dropHeld(); return refused("proof_required"); }
       const next = await take("proof_required");
       if ("kind" in next) return next;
-      passphrase = next.value; fromKnown = next.known; continue;
+      passphrase = next.value; fromKnown = next.known; fromHeld = next.held === true; continue;
     }
     if (code === "passphrase_rejected") {
       // The card's own passphrase (the model key's, by default the same) was not the wallet's: the owner types the wallet's once.
+      dropHeld();
       if (!fromKnown) return refused("passphrase_rejected");
       const next = await take("passphrase_rejected");
       if ("kind" in next) return next;
-      passphrase = next.value; fromKnown = false; continue;
+      passphrase = next.value; fromKnown = false; fromHeld = false; continue;
     }
     // wallet_locked: unlock with this passphrase, then send again with it (once).
     if (unlocked || !options.unlock) return refused("wallet_locked");
+    // K5: a wallet locked now was locked on purpose or after a restart: the session's passphrase is dropped and never unlocks it; the
+    // owner types it (a card's own `known` passphrase keeps its old use).
+    if (own === undefined && (fromHeld || knownLeft)) {
+      session?.forget(); knownLeft = false;
+      if (fromHeld) { passphrase = undefined; fromHeld = false; fromKnown = false; }
+    }
     if (passphrase === undefined) {
       const next = await take("wallet_locked");
       if ("kind" in next) return next;
-      passphrase = next.value; fromKnown = next.known;
+      passphrase = next.value; fromKnown = next.known; fromHeld = next.held === true;
     }
     for (;;) {
       const result = await options.unlock(passphrase);
       if (result === "unlocked") break;
       if (result === "unknown") return { kind: "unlock_unknown" };
-      if (result === "throttled") return refused("proof_throttled");
+      if (result === "throttled") { dropHeld(); return refused("proof_throttled"); }
       if (result === "refused") return refused("wallet_locked");
+      dropHeld();
       if (!fromKnown) return refused("passphrase_rejected");
       const next = await take("passphrase_rejected");
       if ("kind" in next) return next;
-      passphrase = next.value; fromKnown = false;
+      passphrase = next.value; fromKnown = false; fromHeld = false;
     }
     unlocked = true;
   }

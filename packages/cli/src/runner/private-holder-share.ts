@@ -4,16 +4,33 @@
  * source exists here (getTokenLargestAccounts answers at most 20 and no paid indexer is wired), so the fact is unknown. An unknown fact
  * holds the buy (fail closed, entry rules) and the agent does not buy.
  * What is counted: the largest TOKEN ACCOUNTS of the mint, not owners. One owner with several accounts counts as several, and pool,
- * bonding-curve and exchange accounts are included, so a fresh launch whose curve holds most of the supply shows a high share. */
+ * bonding-curve and exchange accounts are included, so a fresh launch whose curve holds most of the supply shows a high share.
+ * A4a version 2 (PLAN-A4A §1.3, §4.5, R6, owner-accepted): both reads come from Balchemy's gateway alone (the witness is never asked), so
+ * the fact is labelled "Balchemy data, not independently verified" in the owner's text. The label stays runner-local (never in the
+ * decision report). With PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED off every text below is the version 1 text, unchanged. */
 import { PRIVATE_SOLANA_LARGEST_ACCOUNTS_MAX, type PrivateSolanaRpc } from "./private-solana-rpc.js";
+import { PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED } from "./private-balchemy-gateway.js";
 
 export const PRIVATE_HOLDER_SHARE_EXACT_MAX = PRIVATE_SOLANA_LARGEST_ACCOUNTS_MAX;
-/** Shown to the owner (coach and setup text) wherever the fact is explained. */
-export const PRIVATE_HOLDER_SHARE_NOTE = "Top-holder share counts the largest token accounts (not owners), from Balchemy's two RPC providers in agreement; "
+/** Version 2 only: the label of a holder-share fact read from Balchemy's gateway alone. */
+export const PRIVATE_HOLDER_SHARE_UNVERIFIED_LABEL = "Balchemy data, not independently verified";
+const NOTE_V1 = "Top-holder share counts the largest token accounts (not owners), from Balchemy's two RPC providers in agreement; "
   + "pool and bonding-curve accounts are included, and more than 20 holders cannot be measured for free, so such a rule holds every buy.";
+const NOTE_V2 = `Top-holder share counts the largest token accounts (not owners), from Balchemy's RPC alone (${PRIVATE_HOLDER_SHARE_UNVERIFIED_LABEL}); `
+  + "pool and bonding-curve accounts are included, and more than 20 holders cannot be measured for free, so such a rule holds every buy.";
+/** The owner's explanation of the fact: version 1 (two providers in agreement) or version 2 (the gateway alone, labelled). */
+export function privateHolderShareNote(gateway: boolean): string { return gateway ? NOTE_V2 : NOTE_V1; }
+/** Shown to the owner (coach and setup text) wherever the fact is explained. */
+export const PRIVATE_HOLDER_SHARE_NOTE = privateHolderShareNote(PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED);
+/** The rule summary's name of the `top_holders_pct` field (cockpit-setup.ts): labelled in version 2 only. */
+export function privateTopHoldersLabel(gateway: boolean): string {
+  return gateway ? `top holders' share (%; ${PRIVATE_HOLDER_SHARE_UNVERIFIED_LABEL})` : "top holders' share (%)";
+}
 /** Percent precision kept in the fact (1e-6 %). */
 const SCALE = 1_000_000n;
-export type PrivateHolderShareReader = Pick<PrivateSolanaRpc, "getTokenSupply" | "getTokenLargestAccounts">;
+/** Data track DF1: `getMultipleAccounts` joins the two share methods, so the holder wallets' SOL (private-holder-wallets.ts) can map the
+ * largest token accounts to their owners and read the owners' lamports through the same reader (version 2: the gateway alone). */
+export type PrivateHolderShareReader = Pick<PrivateSolanaRpc, "getTokenSupply" | "getTokenLargestAccounts" | "getMultipleAccounts">;
 /** Top-N shares keyed like entryConditionFactKey (`top10_holders_pct`); null means unknown (it never passes a filter). */
 export type PrivateHolderShares = Readonly<Record<string, number | null>>;
 
@@ -31,7 +48,7 @@ export function privateTopHolderShare(supply: bigint, accounts: readonly { amoun
 
 /** One supply and one largest-accounts read (both answered by the same reader policy), then each requested N. Any read failure, a
  * disagreement or lag between two sources, a zero supply or N > 20 gives null for that N. Never throws except on cancellation. */
-export async function readPrivateHolderShares(rpc: PrivateHolderShareReader | undefined, mint: string, counts: readonly number[],
+export async function readPrivateHolderShares(rpc: Pick<PrivateHolderShareReader, "getTokenSupply" | "getTokenLargestAccounts"> | undefined, mint: string, counts: readonly number[],
   signal?: AbortSignal): Promise<PrivateHolderShares> {
   const unique = [...new Set(counts)].filter((count) => Number.isSafeInteger(count) && count >= 1).sort((a, b) => a - b);
   const result: Record<string, number | null> = {};

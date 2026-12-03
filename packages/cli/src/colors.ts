@@ -5,6 +5,7 @@
  * escape sequences. Respects NO_COLOR, TERM=dumb, --no-color, and
  * non-TTY stdout per clig.dev best practices.
  */
+import { paletteAnsi, type PaletteRole } from "./palette.js";
 
 // ── Color disable detection ──────────────────────────────────────────────────
 
@@ -28,21 +29,23 @@ export function isColorEnabled(): boolean {
 function esc(code: string): string {
   return isColorEnabled() ? code : "";
 }
+/** Finding 31 (27 Nov 2026): every colour below comes from the one table the cockpit uses too (palette.ts). */
+function role(name: PaletteRole, bold = false): string { return esc(`${bold ? "\x1b[1m" : ""}${paletteAnsi(name, process.env)}`); }
 
 /** Teal — primary brand */
-export function teal(): string { return esc("\x1b[38;2;0;172;176m"); }
-/** Dark teal — subtle variant */
-export function darkTeal(): string { return esc("\x1b[38;2;0;120;124m"); }
+export function teal(): string { return role("control"); }
+/** Subtle variant (rules, separators): the muted grey */
+export function darkTeal(): string { return role("muted"); }
 /** Gold — accent / warnings */
-export function gold(): string { return esc("\x1b[38;2;186;115;6m"); }
+export function gold(): string { return role("caution"); }
 /** White bold */
 export function white(): string { return esc("\x1b[1;37m"); }
 /** Dim gray — secondary text */
-export function dim(): string { return esc("\x1b[38;5;245m"); }
+export function dim(): string { return role("muted"); }
 /** Green — success */
-export function green(): string { return esc("\x1b[1;32m"); }
+export function green(): string { return role("confirmed", true); }
 /** Red — error */
-export function red(): string { return esc("\x1b[1;31m"); }
+export function red(): string { return role("failure", true); }
 /** Reset */
 export function reset(): string { return esc("\x1b[0m"); }
 

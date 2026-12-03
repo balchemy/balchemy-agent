@@ -11,7 +11,7 @@ import type { PrivateBrainTarget } from "./private-brain-client.js";
 import { isSolanaAddress } from "./solana-base58.js";
 import { isTradingWalletPassphrase } from "./private-trading-keystore-protocol.js";
 import { SOCKET_PROOF_CLIENT_TIMEOUT_MS } from "./private-socket-proof.js";
-import { privateExitSnapshotValid, type PrivateExitSnapshot } from "./private-exit-triggers.js";
+import { privateExitSnapshotReadable, privateExitSnapshotValid, type PrivateExitSnapshot, type PrivateExitSnapshotWritable } from "./private-exit-triggers.js";
 import { PRIVATE_EXIT_REBIND_SKIPS, PRIVATE_POSITIONS_MAX_ACTIVE, type PrivateExitRebindSkip } from "./private-positions.js";
 import { privateExitRebindDigest, PRIVATE_EXIT_REBIND_ERRORS, type PrivateExitRebindItem, type PrivateExitRebindPreview, type PrivateExitRebindResult,
   type PrivateExitRebindResultItem } from "./private-exit-rebind.js";
@@ -47,7 +47,13 @@ function binding(value: Record<string, unknown>): void {
   if (value.channel !== "private_exit_rebind" || value.version !== 1 || ![value.id, value.localProfileId, value.instanceId, value.agentId].every(isId)) invalid();
 }
 function bounded(value: unknown): void { if (Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_FRAME_BYTES) invalid(); }
+/** A position's current snapshot as read (Delivery 3a-1: its stop-loss may be null, "no automatic stop"). */
 function snapshot(value: unknown): PrivateExitSnapshot {
+  if (!privateExitSnapshotReadable(value)) invalid();
+  return structuredClone(value);
+}
+/** The head's snapshot the re-bind would write: always a stop-loss of 1..10000 bps. */
+function writable(value: unknown): PrivateExitSnapshotWritable {
   if (!privateExitSnapshotValid(value)) invalid();
   return structuredClone(value);
 }
@@ -61,7 +67,7 @@ function preview(value: unknown, agentId: string): PrivateExitRebindPreview {
   if (typeof v.revisionId !== "string" || !REVISION.test(v.revisionId) || typeof v.rulesDigest !== "string" || !HEX.test(v.rulesDigest)
     || typeof v.previewDigest !== "string" || !HEX.test(v.previewDigest) || !Array.isArray(v.snapshots) || v.snapshots.length > PRIVATE_POSITIONS_MAX_ACTIVE
     || !Array.isArray(v.items) || v.items.length > PRIVATE_POSITIONS_MAX_ACTIVE) invalid();
-  const next = snapshot(v.next);
+  const next = writable(v.next);
   if (!(next.stopLossBps > 0)) invalid();
   const snapshots = (v.snapshots as unknown[]).map(snapshot);
   const items = (v.items as unknown[]).map((item): PrivateExitRebindItem => {

@@ -7,7 +7,52 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [0.9.0] — 2026-11-XX
+## [Unreleased]
+
+## [0.10.0] — 2026-12-03
+
+### Changed
+
+- `RUNNER_CEILING_DAILY_MAX_LAMPORTS` is now 10 SOL (was 100 SOL), and `validateRunnerCeilingProposal` / `validateRunnerCeilingReadResponse` reject a daily ceiling above it (D-20261129-18). Needs the backend and Hub of the same change to be live first: an older backend can still propose 10 to 100 SOL per day, which this version refuses.
+- `RUNNER_DECISION_HOLD_REASONS` (and so the type `RunnerDecisionHoldReason`) gains `model_budget_exhausted` and `launchpad_unavailable`, matching the backend list. An exhaustive `switch` over `RunnerDecisionHoldReason` in an outside consumer needs two new cases. An older backend answers 400 to these two reasons, so deploy the backend first.
+- The telemetry command list gains `runner guardrails`. An older backend refuses a whole batch that carries it, so deploy the backend first.
+- The `repository` and `bugs` fields are removed from `package.json` (they pointed at an old mirror).
+
+### Added
+
+- `RUNNER_EXIT_TRIGGERS` (and so `RunnerExitTrigger`) gains `model_exit`, and the closed exit parser accepts it (D-20261202-10). It only enters the exit request digest, as the backend does. An older backend refuses the value, so deploy the backend first.
+- `RunnerRpcGatewayAccessClient` (POST `/api/nest/local-agents/rpc-access/v2/{nonce,grant}`): the runner-signed grant version 2,
+  one short-lived bearer token for Balchemy's RPC gateway (`RUNNER_RPC_GATEWAY_ORIGIN` `https://api.balchemy.ai`, path
+  `RUNNER_RPC_GATEWAY_PATH` `/rpc`). It has its own nonce purpose (`balchemy.local-agent.rpc-access.v2`), audience
+  (`…/rpc-access/v2/grant`) and request digest (`["balchemy.local-agent.rpc-access.request.v2", 2]`), so a version 1 signature
+  can never mint a version 2 token. `validateRunnerRpcGatewayGrant(value, expectedGatewayOrigin, now)` is a strict parser: exact
+  keys `{version: 2, issuedAt, refreshAfter, expiresAt, gatewayOrigin, token}`, a lifetime of at most 15 minutes that has not
+  expired, `refreshAfter` inside the lifetime and at least 60 s before expiry, `gatewayOrigin` a canonical https origin equal to
+  the caller's pinned origin, and a compact JWS token of at most 2048 characters. A 503 `rpc_access_unavailable` keeps machineCode
+  `RPC_ACCESS_UNAVAILABLE`; a 503 or 426 `runner_upgrade_required` surfaces as the new `RPC_ACCESS_UPGRADE_REQUIRED`
+  (`RUNNER_RPC_ACCESS_UPGRADE_REQUIRED`). A grant that is valid except that it names another canonical gateway origin (the gateway
+  moved) surfaces as `RPC_GATEWAY_MISMATCH` (`RUNNER_RPC_GATEWAY_MISMATCH`, not retryable). Errors never quote the origin or the
+  token. Version 1 (`RunnerRpcAccessClient`) is unchanged.
+- Guardrails owner approval (`guardrails`, A2). `runnerGuardrailsApprovalMessage` and its digest, statement and check-code helpers
+  rebuild the exact bytes the owner signs from the runner's own facts: guardrails version, bankroll, per trade, in open trades,
+  open trades, deepest stop-loss and per day. `runnerGuardrailsFields` parses them closed with the backend's bounds:
+  - per trade at most 10 SOL;
+  - open trades 1 to 64;
+  - stop-loss 100 to 9900 basis points, never "no limit";
+  - per trade ≤ in open trades ≤ bankroll, and per trade ≤ per day.
+
+  `RunnerGuardrailsClient` (POST `/api/nest/local-agents/approvals/guardrails`, plus `/nonce`, `/read/nonce` and `/read`) opens a
+  challenge and reads it back, or reads the highest-version record with `challengeId: null`. The read returns unverified evidence: the caller
+  verifies the signature against its pinned paired wallet and checks the version itself.
+- `RunnerResearchRequest` `candidate_report` takes an optional `includeTokenFacts` boolean (opt-in structured token facts).
+  Only `true` is canonical: it is written last (`kind, chain, assetId, includeX, includeOnchain, includeTokenFacts`) in the
+  request digest and the signed query body. `false` or an absent key is dropped, so flagless requests keep their exact digest
+  and wire bytes and a backend that does not know the key never receives it. The key is rejected on `market_brief` and
+  `risk_report`, and as any non-boolean (including an explicit `undefined`). Golden vector:
+  `src/__tests__/runner-research-token-facts.golden.json`. A runner should send `true` only after the backend that accepts it
+  is live.
+
+## [0.9.0] — 2026-11-23
 
 ### Removed (breaking)
 
@@ -95,7 +140,7 @@ Older package versions are not deprecated. The CLI no longer reads `~/.balchemy/
 
 ---
 
-## [0.5.0] — 2026-11-11
+## [0.5.0] — 2026-11-11 (never published to npm)
 
 ### Added
 
@@ -252,7 +297,7 @@ Older package versions are not deprecated. The CLI no longer reads `~/.balchemy/
 - No wallet keys, trading internals, or backend policy logic are shipped in the public packages.
 - Publish `@balchemyai/agent-sdk@0.3.3` before `balchemy@0.3.3` so the CLI dependency resolves from npm semver.
 
-## [0.3.2] — 2026-06-03
+## [0.3.2] — 2026-06-03 (never published to npm)
 
 ### Fixed
 
@@ -294,7 +339,7 @@ Older package versions are not deprecated. The CLI no longer reads `~/.balchemy/
 - No wallet keys, trading internals, or backend policy logic are shipped in the public packages.
 - Publish `@balchemyai/agent-sdk@0.3.0` before `balchemy@0.3.0` so the CLI dependency resolves from npm semver.
 
-## [0.2.10] — 2026-06-03
+## [0.2.10] — 2026-06-03 (never published to npm)
 
 ### Changed
 
@@ -377,7 +422,7 @@ Older package versions are not deprecated. The CLI no longer reads `~/.balchemy/
 ### Changed
 
 - Align SDK public package version with the `balchemy` CLI release line.
-- Refresh public package metadata so npm repository links point to `github.com/balchemy/balchemy-agent`.
+- Refresh public package metadata (the repository link was removed again in a later release).
 - Keep the SDK release available as the npm-compatible dependency target for `balchemy@0.2.4`.
 
 ### Notes

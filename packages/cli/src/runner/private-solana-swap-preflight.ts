@@ -1,9 +1,9 @@
-/** The function the future S4 executor calls before any signature: reads the mint and every lookup table
+/** The function the executors call before any signature (the buy build, the DCA build and the exit build): reads the mint and every lookup table
  * from the runner's OWN RPC in one call, derives the runner's own expectation from the saved plan and its
  * bound assessment, validates the exact engine bytes, simulates them unsigned, reads the exact rent-exempt minimums of the
  * accounts a buy may create from the same RPC (M35PIN-1), checks blockhash freshness
- * and only then asks the signer module to mint a single-use token. It never signs, sends or persists,
- * and it is not wired into the signal flow (S4). `preparePrivateSolanaSwapSignature` is buy only: saved plans
+ * and only then asks the signer module to mint a single-use token. It never signs, sends or persists.
+ * `preparePrivateSolanaSwapSignature` is buy only: saved plans
  * are WSOL → token, so a sell build is refused with `direction_unavailable` before any RPC call.
  *
  * `preparePrivateSolanaExitSignature` is the S5c exit (sell) path: the same sequence for the one pending exit of
@@ -88,9 +88,39 @@ function simulationsAgree(rpc: unknown, results: readonly Record<string, unknown
     return swap.direction === "buy" ? evaluatePrivateSolanaSimulation(facts, swap, rent).ok : evaluatePrivateSolanaSellSimulation(facts, swap).ok;
   });
   if (verdicts.every((ok) => ok === verdicts[0])) return true;
-  if (isPrivateDualSolanaRpc(rpc)) rpc.disagree();
+  if (isPrivateDualSolanaRpc(rpc)) {
+    rpc.disagree();
+    // A4a D5: an exit's witness simulation (index 0) decides; the authorization evaluates it, the gateway split is only reported.
+    if (rpc.witnessDecides) return true;
+  }
   return false;
 }
+/** The mint and every lookup table, in one read (index 0 the mint). A4a F7, for a gateway+witness reader only: a read that the witness
+ * answered (alone or deciding) or that both agreed on is recorded in the daemon's verified cache; an exit read the gateway answered
+ * alone is used only when the cache vouches for the mint's facts and every table (each table then carries the CACHED address list),
+ * otherwise undefined (refused rpc_unavailable). A contradiction with the cache is reported. Any other reader: the plain read. */
+async function signingAccounts(rpc: Pick<PrivateSolanaRpc, "getMultipleAccounts">, mintAddress: string, lookupKeys: readonly string[],
+  signal?: AbortSignal): Promise<readonly (PrivateSolanaAccount | null)[] | undefined> {
+  if (!isPrivateDualSolanaRpc(rpc) || !rpc.gatewayMode) return rpc.getMultipleAccounts([mintAddress, ...lookupKeys], { commitment: "confirmed" }, signal);
+  const read = await rpc.accountsWithSource([mintAddress, ...lookupKeys], { commitment: "confirmed" }, signal);
+  const cache = rpc.verifiedAccounts;
+  const table = (index: number): PrivateSolanaAccount | null => read.accounts[index + 1] ?? null;
+  if (read.source !== "gateway") {
+    if (cache) {
+      cache.observeMint(mintAddress, read.accounts[0] ?? null, read.source);
+      const observed = lookupKeys.map((key, index) => cache.observeTable(key, table(index), read.source));
+      if (observed.includes("contradiction")) rpc.disagree();
+    }
+    return read.accounts;
+  }
+  if (!cache) return undefined;
+  const vouched = [cache.mintFromGateway(mintAddress, read.accounts[0] ?? null), ...lookupKeys.map((key, index) => cache.tableFromGateway(key, table(index)))];
+  if (vouched.some((use) => !use.ok && use.reason === "contradiction")) rpc.disagree();
+  const accounts: PrivateSolanaAccount[] = [];
+  for (const use of vouched) { if (!use.ok) return undefined; accounts.push(use.account); }
+  return accounts;
+}
+/** The lookup tables of a signingAccounts read (where the A4a cache was already applied). */
 function lookupTablesFrom(keys: readonly string[], accounts: readonly (PrivateSolanaAccount | null)[]): PrivateSolanaLookupTableAccount[] {
   const tables: PrivateSolanaLookupTableAccount[] = [];
   keys.forEach((key, index) => { const table = accounts[index + 1]; if (table) tables.push({ key, owner: table.owner, data: table.data }); });
@@ -112,7 +142,8 @@ export async function preparePrivateSolanaSwapSignature(rpc: PrivateSolanaBuyPre
   const mintAddress = request.plan?.asset?.assetId;
   if (typeof mintAddress !== "string") return refuse("expectation_unavailable");
   try {
-    const accounts = await rpc.getMultipleAccounts([mintAddress, ...lookupKeys], { commitment: "confirmed" }, signal);
+    const accounts = await signingAccounts(rpc, mintAddress, lookupKeys, signal);
+    if (!accounts) return refuse("rpc_unavailable");
     const mintAccount = accounts[0];
     const mint = mintAccount ? privateSolanaMintFacts(mintAccount) : { ok: false as const, reason: "mint_not_supported:mint_missing" as const };
     if (!mint.ok) return refuse(mint.reason);
@@ -166,7 +197,8 @@ export async function preparePrivateSolanaExitSignature(rpc: PrivateSolanaPrefli
   const mintAddress = request.position?.tokenMint;
   if (!isSolanaAddress(mintAddress)) return refuse("expectation_unavailable");
   try {
-    const accounts = await rpc.getMultipleAccounts([mintAddress, ...lookupKeys], { commitment: "confirmed" }, signal);
+    const accounts = await signingAccounts(rpc, mintAddress, lookupKeys, signal);
+    if (!accounts) return refuse("rpc_unavailable");
     const mintAccount = accounts[0];
     const mint = mintAccount ? privateSolanaMintFacts(mintAccount) : { ok: false as const, reason: "mint_not_supported:mint_missing" as const };
     if (!mint.ok) return refuse(mint.reason);

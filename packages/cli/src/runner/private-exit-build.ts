@@ -30,6 +30,7 @@ import { PRIVATE_EXECUTION_MAX_PRIORITY_FEE_LAMPORTS, type PrivateExecutionHold 
 import { privateExecutionGate, PRIVATE_EXECUTION_CAPABILITIES, type PrivateExecutionCapabilities, type PrivateExecutionGateRefusal,
   type PrivateExecutionLiveFacts } from "./private-execution-gate.js";
 import type { PrivatePosition, PrivatePositionLedger, PrivatePositionPendingExit } from "./private-positions.js";
+import { isPrivateExitTrigger, type PrivateExitTrigger } from "./private-exit-triggers.js";
 import type { PrivateSolanaSellSimulationEvidence } from "./private-solana-simulation.js";
 import { preparePrivateSolanaExitSignature, type PrivateSolanaPreflightRpc } from "./private-solana-swap-preflight.js";
 import { privateFeePolicyRefusal, privateFeeWallets } from "./private-fee-policy.js";
@@ -69,6 +70,8 @@ export interface PrivateExitBuildInput { positionId: string; assessment: RunnerS
 export type PrivateExitPendingDisposition = "cleared" | "retained" | "untouched";
 export type PrivateExitBuildOutcome =
   | { readonly outcome: "validated"; readonly positionId: string; readonly reservationId: string; readonly units: string;
+    /** T9: the pending exit's trigger, as the request sent it (the submission journals `exitTrigger` for a `model_exit` only). */
+    readonly trigger: PrivateExitTrigger;
     readonly message: ValidatedSolanaMessage; readonly swap: PrivateSolanaValidatedSell; readonly simulation: PrivateSolanaSellSimulationEvidence;
     readonly expiresAtMs: number;
     readonly build: Readonly<Pick<RunnerExecutionBuild, "walletBindingId" | "unsignedMessageB64" | "messageSha256" | "lastValidBlockHeight" | "buildDigest" | "expiresAt">>;
@@ -146,6 +149,10 @@ export async function buildPrivateExitCandidate(options: PrivateExitBuildOptions
   // An attempt for this reservation means a signature may exist: never build again, never clear here.
   try { if (options.journal.forReservation(agentId, exit.reservationId) !== undefined) return refused("attempt_exists", "local", "retained"); }
   catch { return refused("state_unavailable", "local", "retained"); }
+  // A pending exit is built with exactly its own trigger, never a substitute. Since T9 every readable trigger is buildable (a `model_exit`
+  // included, whatever the switches: D-20261202-06); a trigger outside the list is never built, sent or cleared here.
+  const exitTrigger = exit.trigger;
+  if (!isPrivateExitTrigger(exitTrigger)) return refused("exit_not_executable", "local", "retained");
 
   // Evidence: a COMPLETE sell assessment for exactly (position mint -> WSOL, the pending units, the entry plan digest and slippage),
   // inside its window by the local clock.
@@ -187,7 +194,7 @@ export async function buildPrivateExitCandidate(options: PrivateExitBuildOptions
   // trigger observation, the runner's own priority ceiling, and the assessment's slippage and fee policy.
   const request: RunnerExitRequest = { version: 1, chain: "solana", direction: "sell", reservationId: exit.reservationId,
     planDigest: assessment.planDigest, assessmentDigest: assessment.assessmentDigest, positionMint: position.tokenMint, grossTokenUnits: exit.units,
-    exitTrigger: exit.trigger, triggerObservation: { sellAssessmentDigest: assessment.assessmentDigest, observedOutLamports: quote.outAmount,
+    exitTrigger, triggerObservation: { sellAssessmentDigest: assessment.assessmentDigest, observedOutLamports: quote.outAmount,
       observedAtMs: quote.observedAtMs }, entryBuildDigests: [position.entry.buildDigest], walletAddress, slippageBps: assessment.slippageBps,
     minOutBound: quote.minOut, maxPriorityFeeLamports: PRIVATE_EXECUTION_MAX_PRIORITY_FEE_LAMPORTS.toString(), feeRateBps: assessment.fee.rateBps,
     feePolicyDigest: assessment.fee.policyDigest };
@@ -255,7 +262,8 @@ export async function buildPrivateExitCandidate(options: PrivateExitBuildOptions
     if (version === undefined) return refuse("runtime_unavailable");
     const hold: PrivateExecutionHold = Object.freeze({ walletAddress, release: unlock,
       assertHeld: (): void => { if (!held) throw new RunnerLockError("unsafe_lock"); lock.assertValid(); } });
-    const result = Object.freeze({ outcome: "validated" as const, positionId, reservationId: exit.reservationId, units: exit.units, message: verdict.message,
+    const result = Object.freeze({ outcome: "validated" as const, positionId, reservationId: exit.reservationId, units: exit.units, trigger: exitTrigger,
+      message: verdict.message,
       swap: verdict.swap, simulation: verdict.simulation, expiresAtMs: verdict.expiresAtMs,
       build: Object.freeze({ walletBindingId: build.walletBindingId, unsignedMessageB64: build.unsignedMessageB64, messageSha256: build.messageSha256,
         lastValidBlockHeight: build.lastValidBlockHeight, buildDigest: build.buildDigest, expiresAt: build.expiresAt }),

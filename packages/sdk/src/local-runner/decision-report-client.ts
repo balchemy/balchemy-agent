@@ -8,14 +8,15 @@ import { base64, cancelledFor, exactWith, HEX, invalidFor, matches, pinTarget, p
 export type RunnerDecisionReportTarget = RunnerRuntimeTarget;
 export const RUNNER_DECISION_ACTIONS = ["buy", "sell", "hold", "skip"] as const;
 export type RunnerDecisionAction = typeof RUNNER_DECISION_ACTIONS[number];
-/** Closed hold reasons, identical to the backend list. `other` stands for a runner reason this list does not name yet. */
+/** Closed hold reasons, identical to the backend list (a backend contract spec compares them, and requires the runner's own hold list
+ * to stay inside this one apart from its staged AI-mode codes). `other` stands for a runner reason this list does not name yet. */
 export const RUNNER_DECISION_HOLD_REASONS = [
   "scope_mismatch", "runtime_changed", "runtime_disallowed", "signal_future", "signal_stale",
   "rules_changed", "rules_missing", "rules_held", "rules_invalid", "evidence_unresolved", "evidence_missing",
   "evidence_held", "evidence_mismatch", "entry_facts_missing", "entry_signals_missing", "entry_rule_failed",
   "strategy_facts_missing", "model_locked", "source_stale", "lease_unavailable", "admission_unavailable",
   "daily_call_limit", "token_cooldown", "legacy_usage_unknown", "clock_rollback", "call_allowance_unavailable", "sizing_policy_changed",
-  "provider_unavailable", "research_unavailable", "invalid_result", "other",
+  "model_budget_exhausted", "launchpad_unavailable", "provider_unavailable", "research_unavailable", "invalid_result", "other",
 ] as const;
 export type RunnerDecisionHoldReason = typeof RUNNER_DECISION_HOLD_REASONS[number];
 /** The whole report (owner decision of 11 Nov 2026): no rationale, amount, prompt or credential field exists.

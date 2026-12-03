@@ -3,6 +3,7 @@
  * Nothing here changes anything. "Done" for every step is not "ready to arm": the arming precheck stays the final word
  * (stop-loss, executable rules, the owner's wallet approval, open trades). */
 import type { PrivateSetupRpc } from "./private-setup-context.js";
+import { setupFlowRows, type SetupFlowFacts, type SetupFlowMode, type SetupFlowRow } from "./setup-steps.js";
 
 export type SetupWalletState = "absent" | "held" | "locked" | "unlocked" | "unavailable";
 export type SetupBindingState = "bound" | "unbound" | "revoked" | "held" | "unavailable";
@@ -25,15 +26,25 @@ export interface SetupStateReaders {
   budget?(agentId: string): Promise<"default" | "set">;
 }
 
+/** Cockpit UX T2: the eight facts below are what the code READS; the owner's step list is setup-steps.ts SETUP_FLOW_STEPS (legacy 7,
+ * guardrails 8), derived from these facts by setupFlowFacts. Every screen that names setup steps (the panel checklist, the welcome-back
+ * screen, the step cards' "Setup · N of M" and the guide's position) reads that list, never this one. */
 /** Phase 2 order (owner decision of 19 Nov 2026): the model and its daily budget, then the trading wallet BEFORE the one Hub visit (so the
  * Hub page never waits for it), then what the agent does. The Solana connection is Balchemy's and is no setup step (an own RPC is an
  * advanced setting only). Rules come before the buy size (sizing records the rule revision it was set against). */
-export const SETUP_STEPS = [
-  "Start the runner", "Connect an AI model", "Daily AI budget", "Trading wallet",
-  "Link it to your Hub account", "Trading rules", "Spend limits", "Buy size",
+const SETUP_READ_STEPS = [
+  { id: "runner", title: "Start the runner" }, { id: "model", title: "Connect an AI model" }, { id: "budget", title: "Daily AI budget" },
+  { id: "wallet", title: "Trading wallet" }, { id: "link", title: "Link it to your Hub account" }, { id: "rules", title: "Trading rules" },
+  { id: "limits", title: "Spend limits" }, { id: "sizing", title: "Buy size" },
 ] as const;
+/** The id of one read fact; every reader of the checklist names a fact by this id, never by a bare position. */
+export type SetupReadId = typeof SETUP_READ_STEPS[number]["id"];
+const SETUP_READ_IDS: readonly SetupReadId[] = SETUP_READ_STEPS.map((step) => step.id);
+export const SETUP_STEPS: readonly string[] = SETUP_READ_STEPS.map((step) => step.title);
+/** The position of a read fact in the array readSetupChecklist returns (the one place that maps an id to a position). */
+export function setupReadIndex(id: SetupReadId): number { return SETUP_READ_IDS.indexOf(id); }
 /** Index of the first step the chat and its cards cover (rules, limits, buy size). */
-export const SETUP_CHAT_STEP = 5;
+export const SETUP_CHAT_STEP = setupReadIndex("rules");
 const TOTAL = SETUP_STEPS.length;
 /** Owner-approved suggestions (16 Nov 2026). Each is only a default answer; the unchanged typed confirmation of its
  * command still follows. Slippage is not asked in setup (A1, owner decision of 22 Nov 2026): 100 bps (1%) applies and Settings >
@@ -51,20 +62,44 @@ export async function readSetupChecklist(agentId: string, readers: SetupStateRea
     try { return await check() ? "done" : "todo"; } catch { return "unknown"; }
   };
   const runner = await read(async () => { const state = await readers.inspect(agentId); return state.process === "running" && state.agents.includes(agentId); });
-  if (runner !== "done") return [runner, ...SETUP_STEPS.slice(1).map((): SetupStepState => "unknown")];
   const budget = readers.budget;
-  return [runner,
-    await read(async () => (await readers.model(agentId)).ready),
-    budget ? await read(async () => await budget(agentId) === "set") : "unknown",
-    await read(async () => (await readers.wallet(agentId)).wallet === "unlocked"),
-    await read(async () => await readers.pairing(agentId) === "paired" && (await readers.wallet(agentId)).binding === "bound"),
-    await read(async () => await readers.rules(agentId) === "present" && await readers.rulesApproval(agentId) === "automatic"),
-    await read(async () => await readers.limits(agentId) === "set"),
-    await read(async () => await readers.sizing(agentId) === "set")];
+  const facts: Record<SetupReadId, SetupStepState> = runner !== "done"
+    ? { runner, model: "unknown", budget: "unknown", wallet: "unknown", link: "unknown", rules: "unknown", limits: "unknown", sizing: "unknown" }
+    : {
+      runner,
+      model: await read(async () => (await readers.model(agentId)).ready),
+      budget: budget ? await read(async () => await budget(agentId) === "set") : "unknown",
+      wallet: await read(async () => (await readers.wallet(agentId)).wallet === "unlocked"),
+      link: await read(async () => await readers.pairing(agentId) === "paired" && (await readers.wallet(agentId)).binding === "bound"),
+      rules: await read(async () => await readers.rules(agentId) === "present" && await readers.rulesApproval(agentId) === "automatic"),
+      limits: await read(async () => await readers.limits(agentId) === "set"),
+      sizing: await read(async () => await readers.sizing(agentId) === "set"),
+    };
+  return SETUP_READ_IDS.map((id) => facts[id]);
 }
 
 export function formatSetupChecklist(agentId: string, states: readonly SetupStepState[]): string {
   const mark = { done: "✓", todo: "·", unknown: "?" } as const;
   return [`Setup checklist for ${agentId} (the ${TOTAL} setup steps; arming re-checks everything itself):`,
     ...SETUP_STEPS.map((title, index) => `  ${mark[states[index] ?? "unknown"]} ${index + 1}. ${title}`), ""].join("\n");
+}
+
+/** T2: the facts of the owner's step list from the eight read facts above, plus what only the caller knows: whether the trading wallet
+ * holds SOL (`funded`), whether the agent is armed, and in guardrails mode whether the five limits are signed. The model step includes its
+ * daily AI budget (screen 2); the strategy step is the setup card's batch (rules with trading by itself, spend limits, buy size). A missing
+ * or unknown fact is unknown, never done. */
+export function setupFlowFacts(checklist: readonly SetupStepState[], extra: { funded?: boolean | "unknown"; armed?: boolean | "unknown";
+  limits?: boolean | "unknown" } = {}): SetupFlowFacts {
+  const at = (id: SetupReadId): SetupStepState => checklist[setupReadIndex(id)] ?? "unknown";
+  const all = (...states: SetupStepState[]): boolean | "unknown" => (states.every((item) => item === "done") ? true : states.includes("todo") ? false : "unknown");
+  const strategy = all(at("rules"), at("limits"), at("sizing"));
+  return {
+    named: true, model: all(at("model"), at("budget") === "unknown" ? at("model") : at("budget")), wallet: all(at("wallet")), linked: all(at("link")),
+    rules: strategy === true ? "present" : strategy === false ? "empty" : "unknown",
+    funded: extra.funded ?? "unknown", armed: extra.armed ?? "unknown", ...(extra.limits !== undefined ? { limits: extra.limits } : {}),
+  };
+}
+/** T2: the owner's step list with states, from the eight read facts (see setupFlowFacts). */
+export function setupFlowChecklist(mode: SetupFlowMode, checklist: readonly SetupStepState[], extra: Parameters<typeof setupFlowFacts>[1] = {}): SetupFlowRow[] {
+  return setupFlowRows(mode, setupFlowFacts(checklist, extra));
 }

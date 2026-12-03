@@ -141,6 +141,13 @@ export function privateModelCallEstimateMicroUsd(price: PrivateModelPrice, messa
   const tier: Rate = price.long && bytes + framing > price.long.aboveInputTokens ? price.long : price;
   return privateModelCallMicroUsd({ input: tier.input, output: tier.output }, inputTokens, maxTokens);
 }
+/** Delivery 3b T10: the input side of the estimate above (UTF-8 bytes, and ceil(bytes / 3) plus framing as tokens), for measuring a prompt's
+ * size. It is this budget estimator's count, not a provider tokenizer's. */
+export function privateModelInputTokenEstimate(messages: readonly LlmMessage[]): { bytes: number; tokens: number } {
+  let bytes = 0;
+  for (const message of messages) bytes += Buffer.byteLength(typeof message?.content === "string" ? message.content : "", "utf8");
+  return { bytes, tokens: Math.ceil(bytes / 3) + messages.length * MESSAGE_OVERHEAD_TOKENS };
+}
 
 /** `$5.00`, `$0.0031`: at least two decimals, at most six, from integer micro-USD. */
 export function formatPrivateModelUsd(microUsd: number): string {

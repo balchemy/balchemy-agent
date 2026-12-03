@@ -2,10 +2,11 @@
 import { randomUUID } from "node:crypto";
 import type { CliFlags } from "../cli-options.js";
 import { TerminalError } from "../errors.js";
+import type { OwnerTextStyle } from "./owner-text.js";
 import { isId } from "./protocol.js";
 import { knownRunnerAgents, runnerNotRunningError } from "./not-running.js";
 import { readPrivateBrainTarget, type PrivateBrainTarget } from "./private-brain-client.js";
-import { createRulePrompt, operationConfirmation, type RulePrompt } from "./private-rule-commands.js";
+import { createRulePrompt, operationConfirmation, operationConfirmationText, type RulePrompt } from "./private-rule-commands.js";
 import { parsePrivateSolAmount, parsePrivateBuyAmountPolicyInput, privateSizingSlippageUsable, PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS,
   type PrivateSizingStatus } from "./private-sizing.js";
 import { privateSizingBinding, requestPrivateSizing, type PrivateSizingTransport } from "./private-sizing-client.js";
@@ -22,6 +23,8 @@ export interface PrivateSizingCommandOptions {
   args: string[]; directory: string; interactive: boolean;
   flags: Pick<CliFlags, "json" | "ci" | "yes" | "force" | "dryRun" | "quiet">;
   write(text: string): void | Promise<void>;
+  /** Cockpit only (finding 31): marks the typed phrase's own line for the card (owner-text.ts); absent on the plain terminal. */
+  ownerText?: OwnerTextStyle;
   resolveTarget?(agentId: string): PrivateBrainTarget;
   transport?: PrivateSizingTransport;
   createPrompt?(): SizingPrompt;
@@ -29,7 +32,12 @@ export interface PrivateSizingCommandOptions {
    * prompt once its readline prompt is closed); null: no prompt (the cockpit's lowered path). */
   proofSecret?: SocketProofSecret | null;
   walletTransport?: PrivateTradingWalletTransport;
+  /** Cockpit UX T1: the structured facts of the review about to be shown, so an in-screen answer compares these and never the review's
+   * wording. Called once, right before the review text. */
+  onReview?(review: PrivateSizingReviewFacts): void;
 }
+/** The structured review of one sizing save: the stored revision it is sent against and the values it saves. */
+export interface PrivateSizingReviewFacts { revision: number; amountSol: string; slippageBps: number }
 type SizingCommand = { agentId: string; action: "status" }
   | { agentId: string; action: "update"; amountSol: string; amountBaseUnits: string; slippageBps: number };
 export type PrivateSizingCommandResult = PrivateSizingData | { kind: "cancelled" }
@@ -102,13 +110,14 @@ export async function runPrivateSizingCommand(options: PrivateSizingCommandOptio
       ...(passphrase !== undefined ? { passphrase } : {}) });
     const update = build();
     const { phrase, alternates } = operationConfirmation(operationId);
+    options.onReview?.({ revision: expectedRevision, amountSol: command.amountSol, slippageBps: command.slippageBps });
     await options.write([`Review owner buy sizing for ${command.agentId}`, "Chain: Solana", `Sizing revision: ${expectedRevision} -> ${expectedRevision + 1}`,
       `Current rules: ${status.currentRuleRevisionId ?? "none confirmed"}`, `Amount: ${command.amountSol} SOL`,
       `Lamports: ${command.amountBaseUnits}`, `Slippage: ${command.slippageBps} bps`,
       "Owner sizing only. No execution, signing or live permission is granted.", `Sizing operation: ${operationId}`,
       `Read current sizing after interruption: balchemy runner sizing ${command.agentId}`,
-      `Type exactly ${phrase} to save; any other answer cancels.`, ""].join("\n"));
-    if (prompt.closed || !await prompt.confirm(phrase, alternates) || prompt.closed) return { kind: "cancelled" };
+      operationConfirmationText(phrase, "to save"), ...(options.ownerText ? [options.ownerText.line("type", phrase)] : []), ""].join("\n"));
+    if (prompt.closed || !await prompt.confirm(phrase, alternates, { trimEdges: true }) || prompt.closed) return { kind: "cancelled" };
     const opened = prompt;
     const own = opened.secret?.bind(opened);
     const secret: SocketProofSecret | null = options.proofSecret !== undefined ? options.proofSecret

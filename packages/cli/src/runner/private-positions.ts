@@ -38,6 +38,8 @@
  *   compare-and-set commit of a `runner:` hold the runner proved from the wallet's finalized token balance. Not sold reopens the
  *   position; sold completes the pending exit with proceeds UNKNOWN (an exit whose proceedsLamports is null, never 0, so no PnL
  *   is derived for that leg). The last such settlement is kept on the position (`settlement`) for readback.
+ * - Delivery 3b T9: an AI sell (`model_exit`) is one more pending exit of an AI-mode position, bounded by its attempt count
+ *   (`modelExitAttempts`, durable, counted when it begins) and the beginExit limits; it never moves the take-profit ladder.
  * Nothing here signs, sends, values or decides; private-exit-triggers.ts decides, the S2-S4 path executes. */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -46,9 +48,11 @@ import { OwnedJsonSnapshot } from "./owned-json-snapshot.js";
 import { isId, isRecord, isTimestamp } from "./protocol.js";
 import { isSolanaAddress } from "./solana-base58.js";
 import { PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS } from "./private-sizing.js";
-import { privateExitSnapshotValid, PRIVATE_EXIT_TRIGGERS, type PrivateExitSnapshot, type PrivateExitTrailing,
-  type PrivateExitTrigger } from "./private-exit-triggers.js";
+import { privateExitSnapshotReadable, privateExitSnapshotValid, PRIVATE_EXIT_TRIGGERS, PRIVATE_EXIT_TRIGGERS_READABLE, PRIVATE_MODEL_EXIT_MAX_ATTEMPTS,
+  PRIVATE_MODEL_EXIT_MAX_MINT_ATTEMPTS, type PrivateExitSnapshot, type PrivateExitSnapshotWritable, type PrivateExitTrailing, type PrivateExitTrigger,
+  type PrivateExitTriggerReadable } from "./private-exit-triggers.js";
 import { addRunnerAgent } from "./agent-roster.js";
+import type { PrivateProceedsClass } from "./private-guardrail-usage.js";
 
 export const PRIVATE_POSITION_STATES = ["open", "held", "closed"] as const;
 export type PrivatePositionState = typeof PRIVATE_POSITION_STATES[number];
@@ -92,7 +96,7 @@ const exitPath = (operation: LedgerOperation): boolean => CLAMPED_OPERATIONS.inc
 
 export const PRIVATE_POSITION_ERRORS = ["invalid_request", "unknown_agent", "state_unavailable", "closing", "clock_rollback", "ledger_full",
   "position_missing", "position_conflict", "position_not_open", "position_evicted", "exit_pending", "exit_missing", "exit_conflict", "trailing_regression",
-  "position_not_managed", "position_not_held"] as const;
+  "position_not_managed", "position_not_held", "model_exit_limit"] as const;
 export type PrivatePositionErrorCode = typeof PRIVATE_POSITION_ERRORS[number];
 export class PrivatePositionError extends Error {
   constructor(readonly code: PrivatePositionErrorCode) { super(`Local position ledger ${code}`); this.name = "PrivatePositionError"; }
@@ -107,9 +111,10 @@ export interface PrivatePositionEntry {
 /** The SDK sell-assessment bound on slippage: the shared execution bound (private-sizing.ts), the same value buy admission
  * enforces, so a buy above it is refused before it is built instead of completing without an openable position. */
 export const PRIVATE_POSITION_MAX_SLIPPAGE_BPS = PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS;
-export interface PrivatePositionPendingExit { reservationId: string; trigger: PrivateExitTrigger; level: number | null; units: string; createdAt: number }
+/** `trigger`: a `model_exit` (the 3b AI sell, T9) always has level null and any units up to what remains. */
+export interface PrivatePositionPendingExit { reservationId: string; trigger: PrivateExitTriggerReadable; level: number | null; units: string; createdAt: number }
 /** `proceedsLamports` null: the exit was proven sold from the wallet balance, so its proceeds are UNKNOWN (never 0, no PnL). */
-export interface PrivatePositionExit { reservationId: string; trigger: PrivateExitTrigger; level: number | null; units: string; proceedsLamports: string | null; completedAt: number }
+export interface PrivatePositionExit { reservationId: string; trigger: PrivateExitTriggerReadable; level: number | null; units: string; proceedsLamports: string | null; completedAt: number }
 /** The last `runner:` hold settled from the wallet balance: which pending exit, the proven result, the bounded reason, the hold
  * reason it replaced and when. */
 export interface PrivatePositionSettlement { reservationId: string; result: "sold" | "not_sold"; reason: string; heldFor: string; at: number }
@@ -129,6 +134,20 @@ export interface PrivatePosition {
   settlement?: PrivatePositionSettlement;
   /** Absent until the owner re-bound this position's exits to a newer confirmed revision (rebindExits). */
   rebound?: PrivatePositionRebound;
+  /** Delivery 3a-1 reader (M9): `judgment` marks a position an AI judgment buy opened. Delivery 3a-2 (T5b) writes it, only for a buy of a
+   * plan v2 (`open` with `judgment`); absent on every other position, so a ledger without it is written exactly as before; it survives every
+   * other write unchanged. */
+  origin?: "judgment";
+  /** Delivery 3a-2 (T5b): the AI judgment rule revision whose plan opened this position (written together with `origin`, never alone).
+   * The 3b review reads this revision, never the live head, so a rules change never alters an open position's exits. Absent on a position
+   * a 3a-1 reader tolerated with `origin` alone and on every legacy position. */
+  judgmentRevisionId?: string;
+  /** Delivery 3b T9 (D-20261127-16): the AI sell attempts begun on this position, 1..PRIVATE_MODEL_EXIT_MAX_ATTEMPTS, counted in the same write
+   * that begins each one (a failed attempt counts too) and never reset. Absent until the first one (and on every non-AI position), so a
+   * ledger without AI sells is written exactly as before; only on a position with `origin`. Read by every build from the reader release on,
+   * whatever its switches (D-20261202-06); an older runner, whose closed key set lacks it, fails closed (state_unavailable) on a ledger
+   * that holds one. */
+  modelExitAttempts?: number;
 }
 /** The enable-time watermark (see the module comment): the pre-enable completed buys and their output mints (unique).
  * `outsideMints` (SF2, absent while empty, so a ledger without it is written exactly as before): mints whose units in the wallet
@@ -177,7 +196,10 @@ export interface PrivatePositionBalanceSettlementInput {
 interface Snapshot { schemaVersion: 1; localProfileId: string; agentId: string; lastObservedAt: number; positions: PrivatePosition[]; evicted: string[];
   managedFrom?: PrivatePositionManagedFrom }
 export interface PrivatePositionOpenInput {
-  walletAddress: string; tokenMint: string; exit: PrivateExitSnapshot; entry: PrivatePositionEntry;
+  walletAddress: string; tokenMint: string; exit: PrivateExitSnapshotWritable; entry: PrivatePositionEntry;
+  /** Delivery 3a-2 (T5b): present only for a buy of an AI judgment plan (v2): the position records `origin: "judgment"` and the plan's rule
+   * revision. Absent: the position bytes are exactly as before. */
+  judgment?: { ruleRevisionId: string };
 }
 
 function u64(value: unknown, minimum = 0n): bigint {
@@ -196,14 +218,28 @@ function level(value: unknown, exit: PrivateExitSnapshot): number | null {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value >= exit.takeProfitLevels.length) fail();
   return value;
 }
-function trigger(value: unknown): PrivateExitTrigger {
+/** A trigger as a recorded exit carries it when READ. */
+function trigger(value: unknown): PrivateExitTriggerReadable {
+  return PRIVATE_EXIT_TRIGGERS_READABLE.find((item) => item === value) ?? fail();
+}
+/** A trigger a writer records (beginExit); `model_exit` takes its own rule there. */
+function writableTrigger(value: unknown): PrivateExitTrigger {
   return PRIVATE_EXIT_TRIGGERS.find((item) => item === value) ?? fail();
 }
-function parseExit(value: unknown): PrivateExitSnapshot {
-  if (!privateExitSnapshotValid(value)) fail();
-  const v = value;
+function exitCopy(v: PrivateExitSnapshot): PrivateExitSnapshot {
   return { stopLossBps: v.stopLossBps, takeProfitLevels: v.takeProfitLevels.map((item) => ({ triggerBps: item.triggerBps, sellBps: item.sellBps })),
     ...(v.trailingActivateBps !== undefined ? { trailingActivateBps: v.trailingActivateBps, trailingStopBps: v.trailingStopBps } : {}) };
+}
+/** A position's exit snapshot as READ (Delivery 3a-1: the stop-loss may be null). */
+function parseExit(value: unknown): PrivateExitSnapshot {
+  if (!privateExitSnapshotReadable(value)) fail();
+  return exitCopy(value);
+}
+/** The exit snapshot a WRITER takes (opening a position, a re-bind): a stop-loss of 1..10000 bps. */
+function parseWritableExit(value: unknown): PrivateExitSnapshotWritable {
+  if (!privateExitSnapshotValid(value)) fail();
+  // Same key order as the read copy (the stop is overwritten in place with its narrowed value).
+  return { ...exitCopy(value), stopLossBps: value.stopLossBps };
 }
 function parseEntry(value: unknown): PrivatePositionEntry {
   exact(value, ["buildDigest", "reservationId", "signature", "units", "costLamports", "planDigest", "slippageBps"]);
@@ -217,9 +253,17 @@ function parseEntry(value: unknown): PrivatePositionEntry {
 }
 function parsePosition(value: unknown, scope: { localProfileId: string; agentId: string }): PrivatePosition {
   exact(value, ["positionId", "walletAddress", "tokenMint", "exit", "entry", "originalUnits", "remainingUnits", "costLamports", "proceedsLamports",
-    "takeProfitFired", "trailingArmed", "highWaterLamports", "pendingExit", "exits", "state", "holdReason", "createdAt", "updatedAt"], ["settlement", "rebound"]);
+    "takeProfitFired", "trailingArmed", "highWaterLamports", "pendingExit", "exits", "state", "holdReason", "createdAt", "updatedAt"],
+    ["settlement", "rebound", "origin", "judgmentRevisionId", "modelExitAttempts"]);
   const v = value;
   const exit = parseExit(v.exit); const entry = parseEntry(v.entry);
+  if (v.origin !== undefined && v.origin !== "judgment") fail();
+  // Delivery 3a-2: the opening revision only together with the origin (the origin alone, as a 3a-1 reader tolerated it, still reads).
+  if (v.judgmentRevisionId !== undefined && (v.origin !== "judgment" || typeof v.judgmentRevisionId !== "string"
+    || !RULE_REVISION.test(v.judgmentRevisionId))) fail();
+  // T9: the AI sell attempt count only on an AI-mode position, 1..4 (absent until the first attempt).
+  if (v.modelExitAttempts !== undefined && (v.origin !== "judgment" || typeof v.modelExitAttempts !== "number" || !Number.isSafeInteger(v.modelExitAttempts)
+    || v.modelExitAttempts < 1 || v.modelExitAttempts > PRIVATE_MODEL_EXIT_MAX_ATTEMPTS)) fail();
   if (v.positionId !== privatePositionId(scope.localProfileId, scope.agentId, entry.buildDigest) || !isSolanaAddress(v.walletAddress)
     || !isSolanaAddress(v.tokenMint) || v.tokenMint === WSOL || v.walletAddress === v.tokenMint
     || !PRIVATE_POSITION_STATES.includes(v.state as PrivatePositionState) || typeof v.trailingArmed !== "boolean"
@@ -279,7 +323,9 @@ function parsePosition(value: unknown, scope: { localProfileId: string; agentId:
     proceedsLamports: v.proceedsLamports as string, takeProfitFired: [...(v.takeProfitFired as number[])], trailingArmed: v.trailingArmed as boolean,
     highWaterLamports: v.highWaterLamports as string | null, pendingExit: pending, exits, state: v.state as PrivatePositionState,
     holdReason: v.holdReason as string | null, createdAt: v.createdAt as number, updatedAt: v.updatedAt as number, ...(settlement ? { settlement } : {}),
-    ...(rebound ? { rebound } : {}) };
+    ...(rebound ? { rebound } : {}), ...(v.origin === "judgment" ? { origin: "judgment" as const } : {}),
+    ...(typeof v.judgmentRevisionId === "string" ? { judgmentRevisionId: v.judgmentRevisionId } : {}),
+    ...(typeof v.modelExitAttempts === "number" ? { modelExitAttempts: v.modelExitAttempts } : {}) };
 }
 function parseSnapshot(value: unknown, scope: { localProfileId: string; agentId: string }): Snapshot {
   exact(value, ["schemaVersion", "localProfileId", "agentId", "lastObservedAt", "positions"], ["evicted", "managedFrom"]);
@@ -364,11 +410,11 @@ export type PrivateExitRebindSkip = typeof PRIVATE_EXIT_REBIND_SKIPS[number];
 export function privateExitSnapshotKey(exit: PrivateExitSnapshot): string { return JSON.stringify(parseExit(exit)); }
 /** The position-level part of the re-bind decision (see PRIVATE_EXIT_REBIND_SKIPS); null when this position may take `next`. */
 export function privateExitRebindRefusal(position: Pick<PrivatePosition, "state" | "pendingExit" | "exit" | "takeProfitFired" | "trailingArmed">,
-  next: PrivateExitSnapshot): PrivateExitRebindSkip | null {
+  next: PrivateExitSnapshotWritable): PrivateExitRebindSkip | null {
   if (position.state === "closed") return "position_closed";
   if (position.state === "held") return "position_held";
   if (position.pendingExit !== null) return "exit_pending";
-  const current = parseExit(position.exit); const wanted = parseExit(next);
+  const current = parseExit(position.exit); const wanted = parseWritableExit(next);
   if (JSON.stringify(current) === JSON.stringify(wanted)) return "already_current";
   const fired = position.takeProfitFired.length;
   if (fired > 0 && (wanted.takeProfitLevels.length < fired
@@ -379,11 +425,34 @@ export function privateExitRebindRefusal(position: Pick<PrivatePosition, "state"
 /** One position the owner's confirmed re-bind names, with the exit snapshot the owner saw on it. */
 export interface PrivatePositionRebindTarget { positionId: string; expectedExit: PrivateExitSnapshot }
 export interface PrivatePositionRebindInput {
-  operationId: string; revisionId: string; rulesDigest: string; exit: PrivateExitSnapshot; positions: readonly PrivatePositionRebindTarget[];
+  operationId: string; revisionId: string; rulesDigest: string; exit: PrivateExitSnapshotWritable; positions: readonly PrivatePositionRebindTarget[];
 }
 /** Per named position: `rebound` (this commit, or an earlier one of the same operation: `replayed`), or `skipped` with the reason. */
 export type PrivatePositionRebindOutcome = { positionId: string; outcome: "rebound"; replayed: boolean }
   | { positionId: string; outcome: "skipped"; reason: PrivateExitRebindSkip };
+
+/** Delivery 3b T9 limits of one more AI sell (`model_exit`) of `position`, read against the agent's `positions` (the same ledger snapshot,
+ * `position` included) at `nowMs`: (a) the position's `modelExitAttempts` is below PRIVATE_MODEL_EXIT_MAX_ATTEMPTS; (b) the attempts of the
+ * positions of the same mint that are not closed or closed in this UTC day (and still in the ledger; an approximation) sum below
+ * PRIVATE_MODEL_EXIT_MAX_MINT_ATTEMPTS; (c) headroom: the completed exits that are no AI sell + every AI sell attempt so far + this one + the
+ * unfired ladder levels + one final protective exit <= MAX_EXITS. Review B RB-3: (c) counts ATTEMPTS, not completed AI sells, so an attempt
+ * cleared as not landed keeps its slot: if Balchemy later reports it landed (holdLateExit re-holds it as `model_exit`), every ladder level
+ * and the final stop-loss still fit. beginExit refuses `model_exit_limit` exactly when this is false; the reviewer reads it so a position
+ * with no AI sell left is never reviewed (RB-2). Pure; never throws for a parsed position. */
+export function privateModelExitRoom(position: Pick<PrivatePosition, "tokenMint" | "modelExitAttempts" | "exits" | "exit" | "takeProfitFired">,
+  positions: ReadonlyArray<Pick<PrivatePosition, "tokenMint" | "state" | "updatedAt" | "modelExitAttempts">>, nowMs: number): boolean {
+  const attempts = position.modelExitAttempts ?? 0;
+  if (attempts >= PRIVATE_MODEL_EXIT_MAX_ATTEMPTS) return false;
+  const day = Math.floor(nowMs / 86_400_000);
+  const mintAttempts = positions.filter((item) => item.tokenMint === position.tokenMint
+    && (item.state !== "closed" || Math.floor(item.updatedAt / 86_400_000) === day))
+    .reduce((sum, item) => sum + (item.modelExitAttempts ?? 0), 0);
+  if (mintAttempts >= PRIVATE_MODEL_EXIT_MAX_MINT_ATTEMPTS) return false;
+  const aiSold = position.exits.filter((item) => item.trigger === "model_exit").length;
+  const codeExits = position.exits.length - aiSold;
+  const unfired = position.exit.takeProfitLevels.length - position.takeProfitFired.length;
+  return codeExits + Math.max(attempts, aiSold) + 1 + unfired + 1 <= MAX_EXITS;
+}
 
 /** Deterministic id of the position one completed buy opened. */
 export function privatePositionId(localProfileId: string, agentId: string, buildDigest: string): string {
@@ -396,10 +465,21 @@ export function privatePositionFiles(agentId: string): { snapshotFile: string; m
   return { snapshotFile: `${stem}.json`, markerFile: `${stem}.initialized` };
 }
 
+/** A2 T5: what a commit settled, for the spend ledger's guardrail usage (plan section 2.3): an exit completed with proven fills or sold
+ * from the wallet balance (its position after the exit, the exit and its 1-based index in the append-only exit list), or a completed buy
+ * the owner took off management (it never becomes a position). D3 F3: `proofClass` is the class of the reader that proved this exit's
+ * proceeds, as its caller passed it to completeExit (never stored; absent: unknown, counted as no sampled read). */
+export type PrivatePositionSettledEvent = { kind: "exit"; position: PrivatePosition; exit: PrivatePositionExit; exitIndex: number; proofClass?: PrivateProceedsClass }
+  | { kind: "unmanaged"; reservationId: string };
 export interface PrivatePositionLedgerOptions {
   directory: string; localProfileId: string; agentIds: readonly string[];
   /** Existing daemon writer capability; this ledger never creates a second lock. */
   assertAvailable(): void;
+  /** A2 T5: an exit is reported inside the commit, after its checks and BEFORE the position write (the usage fold is written first; a crash
+   * in between replays to a no-op). D3 F5: an owner-unmanaged buy is reported only AFTER its position write succeeded (a failed write
+   * realizes nothing; a crash in between leaves its entry open: over-count). A throw is ignored: the guardrail usage never stops an exit or
+   * an owner step. */
+  onSettled?(agentId: string, event: PrivatePositionSettledEvent): void;
 }
 type Slot = { kind: "held" } | { kind: "open"; storage: OwnedJsonSnapshot<Snapshot> };
 
@@ -500,8 +580,15 @@ export class PrivatePositionLedger {
 
   /** Opens the position one completed, runner-proven buy created. Idempotent for the same build digest and facts. */
   open(agentId: string, input: PrivatePositionOpenInput, nowMs: number): { position: PrivatePosition; replayed: boolean } {
-    exact(input, ["walletAddress", "tokenMint", "exit", "entry"]);
-    const exit = parseExit(input.exit); const entry = parseEntry(input.entry);
+    exact(input, ["walletAddress", "tokenMint", "exit", "entry"], ["judgment"]);
+    let judgmentRevisionId: string | undefined;
+    if (input.judgment !== undefined) {
+      const judgment: unknown = input.judgment; exact(judgment, ["ruleRevisionId"]);
+      if (typeof judgment.ruleRevisionId !== "string" || !RULE_REVISION.test(judgment.ruleRevisionId)) fail();
+      judgmentRevisionId = judgment.ruleRevisionId;
+    }
+    // Writers stay closed (Delivery 3a-1): a new position always opens with a stop-loss of 1..10000 bps.
+    const exit = parseWritableExit(input.exit); const entry = parseEntry(input.entry);
     if (!isSolanaAddress(input.walletAddress) || !isSolanaAddress(input.tokenMint) || input.tokenMint === WSOL || input.walletAddress === input.tokenMint) fail();
     const positionId = privatePositionId(this.#options.localProfileId, agentId, entry.buildDigest);
     return this.#mutate<{ position: PrivatePosition; replayed: boolean }>(agentId, "open", nowMs, (snapshot, at) => {
@@ -514,7 +601,8 @@ export class PrivatePositionLedger {
       const prior = snapshot.positions.find((item) => item.positionId === positionId || item.entry.reservationId === entry.reservationId);
       if (prior) {
         if (prior.positionId !== positionId || JSON.stringify(prior.entry) !== JSON.stringify(entry) || prior.walletAddress !== input.walletAddress
-          || prior.tokenMint !== input.tokenMint || JSON.stringify(prior.exit) !== JSON.stringify(exit)) fail("position_conflict");
+          || prior.tokenMint !== input.tokenMint || JSON.stringify(prior.exit) !== JSON.stringify(exit)
+          || prior.origin !== (judgmentRevisionId === undefined ? undefined : "judgment") || prior.judgmentRevisionId !== judgmentRevisionId) fail("position_conflict");
         return { next: undefined, result: { position: prior, replayed: true } };
       }
       let positions = snapshot.positions; let evicted = snapshot.evicted;
@@ -527,7 +615,8 @@ export class PrivatePositionLedger {
       }
       const position: PrivatePosition = { positionId, walletAddress: input.walletAddress, tokenMint: input.tokenMint, exit, entry,
         originalUnits: entry.units, remainingUnits: entry.units, costLamports: entry.costLamports, proceedsLamports: "0", takeProfitFired: [],
-        trailingArmed: false, highWaterLamports: null, pendingExit: null, exits: [], state: "open", holdReason: null, createdAt: at, updatedAt: at };
+        trailingArmed: false, highWaterLamports: null, pendingExit: null, exits: [], state: "open", holdReason: null, createdAt: at, updatedAt: at,
+        ...(judgmentRevisionId === undefined ? {} : { origin: "judgment" as const, judgmentRevisionId }) };
       return { next: { ...snapshot, positions: [...positions, position], evicted }, result: { position, replayed: false } };
     });
   }
@@ -551,12 +640,16 @@ export class PrivatePositionLedger {
     });
   }
 
-  /** Records the one exit a trigger asked for. A second trigger while one is pending is exit_pending (duplicate protection). */
+  /** Records the one exit a trigger asked for. A second trigger while one is pending is exit_pending (duplicate protection).
+   * Delivery 3b T9 (D-20261127-16): a `model_exit` (an AI sell) begins only on an AI-mode position (`origin`), with level null and 1 <= units
+   * <= remaining, only while privateModelExitRoom admits it (limits (a)-(c) there); otherwise model_exit_limit. The same write counts the
+   * attempt; a replay of the same pending exit writes nothing and counts nothing. It reads the whole snapshot, so it commits through #mutate,
+   * never #change. */
   beginExit(agentId: string, positionId: string, pending: Omit<PrivatePositionPendingExit, "createdAt">, nowMs: number): PrivatePosition {
     exact(pending, ["reservationId", "trigger", "level", "units"]);
     if (typeof pending.reservationId !== "string" || !UUID4.test(pending.reservationId)) fail();
-    const kind = trigger(pending.trigger); const units = u64(pending.units, 1n);
-    return this.#change(agentId, "beginExit", positionId, nowMs, (position, at) => {
+    const kind = writableTrigger(pending.trigger); const units = u64(pending.units, 1n);
+    const begin = (position: PrivatePosition, at: number): PrivatePosition | undefined => {
       if (position.pendingExit) {
         const same = position.pendingExit.reservationId === pending.reservationId && position.pendingExit.trigger === kind
           && position.pendingExit.level === pending.level && position.pendingExit.units === pending.units;
@@ -567,14 +660,34 @@ export class PrivatePositionLedger {
       if (position.exits.some((item) => item.reservationId === pending.reservationId)) fail("exit_conflict");
       const remaining = BigInt(position.remainingUnits);
       const index = level(pending.level, position.exit);
+      if (kind === "model_exit") {
+        if (position.origin !== "judgment" || index !== null || units > remaining) fail();
+        return { ...position, pendingExit: { reservationId: pending.reservationId, trigger: kind, level: null, units: pending.units, createdAt: at },
+          modelExitAttempts: (position.modelExitAttempts ?? 0) + 1 };
+      }
       // A ladder exit is always the next unfired level; a stop/trailing exit sells everything that remains.
       if (units > remaining || (kind === "take_profit" ? index !== position.takeProfitFired.length : index !== null || units !== remaining)) fail();
       return { ...position, pendingExit: { reservationId: pending.reservationId, trigger: kind, level: index, units: pending.units, createdAt: at } };
+    };
+    if (kind !== "model_exit") return this.#change(agentId, "beginExit", positionId, nowMs, begin);
+    if (typeof positionId !== "string" || !POSITION_ID.test(positionId)) fail();
+    return this.#mutate(agentId, "beginExit", nowMs, (snapshot, at) => {
+      const index = snapshot.positions.findIndex((item) => item.positionId === positionId);
+      const current = snapshot.positions[index];
+      if (!current) fail("position_missing");
+      const updated = begin(current, at);
+      if (!updated) return { next: undefined, result: current };
+      if (!privateModelExitRoom(current, snapshot.positions, at)) fail("model_exit_limit");
+      const position = { ...updated, updatedAt: at };
+      const positions = [...snapshot.positions]; positions[index] = position;
+      return { next: { ...snapshot, positions }, result: position };
     });
   }
 
-  /** The pending exit completed with proven fills: exactly its units were sold for `proceedsLamports`. Idempotent per reservation. */
-  completeExit(agentId: string, positionId: string, reservationId: string, fills: { soldUnits: string; proceedsLamports: string }, nowMs: number): PrivatePosition {
+  /** The pending exit completed with proven fills: exactly its units were sold for `proceedsLamports`. Idempotent per reservation.
+   * `proofClass` (A2 T5, D3 F3): the class of the reader that proved the fills, passed to the settled event only (never stored). */
+  completeExit(agentId: string, positionId: string, reservationId: string, fills: { soldUnits: string; proceedsLamports: string }, nowMs: number,
+    proofClass?: PrivateProceedsClass): PrivatePosition {
     exact(fills, ["soldUnits", "proceedsLamports"]);
     const sold = u64(fills.soldUnits, 1n); u64(fills.proceedsLamports);
     return this.#change(agentId, "completeExit", positionId, nowMs, (position, at) => {
@@ -593,7 +706,7 @@ export class PrivatePositionLedger {
       return { ...position, remainingUnits: remaining.toString(), proceedsLamports: (BigInt(position.proceedsLamports) + BigInt(fills.proceedsLamports)).toString(),
         takeProfitFired: pending.trigger === "take_profit" ? [...position.takeProfitFired, pending.level as number] : position.takeProfitFired,
         pendingExit: null, exits, state: remaining === 0n ? "closed" : "open", holdReason: null };
-    });
+    }, proofClass);
   }
 
   /** The pending exit did not complete. A proven negative clears it (the next valuation may trigger again); an unknown outcome
@@ -619,10 +732,16 @@ export class PrivatePositionLedger {
    * Balchemy's later landing contradicts that settlement too; its record is dropped from the position in the same write, because a
    * pending exit can never be the reservation of the position's own settlement record (parsePosition) and the hold now decides (only
    * "sold", from the sell's own finalized transaction, or the owner). A "sold" settlement of it is in `exits` and refuses as before.
-   * Idempotent: the same exit already held with this reason writes nothing. Anything else refuses and changes nothing. */
-  holdLateExit(agentId: string, positionId: string, exit: { reservationId: string; units: string }, reason: string, nowMs: number): PrivatePosition {
-    exact(exit, ["reservationId", "units"]);
-    if (typeof exit.reservationId !== "string" || !UUID4.test(exit.reservationId) || typeof reason !== "string" || !REASON.test(reason) || !reason.startsWith("runner:")) fail();
+   * Idempotent: the same exit already held with this reason writes nothing. Anything else refuses and changes nothing.
+   * Delivery 3b T9 (F4): `trigger: "model_exit"` (the journal's `exitTrigger` of that sell) re-holds it as the AI sell it was, level null and
+   * any units up to what remains, never re-derived as a take-profit or stop-loss and without counting another attempt. Without it the legacy
+   * derivation above is unchanged. */
+  holdLateExit(agentId: string, positionId: string, exit: { reservationId: string; units: string; trigger?: "model_exit" }, reason: string,
+    nowMs: number): PrivatePosition {
+    exact(exit, ["reservationId", "units"], ["trigger"]);
+    if (typeof exit.reservationId !== "string" || !UUID4.test(exit.reservationId) || typeof reason !== "string" || !REASON.test(reason) || !reason.startsWith("runner:")
+      || (exit.trigger !== undefined && exit.trigger !== "model_exit")) fail();
+    const model = exit.trigger === "model_exit";
     const units = u64(exit.units, 1n);
     return this.#change(agentId, "holdLateExit", positionId, nowMs, (position, at) => {
       if (position.pendingExit?.reservationId === exit.reservationId && position.pendingExit.units === exit.units) {
@@ -635,12 +754,13 @@ export class PrivatePositionLedger {
       const remaining = BigInt(position.remainingUnits);
       if (units > remaining) fail("exit_conflict");
       const partial = units < remaining;
-      const level = partial ? position.takeProfitFired.length : null;
+      const level = partial && !model ? position.takeProfitFired.length : null;
       if (level !== null && level >= position.exit.takeProfitLevels.length) fail("exit_conflict");
       const { settlement, ...rest } = position;
       const superseded = settlement?.reservationId === exit.reservationId;
       if (superseded && settlement.result !== "not_sold") fail("exit_conflict");
-      return { ...(superseded ? rest : position), pendingExit: { reservationId: exit.reservationId, trigger: partial ? "take_profit" : "stop_loss", level, units: exit.units,
+      const trigger: PrivateExitTrigger = model ? "model_exit" : partial ? "take_profit" : "stop_loss";
+      return { ...(superseded ? rest : position), pendingExit: { reservationId: exit.reservationId, trigger, level, units: exit.units,
         createdAt: at }, state: "held", holdReason: reason };
     });
   }
@@ -704,7 +824,7 @@ export class PrivatePositionLedger {
     if (typeof input.operationId !== "string" || !UUID4.test(input.operationId) || typeof input.revisionId !== "string" || !RULE_REVISION.test(input.revisionId)
       || typeof input.rulesDigest !== "string" || !HEX.test(input.rulesDigest) || !Array.isArray(input.positions)
       || input.positions.length > PRIVATE_POSITIONS_MAX_ACTIVE) fail();
-    const exit = parseExit(input.exit);
+    const exit = parseWritableExit(input.exit);
     if (!(exit.stopLossBps > 0)) fail();
     const targets = input.positions.map((item) => {
       exact(item, ["positionId", "expectedExit"]);
@@ -752,7 +872,7 @@ export class PrivatePositionLedger {
   }
 
   #change(agentId: string, operation: LedgerOperation, positionId: string, nowMs: number,
-    change: (position: PrivatePosition, at: number) => PrivatePosition | undefined): PrivatePosition {
+    change: (position: PrivatePosition, at: number) => PrivatePosition | undefined, proofClass?: PrivateProceedsClass): PrivatePosition {
     if (typeof positionId !== "string" || !POSITION_ID.test(positionId)) fail();
     return this.#mutate(agentId, operation, nowMs, (snapshot, at) => {
       const index = snapshot.positions.findIndex((item) => item.positionId === positionId);
@@ -763,12 +883,12 @@ export class PrivatePositionLedger {
       const position = { ...updated, updatedAt: at };
       const positions = [...snapshot.positions]; positions[index] = position;
       return { next: { ...snapshot, positions }, result: position };
-    });
+    }, proofClass);
   }
   /** One read-check-commit. `at` is the time the change records: nowMs, or, for a clamped operation while the wall clock is below
    * lastObservedAt, lastObservedAt itself (CLAMPED_OPERATIONS); any other operation then refuses clock_rollback. */
   #mutate<T>(agentId: string, operation: LedgerOperation, nowMs: number,
-    change: (snapshot: Snapshot, at: number) => { next: Snapshot | undefined; result: T }): T {
+    change: (snapshot: Snapshot, at: number) => { next: Snapshot | undefined; result: T }, proofClass?: PrivateProceedsClass): T {
     if (!isTimestamp(nowMs)) fail();
     const slot = this.#slot(agentId, true);
     if (!slot || slot.kind !== "open") return fail("state_unavailable");
@@ -787,10 +907,39 @@ export class PrivatePositionLedger {
       // L5: within the byte cap before any write (settled history compacted first); otherwise ledger_full, nothing written.
       const parsed = parseSnapshot(structuredClone({ ...next, lastObservedAt: at }), { localProfileId: this.#options.localProfileId, agentId });
       const fitted = fitLedger(parsed, changed);
+      const events = this.#settled(operation, snapshot, parsed, proofClass);
+      this.#report(agentId, events.filter((event) => event.kind === "exit"));
       try { slot.storage.commit(fitted); }
       catch { this.#slots.set(agentId, { kind: "held" }); return fail("state_unavailable"); }
+      // D3 F5: an owner-unmanaged buy is realized only once its position write succeeded.
+      this.#report(agentId, events.filter((event) => event.kind === "unmanaged"));
     }
     return freeze(structuredClone(result));
+  }
+  /** A2 T5: the settled events of one commit (`before` the read snapshot, `after` the checked next one, before any eviction), for the
+   * onSettled hook. Exits: each position whose exit list grew (only completeExit and settleByBalance append), with the caller's proof class;
+   * unmanaged: each new owner unmanaged buy. Never throws. */
+  #settled(operation: LedgerOperation, before: Snapshot, after: Snapshot, proofClass: PrivateProceedsClass | undefined): PrivatePositionSettledEvent[] {
+    if (!this.#options.onSettled) return [];
+    const events: PrivatePositionSettledEvent[] = [];
+    if (operation === "completeExit" || operation === "settleByBalance") {
+      for (const position of after.positions) {
+        const prior = before.positions.find((item) => item.positionId === position.positionId);
+        if (prior && position.exits.length > prior.exits.length) {
+          events.push({ kind: "exit", position: structuredClone(position), exit: structuredClone(position.exits[position.exits.length - 1]!),
+            exitIndex: position.exits.length, ...(proofClass ? { proofClass } : {}) });
+        }
+      }
+    } else if (operation === "unmanageBuy") {
+      const known = new Set((before.managedFrom?.ownerUnmanaged ?? []).map((item) => item.reservationId));
+      for (const item of after.managedFrom?.ownerUnmanaged ?? []) if (!known.has(item.reservationId)) events.push({ kind: "unmanaged", reservationId: item.reservationId });
+    }
+    return events;
+  }
+  #report(agentId: string, events: readonly PrivatePositionSettledEvent[]): void {
+    const hook = this.#options.onSettled;
+    if (!hook) return;
+    for (const event of events) { try { hook(agentId, event); } catch { /* The usage never stops a position write. */ } }
   }
   #read(agentId: string, create: boolean): Snapshot | undefined {
     const slot = this.#slot(agentId, create);

@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { CliFlags } from "./cli-options.js";
-import { TerminalError } from "./errors.js";
+import { isRecoveryRequired, recoveryRequiredError, TerminalError } from "./errors.js";
 import { isId } from "./runner/protocol.js";
 import type { RunnerStatus } from "./runner/lifecycle.js";
 import { knownRunnerAgents, RUNNER_NOT_RUNNING_TEXT } from "./runner/not-running.js";
@@ -95,7 +95,7 @@ export async function runLocalEntry(options: Options): Promise<LocalEntryResult>
   }
   const dependencies = options.dependencies ?? localDependencies;
   let state: RunnerStatus;
-  try { state = await dependencies.inspect(); } catch { throw unavailable(false); }
+  try { state = await dependencies.inspect(); } catch (error: unknown) { throw isRecoveryRequired(error) ? recoveryRequiredError() : unavailable(false); }
   let known: string[] = [];
   try { known = state.process === "stopped" ? dependencies.known?.() ?? [] : []; } catch { known = []; }
   const view = overview(state, known);

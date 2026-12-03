@@ -49,7 +49,7 @@
  * "not sold" on either word alone). The settlement pass re-checks the first two itself (PRIVATE_RUNNER_RECHECKED_HOLDS); Balchemy
  * status is not read again for a terminal record (the engine never moves a terminal record).
  *
- * F2 release by proof (owner decision 13 of 11 Nov 2026; docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md), behind the exits
+ * F2 release by proof (owner decision 13 of 11 Nov 2026; 7d86a880:docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md), behind the exits
  * capability, runner disputes only: a relay-closed `runner:` dispute holds its wallet forever (no server state settles it). Each
  * reconcile pass (`#closeLandings`, after the attempt loop, before the settlement pass) tries at most one such attempt per agent,
  * with a per-attempt back-off of 30 s doubling to 10 min: (1) the journaled wire's recentBlockhash equals the stored blockhash
@@ -66,7 +66,7 @@
  * exits-less agent cannot re-arm while the dispute is open, so no timer stays armed for it. Every restart disarms the agent, so
  * recoverOnStart records such a refusal (gate_refused) synchronously, without any read, for the readback.
  *
- * SF2 buy negatives (docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R1-R9; the rule sells already follow): a
+ * SF2 buy negatives (7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R1-R9; the rule sells already follow): a
  * buy whose record Balchemy reports failed_onchain | expired_not_landed (no observed copy) keeps its state, its reservation
  * `reserved` and its wallet lock, with that engineState, relay closed (never resent) and reason s4:negative_unconfirmed (R1, R7).
  * The buy settlement pass (`#settleBuys`, after the attempt loop, before the F2 release) tries at most one such buy per agent per
@@ -86,7 +86,7 @@
  * Both disputes keep the reservation `reserved`; F2 may then release the wallet lock by proof. A buy the server leaves unresolved
  * never reaches this pass; R10 below covers it, except an unrelayed one (next paragraph).
  *
- * M3.6 D6 K1 (finding F-M36-D6-K1; docs/product/drafts/M3-6-JOINED-HARNESS-DESIGN.md section 3.2, D6 K1): a buy Balchemy never received
+ * M3.6 D6 K1 (finding F-M36-D6-K1; 7d86a880:docs/product/drafts/M3-6-JOINED-HARNESS-DESIGN.md section 3.2, D6 K1): a buy Balchemy never received
  * (privateSubmissionUnrelayedBuy: non-terminal, not disputed, no observed copy, its engine record still `awaiting_signature`), for example
  * one signed and journaled right before a crash. Every restart disarms, relays need live_armed and arming refuses while it is open, so
  * before this rule only the owner's 30-minute close-out could end it. Behind the exits capability (as R10) the same buy settlement pass
@@ -186,7 +186,17 @@
  * until the balance settlement proves the sale); then journal.closeByOwner (closed_by_owner, compare-and-set) and the wallet lock this
  * attempt owns. A crash between the writes is resumed by the next close-out (each write is idempotent). closed_by_owner is terminal,
  * so arming no longer counts it, but it proves nothing: never "not landed" and never "not sold" (runnerDisputed-equivalent for
- * outsideCopyPossible, engineConflict and the settlement pass). */
+ * outsideCopyPossible, engineConflict and the settlement pass).
+ *
+ * A4a C1 (owner decision of 23 Nov 2026 on the fresh review's P1/C1, "Tanık satış kilidini açsın"; version 2 under D5 only, through
+ * readReleaseRpc and the proof direction `release`): the witness alone may free the wallet lock, the sell hold, of an unresolved buy, so
+ * Balchemy's RPC gateway (down or contradicting) can no longer keep every sell deferred behind it. A buy Balchemy reports failed or
+ * expired, or never received (#settleBuys), is released (journal closeLanding) once the witness run of R2 proves it did not land, at its
+ * own F; a buy Balchemy leaves unresolved (#closeStalls) and a buy dispute (#closeLandings) on the witness run of the same proofs; a
+ * buy's relay close after a restart on the witness's height. The buy's spend reservation, its terminal state, every spend-ledger unit
+ * (an outside-mint write included, N3), its persisted sighting, the owner close-out of a buy (N2) and every entry still need both runs;
+ * a released buy that both runs later prove settles through R4 as before. N4: a sighting only the gateway produced is persisted with
+ * that source: it holds the reservation, never the lock; a witness's (or an older record's) sighting holds both, as before. */
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { RunnerExecutionSubmitClient, runnerSignedTransactionSignature, type RunnerExecutionStatusResponse, type RunnerExecutionSubmission,
@@ -195,12 +205,14 @@ import { RunnerKernelLock } from "./kernel-lock.js";
 import { signRunnerExecutionStatusProof, signRunnerExecutionSubmitProof } from "./pairing-identity.js";
 import type { PrivateExecutionBuildOutcome, PrivateExecutionHold } from "./private-execution-build.js";
 import type { PrivateExitBuildOutcome } from "./private-exit-build.js";
-import { privateBlockhashExpired, privateBuyNegativeProof, privateExitExpiryCheck, privateRunnerHoldRechecked, privateSellWitnesses, PRIVATE_EXIT_EXPIRY_MARGIN_BLOCKS,
+import { privateBlockhashExpired, privateBuyNegativeProofRuns, privateExitExpiryCheck, privateRunnerHoldRechecked, privateSellWitnesses, PRIVATE_EXIT_EXPIRY_MARGIN_BLOCKS,
   type PrivateBuyNegativeContext, type PrivateBuyNegativeProof, type PrivateBuyProofRpc, type PrivateExitExpiryCheck, type PrivateExitExpiryRpc,
   type PrivateRunnerHoldReason } from "./private-position-balance.js";
+import type { PrivateProofDirection } from "./private-solana-rpc-sources.js";
 import { privateSellProceeds } from "./private-position-facts.js";
 import { privateOwnerUnmanaged, privatePositionId, privateUnmanagedMints, type PrivatePosition, type PrivatePositionLedger, type PrivatePositionPendingExit } from "./private-positions.js";
 import { PrivateSpendLedgerError, type PrivateSpendLedger } from "./private-spend-ledger.js";
+import type { PrivateProceedsClass } from "./private-guardrail-usage.js";
 import { PRIVATE_ASSESSMENT_INPUT_MINT } from "./private-signal-job.js";
 import { consumeValidatedSolanaMessage, isValidatedSolanaMessage } from "./private-solana-validated-message.js";
 import { decodeSolanaV0Message, signedSolanaWireTransaction } from "./private-solana-tx-codec.js";
@@ -215,13 +227,13 @@ import { encodeBase58 } from "./solana-base58.js";
 import { isPrivateSubmissionTerminal, privateSubmissionAttemptKey, privateSubmissionCopyHeld, privateSubmissionEngineReportedLanding,
   privateSubmissionEngineUnresolvedSell, privateSubmissionHoldsWallet, privateSubmissionLateContradicted, privateSubmissionLateHoldOwed,
   privateSubmissionLateWatched, privateSubmissionOwnerClosable,
-  privateSubmissionOwnerClosed, privateSubmissionReleased, privateSubmissionStalledBuy, privateSubmissionStrongerSighting, privateSubmissionTransitionAllowed,
+  privateSubmissionOwnerClosed, privateSubmissionReleased, privateSubmissionStalledBuy, privateSubmissionTransitionAllowed,
   privateSubmissionUnrelayed, privateSubmissionUnrelayedBuy, privateSubmissionView, PRIVATE_SELL_ENGINE_UNRESOLVED_FAILED_REASON,
   PRIVATE_SELL_ENGINE_UNRESOLVED_LANDED_REASON, PRIVATE_SELL_ENGINE_UNRESOLVED_NOT_LANDED_REASON, PRIVATE_SUBMISSION_LANDING_ENGINE_STATES,
   PrivateSubmissionJournalError, PRIVATE_SUBMISSION_MAX_RESENDS, PRIVATE_SUBMISSION_OBSERVED_COPY_REASON, PRIVATE_SUBMISSION_READBACK_LIMIT,
   PRIVATE_SUBMISSION_OWNER_CLOSED as PRIVATE_SUBMISSION_OWNER_CLOSED_STATE, PRIVATE_SUBMISSION_RESEND_SPACING_MS,
   type PrivateSubmissionAttempt, type PrivateSubmissionChange, type PrivateSubmissionJournal, type PrivateSubmissionReadback,
-  type PrivateSubmissionRetain, type PrivateSubmissionSightingKind, type PrivateSubmissionState } from "./private-submission-journal.js";
+  type PrivateSubmissionRetain, type PrivateSubmissionSighting, type PrivateSubmissionSightingKind, type PrivateSubmissionState } from "./private-submission-journal.js";
 import { addRunnerAgent } from "./agent-roster.js";
 
 export type PrivateValidatedExecution = Extract<PrivateExecutionBuildOutcome, { outcome: "validated" }>;
@@ -244,13 +256,15 @@ export interface PrivateSubmissionOptions {
   readRuntime(agentId: string): RunnerAgentState | undefined;
   /** Live owner facts for the `entry_sign` gate (rules head + shadowMode, RPC class); a throw refuses the signature. */
   readFacts(agentId: string): PrivateExecutionLiveFacts;
-  ledger: Pick<PrivateSpendLedger, "reservation" | "status" | "release" | "commit">;
+  /** A2 T5: `realizeUnpositioned` counts a buy that will never become a position as realized spend in the guardrail usage (T0 (8)). */
+  ledger: Pick<PrivateSpendLedger, "reservation" | "status" | "release" | "commit"> & Partial<Pick<PrivateSpendLedger, "realizeUnpositioned">>;
   journal: Pick<PrivateSubmissionJournal, "list" | "forReservation" | "admit" | "record" | "update" | "acknowledgeCopies" | "closeLanding" | "closeByOwner"
     | "recordSighting" | "recordProbe" | "clearProbe"> & Partial<Pick<PrivateSubmissionJournal, "recordLateReport">>;
   /** Only `submit` signs. Recovery never needs (or gets) a signer: it relays stored bytes or nothing. */
   keystore?: Pick<PrivateTradingKeystore, "sign">;
-  /** The agent's own RPC, used only for the block height that bounds identical resends. */
-  readRpc(agentId: string): Pick<PrivateSolanaRpc, "getBlockHeight"> | undefined;
+  /** The agent's own RPC, used only for the block height that bounds identical resends. A4a F2: `direction` is the attempt's, so a
+   * gateway+witness daemon reads a sell's resend height exit-class (a v1 daemon ignores it). */
+  readRpc(agentId: string, direction?: "buy" | "sell"): Pick<PrivateSolanaRpc, "getBlockHeight"> | undefined;
   fetchFn?: typeof fetch; now?(): number; pollMs?: number;
   /** M3.6 slice 7 (F-M36-D7-B class): the monotonic clock (default performance.now()) of every process-local wait: the F2 and R10
    * release back-offs and the R10 grace, the SF2 buy-check back-off and its permanence span, the S1/B1/SF-A sell expiry back-offs,
@@ -269,11 +283,22 @@ export interface PrivateSubmissionOptions {
    * reports failed or expired (`#settleBuys`); without it such a buy stays held. Owner decision of 17 Nov 2026: with two
    * Balchemy-provided sources `readClass` picks the policy of the plain reads (private-solana-rpc-sources.ts): `exit` for a sell's own
    * finalized transaction (one source may prove it LANDED without error; anything else needs both), `entry` (the default) both
-   * always. Negative proofs run whole on each source whatever the class. */
-  readSettlementRpc?(agentId: string, readClass?: "entry" | "exit"): PrivateSettlementRpc | undefined;
+   * always. Negative proofs run whole on each source whatever the class. A4a F2/F8: `direction` is the attempt's where one call site
+   * proves attempts of either direction (the F2 landing release); a gateway+witness daemon then reads a sell exit-class when no class
+   * is named (a v1 daemon ignores it). Buy-only call sites pass none. */
+  readSettlementRpc?(agentId: string, readClass?: "entry" | "exit", direction?: "buy" | "sell"): PrivateSettlementRpc | undefined;
   /** Owner decision 26: the agent's own RPC for the close-out proof (checks 1-2 of the expiry proof only), wired with or without the
    * exits capability; without it the settlement RPC is used, and without both a close-out that needs a proof refuses rpc_missing. */
   readCloseRpc?(agentId: string): PrivateExitExpiryRpc | undefined;
+  /** A4a C1 (owner decision of 23 Nov 2026 on the fresh review's P1/C1, "Tanık satış kilidini açsın"): the reader of the buy proofs that
+   * may free a buy's wallet lock, the sell hold (#settleBuys, #closeStalls, a buy dispute's release in #closeLandings). Only a version 2
+   * daemon under D5 with a held gateway grant returns one (an exit-class gateway+witness reader): the witness run alone then frees that
+   * lock (journal closeLanding), while the buy's spend reservation, its terminal state and its sighting still come from both runs. When
+   * it returns undefined (version 1 always) those proofs read readSettlementRpc exactly as before. */
+  readReleaseRpc?(agentId: string): PrivateSettlementRpc | undefined;
+  /** A2 T5 (D3 F3): the proceeds class bound to a settlement reader at its handout (undefined: none known). A sell completed from that
+   * reader's proof passes it to completeExit, so the guardrail usage counts proceeds only for the read that proved them. */
+  proofClass?(reader: object): PrivateProceedsClass | undefined;
 }
 /** S5c exit submission. `cleared`: proven before any signature, the pending exit was failed as proven_negative. `retained`:
  * a signature may exist, or clearing failed (fail closed; restart recovery clears a never-journaled one). `untouched`:
@@ -380,6 +405,10 @@ const stallReleasable = (attempt: PrivateSubmissionAttempt): boolean => privateS
   && !privateSubmissionUnrelayedBuy(attempt);
 const negativeState = (state: RunnerLocalSwapState | null): state is "failed_onchain" | "expired_not_landed" =>
   state === "failed_onchain" || state === "expired_not_landed";
+/** A4a C1 (owner decision of 23 Nov 2026): the direction of an expiry proof whose only effect is to free an attempt's wallet lock (an F2
+ * release; never a buy's owner close-out, N2): a sell's own, a buy's `release` (decided by the witness run on a version 2 exit-class reader under D5;
+ * both runs on every other reader, as before). Never used for a proof that releases a buy's spend reservation. */
+const lockDirection = (attempt: PrivateSubmissionAttempt): PrivateProofDirection => (attempt.swap.direction === "sell" ? "sell" : "release");
 /** SF2: a buy Balchemy reports failed or expired that the runner has not proven yet (R1): non-terminal, no runner dispute, no
  * observed copy, relay closed. */
 export const privateBuyNegativeUnconfirmed = (attempt: PrivateSubmissionAttempt): boolean => attempt.swap.direction === "buy"
@@ -446,8 +475,25 @@ export type PrivateStalledSellCheck = PrivateSellExpiryCheck & { graceFrom: numb
 /** SF R10: process-local release status of one buy Balchemy leaves unresolved: the F2 fields, plus when proof 1 held and its F (null
  * until it held). */
 export type PrivateStallRelease = PrivateLandingRelease & { firstAt: number | null; firstSlot: string | null };
-/** SF R10: what the runner's own RPC has shown of one buy (`landed` supersedes `present`); persisted on the journal attempt. */
-type PrivateBuySighting = PrivateSubmissionSightingKind;
+/** SF R10: what the runner's own RPC has shown of one buy (`landed` supersedes `present`); persisted on the journal attempt. A4a N4:
+ * `gateway` is a `present` that only Balchemy's RPC gateway showed (a version 2 proof whose witness run did not see the buy; stored as
+ * `present` with source "gateway"). It holds the spend like any sighting; only the witness's wallet-lock release ignores it. */
+type PrivateBuySighting = PrivateSubmissionSightingKind | "gateway";
+const SIGHT_RANK: Readonly<Record<PrivateBuySighting, number>> = Object.freeze({ gateway: 1, present: 2, landed: 3 });
+/** The stronger of two sightings (landed > present > gateway > none). */
+function strongerSight(a: PrivateBuySighting | undefined, b: PrivateBuySighting | undefined): PrivateBuySighting | undefined {
+  if (a === undefined) return b; if (b === undefined) return a;
+  return SIGHT_RANK[b] > SIGHT_RANK[a] ? b : a;
+}
+/** A journal sighting as a rule reads it; a record without `source` (every older one) is a sighting of any source, as before. */
+function sightOf(sighting: PrivateSubmissionSighting | undefined): PrivateBuySighting | undefined {
+  return sighting === undefined ? undefined : sighting.kind === "present" && sighting.source === "gateway" ? "gateway" : sighting.kind;
+}
+/** A4a N4: whether a sighting holds a buy's wallet lock against the witness's proof of absence: every sighting but a gateway-only one. */
+const lockSighting = (sighting: PrivateBuySighting | undefined): boolean => sighting !== undefined && sighting !== "gateway";
+/** A4a N4: a version 2 proof's sighting came from the gateway alone (the witness run neither landed it nor saw it). */
+const gatewayOnlySighting = (runs: { readonly proof: PrivateBuyNegativeProof; readonly witness: PrivateBuyNegativeProof | null }): boolean =>
+  runs.witness !== null && runs.proof.outcome !== "landed" && runs.witness.outcome !== "landed" && !runs.witness.sighted;
 /** Key-order-independent JSON of an attempt without its sighting, probe stamp and updatedAt: what a sighting or stamp write may change. */
 function unsighted(attempt: PrivateSubmissionAttempt): string {
   const canon = (value: unknown): unknown => Array.isArray(value) ? value.map(canon)
@@ -667,7 +713,7 @@ export class PrivateSubmissions {
     try { position = positions.position(agentId, built.positionId); } catch { return release("state_unavailable"); }
     const pending: PrivatePositionPendingExit | null | undefined = position?.pendingExit;
     if (!position || position.state !== "open" || !pending || pending.reservationId !== built.reservationId || pending.units !== built.units
-      || position.walletAddress !== wallet || built.swap.wallet !== wallet || built.swap.inputMint !== position.tokenMint
+      || pending.trigger !== built.trigger || position.walletAddress !== wallet || built.swap.wallet !== wallet || built.swap.inputMint !== position.tokenMint
       || built.swap.inAmount !== pending.units || BigInt(pending.units) > BigInt(position.remainingUnits)) return release("exit_mismatch");
     if (!(now < built.expiresAtMs) || !isValidatedSolanaMessage(built.message)) return release("token_expired");
     const lease = o.readLease(agentId);
@@ -709,7 +755,9 @@ export class PrivateSubmissions {
         blockhash: built.swap.blockhash, lastValidBlockHeight: built.build.lastValidBlockHeight,
         swap: { direction: "sell", positionId: built.positionId, inputMint: built.swap.inputMint, outputMint: WSOL_MINT, grossInUnits: built.swap.inAmount,
           quotedOut: built.swap.quotedOut, minOut: built.swap.minOut, platformFeeBps: built.swap.platformFeeBps,
-          priorityFeeLamports: built.swap.priorityFeeLamports, wsolAccount: built.swap.destinationAta } }, now, this.#retain(agentId));
+          priorityFeeLamports: built.swap.priorityFeeLamports, wsolAccount: built.swap.destinationAta,
+          // T9 (F4): only an AI sell carries its trigger, so every code exit's journal bytes stay exactly as before.
+          ...(built.trigger === "model_exit" ? { exitTrigger: "model_exit" as const } : {}) } }, now, this.#retain(agentId));
     } catch { return Object.freeze({ outcome: "unknown" as const, reservationId: built.reservationId, reason: "journal_unavailable" as const }); }
     this.#schedule();
     // (e)/(f) Relay only while live_armed (an entries pause does not matter); otherwise the signed bytes stay journaled.
@@ -879,8 +927,10 @@ export class PrivateSubmissions {
       let first: bigint | null; let second: bigint | null;
       try {
         // Checks 1-2 of the expiry proof twice, from fresh reads, the second at a finalized slot not below the first.
-        first = await privateBlockhashExpired(rpc, attempt, stop, signal);
-        if (!stop() && first !== null) second = await privateBlockhashExpired(rpc, attempt, stop, signal); else second = null;
+        // A4a F2: the proof's direction is the attempt's (a sell's may be decided by the witness alone while the gateway cannot read).
+        // A4a N2 (coordinator decision): a buy's close-out keeps needing both runs (it commits the buy's spend and ends the entry).
+        first = await privateBlockhashExpired(rpc, attempt, stop, signal, attempt.swap.direction);
+        if (!stop() && first !== null) second = await privateBlockhashExpired(rpc, attempt, stop, signal, attempt.swap.direction); else second = null;
       } catch { return refuse(this.#closed ? "closing" : "rpc_unavailable"); }
       if (this.#closed) return refuse("closing");
       if (signal?.aborted) return refuse("rpc_unavailable");
@@ -922,6 +972,9 @@ export class PrivateSubmissions {
           }
         }
       }
+      // A2 T5 (T0 (8) item 1): a closed-out buy never opens a position: its cost is realized spend in the guardrail usage (once; a failure
+      // only leaves it counted as open, the safe side).
+      try { o.ledger.realizeUnpositioned?.(agentId, attempt.reservationId, now); } catch { /* Counted as open. */ }
     } else {
       // A sell follows the hold table: its position keeps (or takes) the runner hold, sold only, with the pending exit, so the same
       // mint stays out of automatic sells (H2) until the balance settlement proves the sale.
@@ -1144,7 +1197,8 @@ export class PrivateSubmissions {
     if (!negative && attempt.state !== "completed" && !lateLanding) return;
     // Every terminal state settles only on the runner's own finalized evidence for exactly the journaled signature (retried
     // while not yet available): a wrong server failed/expired status can never free the units for a second sell.
-    const rpc = this.#options.readSettlementRpc?.(agentId, "exit");
+    // Final review M2: the sell's own settlement reader (version 2: the witness's finalized transaction decides as it is, D5).
+    const rpc = this.#options.readSettlementRpc?.(agentId, "exit", attempt.swap.direction);
     if (!rpc) return;
     let transaction: unknown;
     try { transaction = await rpc.getTransaction(attempt.signature, { commitment: "finalized" }, signal); } catch { return; }
@@ -1181,7 +1235,8 @@ export class PrivateSubmissions {
       // It landed without error despite the server's negative state: settle from the proof, else hold for the owner.
       const landed = prove();
       if (landed.ok) {
-        positions.completeExit(agentId, position.positionId, pending.reservationId, { soldUnits: pending.units, proceedsLamports: landed.proceedsLamports }, this.#now());
+        positions.completeExit(agentId, position.positionId, pending.reservationId, { soldUnits: pending.units, proceedsLamports: landed.proceedsLamports }, this.#now(),
+          this.#proofClass(rpc));
         return;
       }
       hold(attempt.state === "failed_onchain" ? "runner:sell_landed_despite_failed_onchain" : "runner:sell_landed_despite_expired_not_landed");
@@ -1205,7 +1260,12 @@ export class PrivateSubmissions {
       hold(proof.reason === "transaction_malformed" || proof.reason === "balances_missing" ? `s5c:sell_facts_${proof.reason}` : `runner:sell_facts_${proof.reason}`);
       return;
     }
-    positions.completeExit(agentId, position.positionId, pending.reservationId, { soldUnits: pending.units, proceedsLamports: proof.proceedsLamports }, this.#now());
+    positions.completeExit(agentId, position.positionId, pending.reservationId, { soldUnits: pending.units, proceedsLamports: proof.proceedsLamports }, this.#now(),
+      this.#proofClass(rpc));
+  }
+  /** D3 F3: the class bound to `reader` at its handout; never throws (a failure is no known class: no proceeds counted). */
+  #proofClass(reader: object): PrivateProceedsClass | undefined {
+    try { return this.#options.proofClass?.(reader); } catch { return undefined; }
   }
 
   /** F2 release by proof (module comment): at most one releasable runner dispute of this agent per pass. Never throws past a
@@ -1246,15 +1306,18 @@ export class PrivateSubmissions {
     };
     // 1. The wire's own lifetime is the stored blockhash (no durable nonce is possible: private-solana-tx-validator.ts).
     if (wireBlockhash(attempt.wireB64) !== attempt.blockhash) { permanent("wire_blockhash_mismatch"); return; }
-    const rpc = o.readSettlementRpc?.(agentId);
+    // A4a F2/F8: a disputed sell's release reads exit-class in version 2 (the attempt's direction; no class named). C1: a disputed buy's
+    // reads the version 2 release reader when there is one (its witness run alone frees the lock), else the settlement reader as before.
+    const rpc = (attempt.swap.direction === "buy" ? o.readReleaseRpc?.(agentId) : undefined) ?? o.readSettlementRpc?.(agentId, undefined, attempt.swap.direction);
     if (!rpc) { retry("rpc_missing"); return; }
     const stop = (): boolean => signal?.aborted === true || this.#closed;
     let first: bigint | null; let second: bigint | null;
     try {
       // 2. Proof 1, then 3. proof 2 from fresh reads at a finalized slot not below proof 1's.
-      first = await privateBlockhashExpired(rpc, attempt, stop, signal);
+      // A4a F2 and C1: a sell's direction, or a buy's `release` (this release frees only the wallet lock).
+      first = await privateBlockhashExpired(rpc, attempt, stop, signal, lockDirection(attempt));
       if (first === null || stop()) { if (!stop()) retry("expiry_unproven"); return; }
-      second = await privateBlockhashExpired(rpc, attempt, stop, signal);
+      second = await privateBlockhashExpired(rpc, attempt, stop, signal, lockDirection(attempt));
       if (second === null || stop()) { if (!stop()) retry("expiry_unproven"); return; }
     } catch { if (!stop()) retry("rpc_unavailable"); return; }
     if (second < first) { retry("proof_regressed"); return; }
@@ -1325,12 +1388,14 @@ export class PrivateSubmissions {
     if (this.#sighting(agentId, attempt) === "landed") { permanent("buy_landed"); return; }
     // 1. The wire's own lifetime is the stored blockhash.
     if (wireBlockhash(attempt.wireB64) !== attempt.blockhash) { permanent("wire_blockhash_mismatch"); return; }
+    // A4a C1 (owner decision of 23 Nov 2026): this release frees only the wallet lock, so the version 2 release reader decides it on the
+    // witness run (`release`); without one (version 1 always) the settlement reader and both runs, exactly as before.
     let rpc: PrivateSettlementRpc | undefined;
-    try { rpc = o.readSettlementRpc?.(agentId); } catch { rpc = undefined; }
+    try { rpc = o.readReleaseRpc?.(agentId) ?? o.readSettlementRpc?.(agentId); } catch { rpc = undefined; }
     if (!rpc) { retry("rpc_missing"); return; }
     const stop = (): boolean => signal?.aborted === true || this.#closed;
     let slot: bigint | null;
-    try { slot = await privateBlockhashExpired(rpc, attempt, stop, signal); } catch { if (!stop()) retry("rpc_unavailable"); return; }
+    try { slot = await privateBlockhashExpired(rpc, attempt, stop, signal, "release"); } catch { if (!stop()) retry("rpc_unavailable"); return; }
     if (stop()) return;
     if (slot === null) { retry("expiry_unproven"); return; }
     // 2. Proof 1 starts the clock; nothing is released before PRIVATE_STALL_RELEASE_GRACE_MS after it.
@@ -1356,15 +1421,19 @@ export class PrivateSubmissions {
       context = { attempt, attempts, positions: positions ? positions.positions(agentId) : null, evicted: positions ? positions.evicted(agentId) : [],
         unmanagedMints: positions ? privateUnmanagedMints(positions.managedFrom(agentId)) : null };
     } catch { retry("state_unavailable"); return; }
-    const proof = await privateBuyNegativeProof(rpc, context, signal, stop);
+    const runs = await privateBuyNegativeProofRuns(rpc, context, signal, stop);
     // Any read of this proof that returned the buy (a transaction body or a status, even below F, before the blockhash expired or
     // right before a stop or an outage) is a sighting, whatever the result's reason: recorded before the stop, in this process and
     // durably on the journal attempt (replacing the stamp). A failed write keeps it in this process and the stamp on disk, and
     // decides nothing (journal_unavailable). Without a sighting the stamp is removed (#unstamp) before anything is decided.
-    const persisted = this.#persistProbe(agentId, attempt, proof);
+    // A4a C1: the sighting is always both runs' (`runs.proof`), so it still holds the buy's spend reservation in #settleBuys.
+    const persisted = this.#persistProbe(agentId, attempt, runs.proof, gatewayOnlySighting(runs));
     if (!persisted) { if (!stop()) retry("journal_unavailable"); return; }
     attempt = persisted;
     if (stop()) return;
+    // A4a C1 (owner decision of 23 Nov 2026, "Tanık satış kilidini açsın"): on the version 2 release reader the witness run alone decides
+    // this lock-only release; the gateway's run (its sighting included) never holds it. Otherwise both runs, as before.
+    const proof = runs.witness ?? runs.proof;
     // The runner's own RPC saw it land: sticky for the process (a later null from a load-balanced or pruned node, or the owner
     // having moved the tokens, is never evidence against a finalized read; private-position-balance.ts). A restart disarms anyway.
     if (proof.outcome === "landed") { permanent("buy_landed"); return; }
@@ -1374,7 +1443,10 @@ export class PrivateSubmissions {
     }
     // After a sighting, absence is never evidence: only a not_landed from a transaction actually returned (landed and failed,
     // meta.err; the only not_landed without an F of its own, private-position-balance.ts) may release. One from absence backs off.
-    if (proof.finalizedSlot !== null && this.#sighting(agentId, attempt) !== undefined) { retry("transaction_appeared"); return; }
+    // A4a C1/N4: when the witness run decides, a sighting only the gateway produced never holds it; any other (the witness's, an older
+    // record without a source, a probe stamp) still does.
+    const sighting = this.#sighting(agentId, attempt);
+    if (proof.finalizedSlot !== null && (runs.witness === null ? sighting !== undefined : lockSighting(sighting))) { retry("transaction_appeared"); return; }
     // A failed landing (meta.err) carries no F of its own: proof 2's F stands.
     const proven = proof.finalizedSlot === null ? slot : BigInt(proof.finalizedSlot);
     if (proven < slot) { retry("proof_regressed"); return; }
@@ -1384,7 +1456,10 @@ export class PrivateSubmissions {
     try { current = o.journal.list(agentId).find((item) => item.attemptKey === key); } catch { retry("state_unavailable"); return; }
     if (!current || JSON.stringify(current) !== JSON.stringify(attempt)) { retry("attempt_changed"); return; }
     // An outside dust credit keeps its mint on the watermark first (as in R4), so the balance settlement never reads that mint again.
-    if (proof.outsideUnits !== null) {
+    // A4a N3: only from both runs' result; the witness run alone frees the lock and writes nothing else (the released buy is still an
+    // unknown outcome of its mint: released_same_mint).
+    const outside = runs.witness === null ? proof.outsideUnits : runs.proof.outcome === "not_landed" ? runs.proof.outsideUnits : null;
+    if (outside !== null) {
       try {
         if (!o.positions) throw new Error("position ledger unavailable");
         o.positions.addOutsideMint(agentId, attempt.swap.outputMint, this.#now());
@@ -1429,10 +1504,10 @@ export class PrivateSubmissions {
       // A sighting whose journal write failed earlier is written again (best effort; the pass reads this process's copy meanwhile).
       // This helps only when that failure left the journal open: after a failed commit the journal is held for the process and the
       // list above already threw; the probe stamp on disk then carries it across the restart (C1, #sightings).
-      if (privateSubmissionStrongerSighting(item.sighting?.kind, kind) !== item.sighting?.kind) {
+      if (strongerSight(sightOf(item.sighting), kind) !== sightOf(item.sighting)) {
         // Re-read afterwards whatever the outcome (a write may fail after its commit).
         wrote = true;
-        try { this.#options.journal.recordSighting(agentId, key, item.signature, kind, Math.max(this.#now(), item.updatedAt)); } catch { /* Kept here. */ }
+        try { this.#record(agentId, key, item.signature, kind, Math.max(this.#now(), item.updatedAt)); } catch { /* Kept here. */ }
       }
     }
     if (sightings.size === 0) this.#sightings.delete(agentId);
@@ -1442,17 +1517,24 @@ export class PrivateSubmissions {
    * (recordSighting); `landed` is never downgraded to `present`. Returns the attempt to keep proving against: `attempt` with the
    * written sighting, re-read from the journal, or `attempt` itself when anything else changed meanwhile (the snapshot check then
    * refuses attempt_changed). Undefined when the write failed: the sighting stays in this process and the pass fails closed. */
+  /** A4a N4: a `gateway` sighting is stored as `present` with source "gateway". */
+  #record(agentId: string, attemptKey: string, signature: string, kind: PrivateBuySighting, nowMs: number): void {
+    if (kind === "gateway") this.#options.journal.recordSighting(agentId, attemptKey, signature, "present", nowMs, "gateway");
+    else this.#options.journal.recordSighting(agentId, attemptKey, signature, kind, nowMs);
+  }
   #sight(agentId: string, attempt: PrivateSubmissionAttempt, kind: PrivateBuySighting): PrivateSubmissionAttempt | undefined {
     this.#remember(agentId, attempt.attemptKey, kind);
-    const strongest = this.#sighting(agentId, attempt) ?? kind;
+    // The strongest this process holds (`kind` included) or the journal already has. A probe stamp on `attempt` is this proof's own
+    // (#stamp persists an older one first), so it never upgrades `kind` (A4a N4: a gateway-only sighting stays one).
+    const strongest = strongerSight(this.#sightings.get(agentId)?.get(attempt.attemptKey), sightOf(attempt.sighting)) ?? kind;
     // A write that fails after its commit is durable all the same: what counts is what the journal holds afterwards.
-    try { this.#options.journal.recordSighting(agentId, attempt.attemptKey, attempt.signature, strongest, Math.max(this.#now(), attempt.updatedAt)); }
+    try { this.#record(agentId, attempt.attemptKey, attempt.signature, strongest, Math.max(this.#now(), attempt.updatedAt)); }
     catch { /* Checked below. */ }
     try {
       const fresh = this.#options.journal.list(agentId).find((item) => item.attemptKey === attempt.attemptKey);
-      const durable = fresh?.sighting?.kind;
+      const durable = sightOf(fresh?.sighting);
       // Durable only when the journal now holds at least this sighting (it may already hold a stronger one).
-      if (!fresh || durable === undefined || privateSubmissionStrongerSighting(durable, strongest) !== durable) return undefined;
+      if (!fresh || durable === undefined || strongerSight(durable, strongest) !== durable) return undefined;
       this.#remember(agentId, attempt.attemptKey, durable);
       return unsighted(fresh) === unsighted(attempt) ? fresh : attempt;
     } catch { return undefined; }
@@ -1481,8 +1563,9 @@ export class PrivateSubmissions {
   /** C1: persists the outcome of one buy proof before anything reads it. A sighting (this proof's, or one this process still holds
    * that the journal lacks) is written by #sight, which also removes the stamp; otherwise the stamp is removed (#unstamp). Undefined
    * when that write is not durable: the stamp (or the sighting) stays and the pass decides nothing. */
-  #persistProbe(agentId: string, attempt: PrivateSubmissionAttempt, proof: PrivateBuyNegativeProof): PrivateSubmissionAttempt | undefined {
-    const seen: PrivateBuySighting | null = proof.outcome === "landed" ? "landed" : proof.sighted ? "present" : null;
+  #persistProbe(agentId: string, attempt: PrivateSubmissionAttempt, proof: PrivateBuyNegativeProof, gatewayOnly = false): PrivateSubmissionAttempt | undefined {
+    // A4a N4: a sighting only the gateway's run produced is recorded as such (`gateway`); every other one as before.
+    const seen: PrivateBuySighting | null = proof.outcome === "landed" ? "landed" : proof.sighted ? (gatewayOnly ? "gateway" : "present") : null;
     const held = seen ?? this.#sightings.get(agentId)?.get(attempt.attemptKey) ?? null;
     if (held !== null) return this.#sight(agentId, attempt, held);
     return this.#unstamp(agentId, attempt);
@@ -1502,13 +1585,13 @@ export class PrivateSubmissions {
   #remember(agentId: string, attemptKey: string, kind: PrivateBuySighting): void {
     let entries = this.#sightings.get(agentId);
     if (!entries) { entries = new Map(); this.#sightings.set(agentId, entries); }
-    entries.set(attemptKey, privateSubmissionStrongerSighting(entries.get(attemptKey), kind) ?? kind);
+    entries.set(attemptKey, strongerSight(entries.get(attemptKey), kind) ?? kind);
   }
   /** The sighting every rule uses: the strongest of this process's, the one persisted on the journal attempt and, C1, a probe stamp
    * left on it (read as `present`: that probe's outcome never reached the journal). */
   #sighting(agentId: string, attempt: PrivateSubmissionAttempt): PrivateBuySighting | undefined {
-    const durable = privateSubmissionStrongerSighting(attempt.sighting?.kind, attempt.probePending !== undefined ? "present" : undefined);
-    return privateSubmissionStrongerSighting(this.#sightings.get(agentId)?.get(attempt.attemptKey), durable);
+    const durable = strongerSight(sightOf(attempt.sighting), attempt.probePending !== undefined ? "present" : undefined);
+    return strongerSight(this.#sightings.get(agentId)?.get(attempt.attemptKey), durable);
   }
   /** Daemon start: the sightings of every buy a rule may still read (non-terminal, not a runner dispute) come back from the journal.
    * SF R10: a `landed` one is again buy_landed, permanent for the process, without a read (as it was before the restart). */
@@ -1518,7 +1601,7 @@ export class PrivateSubmissions {
     for (const item of attempts) {
       // C1: a probe stamp found at start is an earlier probe whose outcome never reached the journal: a `present` sighting (the
       // next pass writes it, #pruneSightings, which removes the stamp).
-      const kind = item.sighting?.kind ?? (item.probePending !== undefined ? "present" : undefined);
+      const kind: PrivateBuySighting | undefined = sightOf(item.sighting) ?? (item.probePending !== undefined ? "present" : undefined);
       if (kind === undefined || item.swap.direction !== "buy" || isPrivateSubmissionTerminal(item.state) || runnerDisputed(item)) continue;
       this.#remember(agentId, item.attemptKey, kind);
       if (kind === "landed" && this.#exits() && stallReleasable(item)) {
@@ -1651,8 +1734,10 @@ export class PrivateSubmissions {
     // unresolved (#closeStalls), or an earlier settlement pass did, in this process or (persisted on the attempt) before a restart.
     // A later null is never evidence against it, so no proof runs: R5 at once.
     if (this.#sighting(agentId, attempt) === "landed") { dispute(`runner:buy_landed_despite_${state}`); return; }
+    // A4a C1 (owner decision of 23 Nov 2026): the version 2 release reader when there is one (its witness run may free the wallet lock
+    // below; the reservation still needs both runs); otherwise the settlement reader, exactly as before.
     let rpc: PrivateSettlementRpc | undefined;
-    try { rpc = o.readSettlementRpc?.(agentId); } catch { rpc = undefined; }
+    try { rpc = o.readReleaseRpc?.(agentId) ?? o.readSettlementRpc?.(agentId); } catch { rpc = undefined; }
     if (!rpc) { retry("rpc_missing"); return; }
     // C1: the durable probe stamp before the proof's reads; without it no proof runs in this pass.
     const stamped = this.#stamp(agentId, attempt);
@@ -1666,22 +1751,52 @@ export class PrivateSubmissions {
     } catch { retry("state_unavailable"); return; }
     // The gate stops every proof read by read: after a stop no further read starts.
     const stop = (): boolean => signal?.aborted === true || this.#closed || !this.#buyReadable(agentId);
-    const proof: PrivateBuyNegativeProof = await privateBuyNegativeProof(rpc, context, signal, stop);
+    const runs = await privateBuyNegativeProofRuns(rpc, context, signal, stop);
+    // Both runs: the only result that may release the spend, settle the buy or be persisted as its sighting (unchanged by A4a C1).
+    const proof: PrivateBuyNegativeProof = runs.proof;
     // As in R10: any read of this proof that returned the buy is a sighting, recorded in this process and durably on the journal
     // attempt (replacing the stamp) before every stop or gate check (a halt, an outage or a lagging status right after such a read
     // would otherwise drop it). `landed` is the R5 dispute below once the gate admits; until then it stays a `landed` sighting, so the
     // next pass (after a restart too) disputes it without a proof. A failed write keeps it in this process and the stamp on disk, and
     // decides nothing (journal_unavailable). Without a sighting the stamp is removed (#unstamp) before anything is decided.
-    const persisted = this.#persistProbe(agentId, attempt, proof);
+    const persisted = this.#persistProbe(agentId, attempt, proof, gatewayOnlySighting(runs));
     if (!persisted) { if (!signal?.aborted && !this.#closed) retry("journal_unavailable"); return; }
     attempt = persisted;
     if (signal?.aborted || this.#closed) return;
+    // A4a C1 (owner decision of 23 Nov 2026, "Tanık satış kilidini açsın"): the witness run alone proved this buy did not land (version 2
+    // release reader under D5 only; null otherwise). It may free the buy's wallet lock, the sell hold, at its own F; a returned failed
+    // transaction has none, so the witness's checks 1-2 give it now (the bytes can no longer land after it). Never the reservation.
+    // A4a N4: as in R10, after a sighting that is not the gateway's alone, a not_landed from absence (one with its own F) frees nothing.
+    let lockSlot: string | null = null;
+    if (runs.witness?.outcome === "not_landed" && !privateSubmissionReleased(attempt)
+      && !(runs.witness.finalizedSlot !== null && lockSighting(this.#sighting(agentId, attempt)))) {
+      if (runs.witness.finalizedSlot !== null) lockSlot = runs.witness.finalizedSlot;
+      else {
+        try { lockSlot = (await privateBlockhashExpired(rpc, attempt, stop, signal, "release"))?.toString() ?? null; } catch { lockSlot = null; }
+      }
+      if (signal?.aborted || this.#closed) return;
+    }
     // Synchronously from here to the writes: the gate still admits and the journal attempt is exactly the proven snapshot.
     if (!this.#buyReadable(agentId)) { entries().set(key, { ...blank, ...entries().get(key), reason: "gate_refused" }); return; }
     let current: PrivateSubmissionAttempt | undefined;
     try { current = o.journal.list(agentId).find((item) => item.attemptKey === key); } catch { retry("state_unavailable"); return; }
     if (!current || JSON.stringify(current) !== JSON.stringify(attempt)) { retry("attempt_changed"); return; }
     if (proof.outcome === "landed") { dispute(`runner:buy_landed_despite_${state}`); return; }
+    // A4a C1: unless both runs settle the buy in this pass (R4 below frees everything), the witness's proof frees only the wallet lock
+    // now: journal closeLanding (compare-and-set on the proven snapshot), then the in-process lock. The spend stays reserved, the buy
+    // stays non-terminal and the checks below go on (R4 once both runs prove it, the R6 count, a later Balchemy record).
+    const settles = proof.outcome === "not_landed" && !(proof.finalizedSlot !== null && this.#sighting(agentId, attempt) !== undefined);
+    if (lockSlot !== null && !settles) {
+      try { attempt = o.journal.closeLanding(agentId, key, attempt, lockSlot, Math.max(this.#now(), attempt.updatedAt), { witnessReleasedBuy: true }); }
+      catch {
+        // The lock closes only once the journal durably shows this release (a failure after the commit); otherwise it stays held.
+        let fresh: PrivateSubmissionAttempt | undefined;
+        try { fresh = o.journal.list(agentId).find((item) => item.attemptKey === key && privateSubmissionReleased(item)); } catch { fresh = undefined; }
+        if (!fresh) { retry("journal_unavailable"); return; }
+        attempt = fresh;
+      }
+      this.#releaseLock(attempt);
+    }
     // R6: one counted result toward the permanent bound (same reason and balance at a strictly increasing F; the first and the last
     // counted result at least PRIVATE_BUY_CHECK_PERMANENT_SPAN_MS apart), then the dispute, else the back-off.
     const count = (reason: RunnerBuyCheckReason, slot: string, balance: string | null): void => {
@@ -1894,7 +2009,7 @@ export class PrivateSubmissions {
     // 1. The wire's own lifetime is the stored blockhash (no durable nonce is possible: private-solana-tx-validator.ts).
     if (wireBlockhash(attempt.wireB64) !== attempt.blockhash) { entries().set(key, { ...blank, untilMs: Infinity, reason: "wire_blockhash_mismatch", permanent: true }); return; }
     let rpc: PrivateSettlementRpc | undefined;
-    try { rpc = o.readSettlementRpc?.(agentId, "exit"); } catch { rpc = undefined; }
+    try { rpc = o.readSettlementRpc?.(agentId, "exit", attempt.swap.direction); } catch { rpc = undefined; }
     if (!rpc) { retry("rpc_missing"); return; }
     const stop = (): boolean => signal?.aborted === true || this.#closed || !this.#buyReadable(agentId);
     const halted = (): boolean => {
@@ -1910,7 +2025,7 @@ export class PrivateSubmissions {
     const graceFrom = prior()?.graceFrom ?? null;
     if (graceFrom === null) {
       let slot: bigint | null;
-      try { slot = await privateBlockhashExpired(rpc, attempt, stop, signal); } catch { if (!halted()) wait("rpc_unavailable"); return; }
+      try { slot = await privateBlockhashExpired(rpc, attempt, stop, signal, attempt.swap.direction); } catch { if (!halted()) wait("rpc_unavailable"); return; }
       if (halted()) return;
       if (slot === null) { wait("expiry_unproven"); return; }
       const at = this.#monotonic();
@@ -2044,7 +2159,9 @@ export class PrivateSubmissions {
       try {
         const position = positions.position(agentId, attempt.swap.positionId);
         if (!privateSubmissionLateHoldOwed(attempt, position) || !position || position.state !== "open" || position.pendingExit !== null) continue;
-        holdLateExit(agentId, position.positionId, { reservationId: attempt.reservationId, units: attempt.swap.grossInUnits }, lateHoldReason(attempt), this.#now());
+        // T9 (F4): an AI sell is re-held as the AI sell it was (its journaled trigger), never re-derived.
+        holdLateExit(agentId, position.positionId, { reservationId: attempt.reservationId, units: attempt.swap.grossInUnits,
+          ...(attempt.swap.exitTrigger === "model_exit" ? { trigger: "model_exit" as const } : {}) }, lateHoldReason(attempt), this.#now());
       } catch { /* Tried again on a later pass (the slow timer keeps them coming while the hold is owed). */ }
     }
   }
@@ -2144,7 +2261,7 @@ export class PrivateSubmissions {
     // Phase 1 audit M1: the blockhash-expiry relay close runs BEFORE the resend count and spacing, so an attempt whose resends are
     // exhausted still has its relay closed once its blockhash expired (before, it returned here first, its relay stayed open forever
     // and exits-only arming after a restart was refused for it). The close is a local fact; it releases nothing.
-    const rpc = this.#options.readRpc(agentId); if (!rpc) return;
+    const rpc = this.#options.readRpc(agentId, current.swap.direction); if (!rpc) return;
     let height: bigint;
     try { height = await rpc.getBlockHeight({ commitment: "confirmed" }, signal); } catch { return; }
     if (height >= BigInt(current.lastValidBlockHeight)) { this.#change(agentId, current, { relay: "closed", reason: "runner_blockhash_expired" }); return; }
@@ -2221,10 +2338,18 @@ export class PrivateSubmissions {
           this.#options.ledger.commit(agentId, attempt.reservationId, "s4:completed", now);
         } catch (error: unknown) {
           if (error instanceof PrivateSpendLedgerError && ["reservation_committed", "reservation_released", "reservation_missing"].includes(error.code)) {
+            // A2 T5 (T0 (8) item 2): a buy released on the runner's proof that Balchemy reports completed: its SOL is gone and no position
+            // follows, so the released reservation's amount is realized spend in the guardrail usage (once). A refusal (the tag cannot be
+            // computed now) writes nothing here either: the next status read retries before the dispute is recorded.
+            if (error.code === "reservation_released") {
+              try { this.#options.ledger.realizeUnpositioned?.(agentId, attempt.reservationId, now); } catch { return attempt; }
+            }
             return dispute(reasonText("runner:ledger", error.code));
           }
           return attempt;
         }
+        // A2 T5 (T0 (8) item 4): a completed buy with an observed copy never opens a position: its cost is realized spend.
+        if (observed !== null) { try { this.#options.ledger.realizeUnpositioned?.(agentId, attempt.reservationId, now); } catch { /* Counted as open. */ } }
       }
       const done = this.#change(agentId, attempt, { state: next, engineState: submission.state,
         reason: observed !== null ? PRIVATE_SUBMISSION_OBSERVED_COPY_REASON : null, ...copy });

@@ -28,6 +28,8 @@ export function readPrivateBrainTarget(directory: string, agentId: string): Priv
   } catch { throw new PrivateBrainTransportError("connection_unavailable"); }
 }
 
+/** L4: the client deadline of one `setup_interpret` request: the daemon aborts the interpret call after 60 seconds, plus a margin. */
+export const PRIVATE_BRAIN_INTERPRET_CLIENT_TIMEOUT_MS = 70_000;
 /** No implicit retries, transcript logging, environment imports or key storage. */
 export async function requestPrivateBrain(socketPath: string, input: PrivateBrainRequest): Promise<PrivateBrainResponse> {
   // Every field is primitive. Pin the validated operation before connecting;
@@ -50,8 +52,10 @@ export async function requestPrivateBrain(socketPath: string, input: PrivateBrai
       reject(new PrivateBrainTransportError(sent && request.action !== "chat_read" && request.action !== "model_status"
         ? "outcome_unknown" : "connection_unavailable", request.id));
     };
-    // A2a: a model change that carries the trading-wallet proof waits for the daemon's proof deadline.
-    const deadline = setTimeout(fail, Object.hasOwn(request, "walletPassphrase") ? SOCKET_PROOF_CLIENT_TIMEOUT_MS : 3_000);
+    // A2a: a model change that carries the trading-wallet proof waits for the daemon's proof deadline. L4: a setup interpret call waits for
+    // the daemon's own interpret deadline (one model call and its one corrective retry); every other request keeps 3 seconds.
+    const deadline = setTimeout(fail, Object.hasOwn(request, "walletPassphrase") ? SOCKET_PROOF_CLIENT_TIMEOUT_MS
+      : request.action === "setup_interpret" ? PRIVATE_BRAIN_INTERPRET_CLIENT_TIMEOUT_MS : 3_000);
     socket.once("close", () => { clearTimeout(deadline); fail(); });
     socket.on("error", fail);
     socket.on("connect", () => { sent = true; socket.end(encodeFrame(request)); });

@@ -14,9 +14,11 @@ export const PUBLIC_SOLANA_RPC_HOSTS = ["api.mainnet-beta.solana.com", "api.main
 
 /** `unauthorized` (HTTP 401/403: the provider refused the credential; a Balchemy grant is then refreshed) and `rate_limited`
  * (HTTP 429) are transport failures with their own code; `sources_disagree` is raised only by the dual-source reader
- * (private-solana-rpc-sources.ts) when two answering sources disagree. */
+ * (private-solana-rpc-sources.ts) when two answering sources disagree. `proof_unavailable` (A4c, D1 = a): the per-request headers
+ * (the gateway grant's proof of possession) could not be produced, so nothing was sent. */
 export type PrivateSolanaRpcErrorCode = "endpoint_invalid" | "transport_unavailable" | "timeout" | "cancelled"
-  | "response_too_large" | "invalid_response" | "rpc_error" | "request_invalid" | "unauthorized" | "rate_limited" | "sources_disagree";
+  | "response_too_large" | "invalid_response" | "rpc_error" | "request_invalid" | "unauthorized" | "rate_limited" | "sources_disagree"
+  | "proof_unavailable";
 export class PrivateSolanaRpcError extends Error {
   constructor(readonly code: PrivateSolanaRpcErrorCode) { super(`Local Solana RPC ${code}`); this.name = "PrivateSolanaRpcError"; }
 }
@@ -65,6 +67,11 @@ export interface PrivateSolanaRpcOptions {
   /** Provider credential headers of a Balchemy-provided source (`authorization: Bearer <jwt>` or the provider's token header).
    * Names are lowercase and never one this client owns; values are printable ASCII. Secret: never displayed or logged. */
   headers?: Readonly<Record<string, string>>;
+  /** A4c (PLAN-A4C §2.8, D1 = a): headers computed per request from the exact serialized body, after it is built and before the one
+   * fetch (a gateway grant's proof of possession; private-balchemy-gateway.ts). At most two lowercase names, none this client owns and
+   * none of `headers`. A throw or an invalid set fails the read as `proof_unavailable` without any network call. Secret: never
+   * displayed or logged. */
+  requestHeaders?: (body: string) => Readonly<Record<string, string>>;
   /** Test seam only; defaults to the global fetch. */
   fetchFn?: typeof fetch;
 }
@@ -81,6 +88,13 @@ function credentialHeaders(value: unknown): Readonly<Record<string, string>> {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name) || RESERVED_HEADERS.includes(name) || typeof text !== "string" || !/^[\x20-\x7e]{1,4096}$/.test(text)) fail("request_invalid");
   }
   return Object.freeze(Object.fromEntries(entries) as Record<string, string>);
+}
+/** The per-request header set: the same rules as the credential headers, and no name the credential headers already use. Undefined
+ * when invalid (never throws). */
+function requestHeaderSet(value: unknown, fixed: Readonly<Record<string, string>>): Readonly<Record<string, string>> | undefined {
+  let checked: Readonly<Record<string, string>>;
+  try { checked = credentialHeaders(value); } catch { return undefined; }
+  return Object.keys(checked).some((name) => Object.hasOwn(fixed, name)) ? undefined : checked;
 }
 function safeInteger(value: unknown): bigint {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) fail("invalid_response"); return BigInt(value);
@@ -109,12 +123,15 @@ function account(value: unknown, maxBytes: number): PrivateSolanaAccount | null 
   return Object.freeze({ owner: value.owner, lamports: safeInteger(value.lamports), executable: value.executable, data: base64Data(value.data, maxBytes) });
 }
 
+const EMPTY_HEADERS: Readonly<Record<string, string>> = Object.freeze({});
+
 export class PrivateSolanaRpc {
   readonly #endpoint: PrivateSolanaRpcEndpoint;
   readonly #timeoutMs: number;
   readonly #maxBytes: number;
   readonly #fetch: typeof fetch;
   readonly #headers: Readonly<Record<string, string>>;
+  readonly #requestHeaders: ((body: string) => Readonly<Record<string, string>>) | undefined;
   #id = 0;
 
   constructor(options: PrivateSolanaRpcOptions) {
@@ -122,9 +139,11 @@ export class PrivateSolanaRpc {
     this.#endpoint = parsePrivateSolanaRpcEndpoint(options.endpoint);
     const timeout = options.timeoutMs ?? PRIVATE_SOLANA_RPC_TIMEOUT_MS; const maxBytes = options.maxResponseBytes ?? PRIVATE_SOLANA_RPC_MAX_RESPONSE_BYTES;
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000 || !Number.isSafeInteger(maxBytes) || maxBytes < 1024
-      || maxBytes > 8 * 1024 * 1024 || (options.fetchFn !== undefined && typeof options.fetchFn !== "function")) fail("request_invalid");
+      || maxBytes > 8 * 1024 * 1024 || (options.fetchFn !== undefined && typeof options.fetchFn !== "function")
+      || (options.requestHeaders !== undefined && typeof options.requestHeaders !== "function")) fail("request_invalid");
     this.#timeoutMs = timeout; this.#maxBytes = maxBytes; this.#fetch = options.fetchFn ?? fetch;
     this.#headers = credentialHeaders(options.headers);
+    this.#requestHeaders = options.requestHeaders;
   }
   /** Display-safe identity of the endpoint. */
   get host(): string { return this.#endpoint.host; }
@@ -142,6 +161,17 @@ export class PrivateSolanaRpc {
     const result = await this.#call("getMultipleAccounts", [[...addresses], { encoding: "base64", commitment: commitment(options.commitment) }], signal);
     if (!isRecord(result) || !Array.isArray(result.value) || result.value.length !== addresses.length) fail("invalid_response");
     return result.value.map((value: unknown) => account(value, this.#maxBytes));
+  }
+  /** Data phase 0a (PLAN-VERI-FAZ0 §3.2): the same atomic read with the node's context slot (the slot its accounts describe). Read only
+   * for entry facts (private-token-facts.ts); getMultipleAccounts above is unchanged. */
+  async getMultipleAccountsWithContext(addresses: readonly string[], options: { commitment?: SolanaCommitment } = {}, signal?: AbortSignal): Promise<{
+    readonly contextSlot: bigint; readonly accounts: readonly (PrivateSolanaAccount | null)[];
+  }> {
+    if (!Array.isArray(addresses) || addresses.length < 1 || addresses.length > 100 || !addresses.every(isSolanaAddress)) fail("request_invalid");
+    const result = await this.#call("getMultipleAccounts", [[...addresses], { encoding: "base64", commitment: commitment(options.commitment) }], signal);
+    if (!isRecord(result) || !isRecord(result.context) || !Array.isArray(result.value) || result.value.length !== addresses.length) fail("invalid_response");
+    const contextSlot = safeInteger(result.context.slot);
+    return Object.freeze({ contextSlot, accounts: Object.freeze(result.value.map((value: unknown) => account(value, this.#maxBytes))) });
   }
   async getLatestBlockhash(options: { commitment?: SolanaCommitment } = {}, signal?: AbortSignal): Promise<{ blockhash: string; lastValidBlockHeight: bigint; contextSlot: bigint }> {
     const result = await this.#call("getLatestBlockhash", [{ commitment: commitment(options.commitment) }], signal);
@@ -273,7 +303,15 @@ export class PrivateSolanaRpc {
 
   async #call(method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
     if (signal?.aborted) fail("cancelled");
-    const id = ++this.#id; const controller = new AbortController(); let timedOut = false;
+    const id = ++this.#id;
+    // The exact bytes sent; the per-request headers (a proof over them) are computed before any timer or network call.
+    const requestBody = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    let perRequest: Readonly<Record<string, string>> | undefined = EMPTY_HEADERS;
+    if (this.#requestHeaders) {
+      try { perRequest = requestHeaderSet(this.#requestHeaders(requestBody), this.#headers); } catch { perRequest = undefined; }
+    }
+    if (!perRequest) fail("proof_unavailable");
+    const controller = new AbortController(); let timedOut = false;
     const abort = (): void => controller.abort();
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.#timeoutMs); timer.unref();
     signal?.addEventListener("abort", abort, { once: true });
@@ -282,8 +320,8 @@ export class PrivateSolanaRpc {
       try {
         const send = this.#fetch;
         response = await send(this.#endpoint.url, { method: "POST", redirect: "error", signal: controller.signal,
-          headers: { ...this.#headers, "content-type": "application/json", accept: "application/json", "cache-control": "no-store" },
-          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
+          headers: { ...this.#headers, ...perRequest, "content-type": "application/json", accept: "application/json", "cache-control": "no-store" },
+          body: requestBody });
       } catch { return fail(signal?.aborted ? "cancelled" : timedOut ? "timeout" : "transport_unavailable"); }
       if (response.status !== 200 || response.redirected || response.type === "opaqueredirect") {
         await response.body?.cancel().catch(() => undefined);

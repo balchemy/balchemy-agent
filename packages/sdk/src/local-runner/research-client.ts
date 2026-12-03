@@ -1,16 +1,19 @@
-import { createHash } from "node:crypto";
-import { HttpClient } from "../client/http-client";
 import { AgentSdkError } from "../errors/agent-sdk-error";
-import { readBoundedResponseText, redactSecretLikeText } from "../utils/redaction";
+import { redactSecretLikeText } from "../utils/redaction";
 import type { RunnerRuntimeTarget } from "./runtime-client";
+import { base64, cancelledFor, CLOCK_SKEW_MS, exactWith, invalidFor, matches, pinTarget, positive, proofHttpClient, proofNonceMessage,
+  sha256, signWithin, solanaAddress, targetPart, TARGET_KEYS, timestampWith, validateProofNonce, waitFor, type ExactFn } from "./runner-proof-transport";
 
 export type RunnerResearchTarget = RunnerRuntimeTarget;
 export type RunnerResearchChain = "solana" | "base";
 export type RunnerResearchSignal = "launches" | "trending" | "social" | "liquidity";
-/** Closed public-market requests. Private prompts, rules and URLs are not inputs. */
+/** Closed public-market requests. Private prompts, rules and URLs are not inputs.
+ * includeTokenFacts (candidate_report only) asks for structured token facts. Only `true` is canonical: `false` or an absent
+ * key is dropped from the digest and the wire, so flagless requests keep their digest and old backends never see the key.
+ * A present key must be a boolean; an explicit `undefined` is rejected like any other non-boolean. */
 export type RunnerResearchRequest =
   | { kind: "market_brief"; chain: RunnerResearchChain; limit: number; timeWindowMinutes: number; signals: readonly RunnerResearchSignal[] }
-  | { kind: "candidate_report"; chain: RunnerResearchChain; assetId: string; includeX: boolean; includeOnchain: boolean }
+  | { kind: "candidate_report"; chain: RunnerResearchChain; assetId: string; includeX: boolean; includeOnchain: boolean; includeTokenFacts?: boolean }
   | { kind: "risk_report"; chain: RunnerResearchChain; assetId: string };
 export type RunnerResearchExpectedTarget = RunnerResearchTarget & { epoch: number; request: RunnerResearchRequest };
 export interface RunnerResearchNonce {
@@ -44,67 +47,16 @@ const PATH = "/nest/local-agents/research";
 const PURPOSE = "balchemy.local-agent.research.query.v1";
 const REQUEST_PURPOSE = "balchemy.local-agent.research.request.v1";
 const MAX_PAYLOAD_BYTES = 256 * 1024;
-const MAX_ENVELOPE_BYTES = 4096;
-const CLOCK_SKEW_MS = 5000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const HEX = /^[0-9a-f]{64}$/;
-const TARGET_KEYS = ["frontendOrigin", "agentId", "bindingDigest", "runnerPublicKey", "instanceId"] as const;
-const NONCE_KEYS = ["version", "purpose", "audience", "nonceId", "agentId", "bindingDigest", "runnerPublicKey",
-  "instanceId", "epoch", "requestDigest", "nonce", "issuedAt", "expiresAt"] as const;
 const SIGNALS = ["launches", "trending", "social", "liquidity"] as const;
 const FAILURE_STATUSES = ["tool_not_found", "policy_denied", "scope_denied", "quota_blocked", "concurrency_rejected", "timeout", "tool_error", "internal_error"] as const;
 const LAYERS = ["transport", "http_ingress", "mcp_ingress", "mcp_scope", "research_budget", "provider", "policy", "unknown"] as const;
 
-function invalid(): never {
-  throw new AgentSdkError({ code: "invalid_response", message: "Invalid local-agent research protocol", details: { retryable: false } });
-}
-function cancelled(): AgentSdkError {
-  return new AgentSdkError({ code: "network_error", message: "Local-agent research deadline or cancellation reached",
-    details: { layer: "transport", code: "CLIENT_CANCELLED", retryable: false } });
-}
-function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): asserts value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
-  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) invalid();
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (!required.every((key) => Object.hasOwn(descriptors, key))
-    || Reflect.ownKeys(value).some((key) => typeof key !== "string" || (!required.includes(key) && !optional.includes(key)))
-    || Object.values(descriptors).some((descriptor) => !("value" in descriptor) || !descriptor.enumerable)) invalid();
-}
-function matches(value: unknown, pattern: RegExp): value is string { return typeof value === "string" && pattern.test(value); }
-function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
-function base64(value: unknown, length: number): value is string {
-  if (typeof value !== "string" || value.length > 128) return false;
-  const bytes = Buffer.from(value, "base64"); return bytes.length === length && bytes.toString("base64") === value;
-}
-function timestamp(value: unknown): number {
-  if (typeof value !== "string" || value.length !== 24) invalid();
-  const time = Date.parse(value); if (!Number.isFinite(time) || new Date(time).toISOString() !== value) invalid(); return time;
-}
-function target(value: unknown): RunnerResearchTarget {
-  exact(value, TARGET_KEYS);
-  if (typeof value.frontendOrigin !== "string" || !matches(value.agentId, UUID) || !matches(value.instanceId, UUID)
-    || !matches(value.bindingDigest, HEX) || !base64(value.runnerPublicKey, 32)) invalid();
-  try {
-    const url = new URL(value.frontendOrigin);
-    if (url.origin !== value.frontendOrigin || url.username || url.password
-      || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) invalid();
-  } catch { invalid(); }
-  return Object.freeze({ ...value }) as unknown as RunnerResearchTarget;
-}
-function targetPart(value: RunnerResearchTarget): RunnerResearchTarget {
-  return Object.fromEntries(TARGET_KEYS.map((key) => [key, value[key]])) as unknown as RunnerResearchTarget;
-}
-function solanaAsset(value: string): boolean {
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value)) return false;
-  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-  let integer = 0n;
-  for (const character of value) integer = integer * 58n + BigInt(alphabet.indexOf(character));
-  let bytes = 0; for (let remaining = integer; remaining > 0n; remaining >>= 8n) bytes++;
-  // Leading '1' characters encode zero bytes; no alternative alphabet/encoding exists.
-  return bytes + (value.match(/^1*/)?.[0].length ?? 0) === 32;
-}
+const invalid: () => never = invalidFor("research");
+const cancelled = cancelledFor("research");
+const exact: ExactFn = exactWith(invalid);
+const timestamp = timestampWith(invalid);
 function request(value: unknown): RunnerResearchRequest {
-  exact(value, ["kind"], ["chain", "limit", "timeWindowMinutes", "signals", "assetId", "includeX", "includeOnchain"]);
+  exact(value, ["kind"], ["chain", "limit", "timeWindowMinutes", "signals", "assetId", "includeX", "includeOnchain", "includeTokenFacts"]);
   if (value.chain !== "solana" && value.chain !== "base") invalid();
   const chain = value.chain;
   if (value.kind === "market_brief") {
@@ -123,34 +75,30 @@ function request(value: unknown): RunnerResearchRequest {
     return Object.freeze({ kind: "market_brief", chain, limit: value.limit, timeWindowMinutes: value.timeWindowMinutes, signals: Object.freeze(signals) });
   }
   if (value.kind !== "candidate_report" && value.kind !== "risk_report") invalid();
-  exact(value, ["kind", "chain", "assetId", ...(value.kind === "candidate_report" ? ["includeX", "includeOnchain"] : [])]);
-  if (typeof value.assetId !== "string" || (chain === "base" ? !/^0x[0-9a-f]{40}$/.test(value.assetId) : !solanaAsset(value.assetId))) invalid();
+  const candidate = value.kind === "candidate_report";
+  exact(value, ["kind", "chain", "assetId", ...(candidate ? ["includeX", "includeOnchain"] : [])], candidate ? ["includeTokenFacts"] : []);
+  if (typeof value.assetId !== "string" || (chain === "base" ? !/^0x[0-9a-f]{40}$/.test(value.assetId) : !solanaAddress(value.assetId))) invalid();
   if (value.kind === "risk_report") return Object.freeze({ kind: "risk_report", chain, assetId: value.assetId });
-  if (typeof value.includeX !== "boolean" || typeof value.includeOnchain !== "boolean") invalid();
-  return Object.freeze({ kind: "candidate_report", chain, assetId: value.assetId, includeX: value.includeX, includeOnchain: value.includeOnchain });
+  if (typeof value.includeX !== "boolean" || typeof value.includeOnchain !== "boolean"
+    || (Object.hasOwn(value, "includeTokenFacts") && typeof value.includeTokenFacts !== "boolean")) invalid();
+  // Key order is canonical (digest bytes): kind, chain, assetId, includeX, includeOnchain, includeTokenFacts.
+  return Object.freeze({ kind: "candidate_report", chain, assetId: value.assetId, includeX: value.includeX, includeOnchain: value.includeOnchain,
+    ...(value.includeTokenFacts === true ? { includeTokenFacts: true } : {}) });
 }
 export function runnerResearchRequestDigest(value: RunnerResearchRequest): string {
-  return createHash("sha256").update(JSON.stringify([REQUEST_PURPOSE, request(value)]), "utf8").digest("hex");
+  return sha256([REQUEST_PURPOSE, request(value)]);
 }
 function expected(value: RunnerResearchExpectedTarget): RunnerResearchExpectedTarget {
   exact(value, [...TARGET_KEYS, "epoch", "request"]);
   if (!positive(value.epoch)) invalid();
-  return Object.freeze({ ...target(targetPart(value)), epoch: value.epoch, request: request(value.request) });
+  return Object.freeze({ ...pinTarget(targetPart(value), invalid), epoch: value.epoch, request: request(value.request) });
 }
 export function validateRunnerResearchNonce(value: unknown, expectedTarget: RunnerResearchExpectedTarget, now = Date.now()): RunnerResearchNonce {
-  const pinned = expected(expectedTarget); exact(value, NONCE_KEYS);
-  if (!Number.isFinite(now) || value.version !== 1 || value.purpose !== PURPOSE
-    || value.audience !== `${pinned.frontendOrigin}/api${PATH}/query` || !matches(value.nonceId, UUID)
-    || value.agentId !== pinned.agentId || value.bindingDigest !== pinned.bindingDigest || value.runnerPublicKey !== pinned.runnerPublicKey
-    || value.instanceId !== pinned.instanceId || value.epoch !== pinned.epoch
-    || value.requestDigest !== runnerResearchRequestDigest(pinned.request) || !matches(value.nonce, HEX)) invalid();
-  const issued = timestamp(value.issuedAt), expires = timestamp(value.expiresAt);
-  if (issued > now + CLOCK_SKEW_MS || expires <= now || expires - issued !== 15_000) invalid();
-  return Object.freeze({ ...value }) as unknown as RunnerResearchNonce;
+  const pinned = expected(expectedTarget);
+  return validateProofNonce(value, pinned, PURPOSE, "research/query", runnerResearchRequestDigest(pinned.request), now, invalid);
 }
 export function runnerResearchNonceMessage(value: RunnerResearchNonce, expectedTarget: RunnerResearchExpectedTarget, now = Date.now()): string {
-  const checked = validateRunnerResearchNonce(value, expectedTarget, now);
-  return JSON.stringify(NONCE_KEYS.map((key) => checked[key]));
+  return proofNonceMessage(validateRunnerResearchNonce(value, expectedTarget, now));
 }
 function failureDetails(value: unknown): RunnerResearchFailureDetails {
   exact(value, [], ["layer", "source", "retryable", "retryAfterSeconds", "degraded", "dataAvailable"]);
@@ -185,40 +133,6 @@ export function validateRunnerResearchResponse(value: unknown, expectedTarget: R
   if (Buffer.byteLength(JSON.stringify(response), "utf8") > MAX_PAYLOAD_BYTES) invalid();
   return response;
 }
-function waitFor<T>(operation: () => T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(cancelled());
-  return new Promise((resolve, reject) => {
-    const abort = () => { signal.removeEventListener("abort", abort); reject(cancelled()); };
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve().then(() => { if (signal.aborted) throw cancelled(); return operation(); }).then(
-      (value) => { signal.removeEventListener("abort", abort); if (signal.aborted) reject(cancelled()); else resolve(value); },
-      (error: unknown) => { signal.removeEventListener("abort", abort); reject(error); },
-    );
-  });
-}
-async function canonicalResponse(response: Response, signal: AbortSignal, path: string): Promise<Response> {
-  const text = await waitFor(() => readBoundedResponseText(response, MAX_PAYLOAD_BYTES + MAX_ENVELOPE_BYTES, signal), signal);
-  if (response.ok) {
-    let decoded: unknown; try { decoded = JSON.parse(text) as unknown; } catch { return invalid(); }
-    // HttpClient owns canonical failure mapping and its sanitized metadata.
-    if (decoded && typeof decoded === "object" && !Array.isArray(decoded)
-      && (decoded as Record<string, unknown>).success === false) {
-      return new Response(text, { status: response.status, headers: response.headers });
-    }
-    exact(decoded, ["success", "data", "meta"], ["message"]);
-    if (decoded.success !== true || (decoded.message !== undefined && (typeof decoded.message !== "string" || decoded.message.length > MAX_ENVELOPE_BYTES))) invalid();
-    exact(decoded.meta, ["timestamp", "compatMode"], ["requestId", "correlationId", "path", "method"]);
-    timestamp(decoded.meta.timestamp); if (decoded.meta.compatMode !== "canonical") invalid();
-    for (const key of ["requestId", "correlationId", "path", "method"] as const) {
-      const part = decoded.meta[key]; if (part !== undefined && (typeof part !== "string" || part.length > (key === "path" ? 512 : key === "method" ? 16 : 256))) invalid();
-    }
-    if ((decoded.meta.path !== undefined && decoded.meta.path !== path)
-      || (decoded.meta.method !== undefined && decoded.meta.method !== "POST")) invalid();
-    if (Buffer.byteLength(JSON.stringify(decoded.data), "utf8") > MAX_PAYLOAD_BYTES
-      || Buffer.byteLength(JSON.stringify({ ...decoded, data: null }), "utf8") > MAX_ENVELOPE_BYTES) invalid();
-  }
-  return new Response(text, { status: response.status, headers: response.headers });
-}
 export class RunnerResearchClient {
   private readonly pinned: RunnerResearchTarget;
   private readonly signer: RunnerResearchSigner;
@@ -226,7 +140,7 @@ export class RunnerResearchClient {
   private readonly transport: typeof fetch;
   constructor(config: RunnerResearchClientConfig) {
     exact(config, [...TARGET_KEYS, "apiBaseUrl", "signer"], ["timeoutMs", "fetchFn"]);
-    this.pinned = target(targetPart(config));
+    this.pinned = pinTarget(targetPart(config), invalid);
     if (config.apiBaseUrl !== `${this.pinned.frontendOrigin}/api` || typeof config.signer !== "function"
       || (config.fetchFn !== undefined && typeof config.fetchFn !== "function")
       || (config.timeoutMs !== undefined && (!positive(config.timeoutMs) || config.timeoutMs > 30_000))) invalid();
@@ -239,35 +153,16 @@ export class RunnerResearchClient {
     const scope = new AbortController(); const forward = () => scope.abort();
     callerSignal?.addEventListener("abort", forward, { once: true }); if (callerSignal?.aborted) scope.abort();
     const deadline = setTimeout(forward, this.timeoutMs);
-    const http = new HttpClient({ baseUrl: `${this.pinned.frontendOrigin}/api`, timeoutMs: this.timeoutMs, retry: { maxAttempts: 1 },
-      fetchFn: async (url, init) => {
-        const abort = new AbortController(); const relay = () => abort.abort();
-        const sources = [scope.signal, init?.signal].filter((item): item is AbortSignal => Boolean(item));
-        for (const signal of sources) { signal.addEventListener("abort", relay, { once: true }); if (signal.aborted) abort.abort(); }
-        try {
-          const response = await waitFor(() => Promise.resolve(this.transport(url, { ...init, signal: abort.signal, credentials: "omit", redirect: "error",
-            headers: { ...init?.headers, "Cache-Control": "no-store" } })).then((received) => {
-            if (abort.signal.aborted) { void received.body?.cancel().catch(() => undefined); throw cancelled(); } return received;
-          }), abort.signal);
-          return await canonicalResponse(response, abort.signal, new URL(String(url)).pathname);
-        } finally { for (const signal of sources) signal.removeEventListener("abort", relay); }
-      },
-    });
+    const http = proofHttpClient(this.pinned.frontendOrigin, this.timeoutMs, this.transport, scope.signal, MAX_PAYLOAD_BYTES, invalid, cancelled);
     try {
       const data = await waitFor(() => http.post<unknown>(`${PATH}/nonce`, { agentId: operation.agentId, bindingDigest: operation.bindingDigest,
         instanceId: operation.instanceId, epoch: operation.epoch, requestDigest: runnerResearchRequestDigest(operation.request) },
-      { kind: "side_effecting", operation: "local-agent:research-nonce" }), scope.signal);
+      { kind: "side_effecting", operation: "local-agent:research-nonce" }), scope.signal, cancelled);
       const nonce = validateRunnerResearchNonce(data, operation);
-      const signing = new AbortController(); const abortSigning = () => signing.abort();
-      scope.signal.addEventListener("abort", abortSigning, { once: true }); if (scope.signal.aborted) signing.abort();
-      const expires = setTimeout(abortSigning, Math.max(1, timestamp(nonce.expiresAt) - Date.now()));
-      let signature: string;
-      try { signature = await waitFor(() => this.signer(nonce, operation), signing.signal); }
-      catch { if (scope.signal.aborted) throw cancelled(); return invalid(); }
-      finally { clearTimeout(expires); scope.signal.removeEventListener("abort", abortSigning); }
+      const signature = await signWithin(() => this.signer(nonce, operation), nonce.expiresAt, scope.signal, invalid, cancelled);
       validateRunnerResearchNonce(nonce, operation); if (!base64(signature, 64)) invalid();
       const response = await waitFor(() => http.post<unknown>(`${PATH}/query`, { nonceId: nonce.nonceId, signature,
-        epoch: operation.epoch, request: operation.request }, { kind: "side_effecting", operation: "local-agent:research-query" }), scope.signal);
+        epoch: operation.epoch, request: operation.request }, { kind: "side_effecting", operation: "local-agent:research-query" }), scope.signal, cancelled);
       return validateRunnerResearchResponse(response, operation);
     } catch (error: unknown) {
       if (scope.signal.aborted) throw cancelled();

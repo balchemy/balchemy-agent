@@ -15,13 +15,16 @@
  *    per-wallet rate guard across signal intents and adds, Balchemy's armed mirror; then the typed rules (never-buy mints, per-token
  *    buys, trades per day) and a daily cap that is an amount.
  * 3. Fresh research evidence of the mint (network read only), then the signal buy's entry rules on that evidence: the never-buy list with
- *    the reports' symbol (two different reported symbols, or a creator list, are unknown: no add), the typed entry filters (the reports'
- *    market numbers and, when a rule needs them, top-holder shares from the entry RPC) and the legacy chain / risk-verdict conditions
+ *    the reports' symbol (two different reported symbols are unknown: no add) and the pump.fun curve creator read on chain (data phase 0a;
+ *    any other token, or a creator not confirmed, is unknown: no add; data phase 0c: a report's launch signer first, the curve creator its
+ *    cross-check, and the reports' holder count and launch or pair age), the typed entry filters (the reports' market numbers and, when a
+ *    rule needs them, top-holder shares and the token's transfer tax from the entry RPC) and the legacy chain / risk-verdict conditions
  *    (private-outer-decision.ts; entry signal checks belong to a signal and do not apply to an add). Unknown or failing: no add, the mint
  *    backs off (growing) with the reason in the worker status. Then re-checks, and the add is written `running` with a fresh reservationId
  *    BEFORE any reservation or network call that could spend; built (private-dca-build.ts) and submitted through PrivateSubmissions.submit
- *    with an expiry that refuses the signature once an exit of the mint started, the parent lot is no longer open, the campaign ended or
- *    the evidence went stale (withhold an unsent add on exit). Never rebuilt: a released add is retried only as a NEW add with fresh
+ *    with an expiry that refuses the signature once an exit of the mint started, the parent lot is no longer open, the campaign ended,
+ *    the evidence went stale (withhold an unsent add on exit) or (phase 0b audit F1) the bonding curve, read again after the build, no
+ *    longer passes or is unknown. Never rebuilt: a released add is retried only as a NEW add with fresh
  *    evidence and a new reservationId, after its predecessor is settled.
  * Server refusals: dca_spacing, dca_position_pending and local_swap_busy wait a short back-off; dca_parent_mismatch,
  * dca_daily_cap_required and dca_record_headroom hold the mint until its parent lot or the rule head changes; dca_position_empty holds it
@@ -31,7 +34,7 @@ import { performance } from "node:perf_hooks";
 import { BehaviorRuleEngine, isTypedEntryCondition, type BehaviorRules } from "@balchemyai/agent-rules";
 import type { PrivateExecutionBuildOutcome } from "./private-execution-build.js";
 import type { PrivateExecutionGatePlan } from "./private-execution-gate.js";
-import type { PrivateExecutionDcaStep, PrivateExecutionSharedGates } from "./private-execution-intents.js";
+import { PRIVATE_SIGN_CURVE_UNKNOWN, type PrivateExecutionDcaStep, type PrivateExecutionSharedGates, type PrivateExecutionWorkerCounters } from "./private-execution-intents.js";
 import type { PrivateExitSnapshot } from "./private-exit-triggers.js";
 import { privateUnmanagedMints, type PrivatePosition, type PrivatePositionManagedFrom } from "./private-positions.js";
 import type { PrivateSpendLedger } from "./private-spend-ledger.js";
@@ -39,14 +42,19 @@ import type { PrivateSubmissionOutcome, PrivateValidatedExecution } from "./priv
 import type { PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import type { TradingWalletStatus } from "./private-trading-keystore-protocol.js";
 import type { RunnerAgentState } from "./protocol.js";
-import { privateAvoidRefusal, privateDailyTradeCount, privateEntryFacts, privateEntryRuleRefusal, privateTokenBuyCount, privateTopHolderCounts,
-  privateTypedEntryOutcome, privateWithEntryFacts, type PrivateMaxPositions } from "./private-typed-rules.js";
+import { privateAvoidRefusal, privateDailyTradeCount, privateEntryCurveRefusal, privateEntryCurveStale, privateEntryFacts,
+  privateEntryRuleRefusal, privateResearchEntryCreator, privateResearchHolderCountWanted, privateResearchTokenFactsWanted, privateTokenBuyCount, privateTopHolderCounts,
+  privateTypedEntryOutcome, privateUntypedEntryRules, privateWithEntryFacts, privateWithFreshCurve, type PrivateMaxPositions } from "./private-typed-rules.js";
 import type { PrivateHolderShares } from "./private-holder-share.js";
+import { PRIVATE_CURVE_FACT_NEEDS, privateBoundedRead, privateTokenFactNeeds, privateTokenFactsNeeded } from "./private-token-facts-read.js";
+import type { PrivateEntryFactRecord, PrivateTokenFactNeeds, PrivateTokenFacts } from "./private-token-facts.js";
 import { privateDcaDecision, privateDcaPlanDigest, PRIVATE_DCA_VALUATION_MAX_AGE_MS, type PrivateDcaCampaignView, type PrivateDcaEvidence,
   type PrivateDcaEvidenceResult, type PrivateDcaReportFacts } from "./private-dca.js";
 import { privateDcaAddUnsettled, type PrivateDcaAdd, type PrivateDcaAddChange, type PrivateDcaCampaign,
   type PrivateDcaStore } from "./private-dca-store.js";
 import type { PrivateDcaBuildInput } from "./private-dca-build.js";
+import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
+import { privateEffectiveDcaRules, type PrivateGuardrailsEntryState } from "./private-effective-plan.js";
 
 export const PRIVATE_DCA_POLL_MS = 15_000;
 /** Back-off of a mint after a transient refusal (spacing, a pending engine record, a busy swap lock, missing evidence). */
@@ -90,16 +98,32 @@ export interface PrivateDcaWorkerOptions {
   readValuation(agentId: string, positionId: string): PrivateDcaValuation | undefined;
   /** True while a triggered sell of the mint waits for the wallet (the exit worker's deferred sell): no add of the mint may go first. */
   readExitWanted?(agentId: string, mint: string): boolean;
-  /** Fresh usable research of the mint (the working set, refreshed with one research query when stale); a throw is unavailable. */
-  readEvidence(agentId: string, mint: string, signal: AbortSignal): Promise<PrivateDcaEvidenceResult>;
+  /** Fresh usable research of the mint (the working set, refreshed with one research query when stale); a throw is unavailable.
+   * `options.tokenFacts` (data phase 0c, privateResearchTokenFactsWanted of the add's rules): the rules need the report's token facts, so
+   * a fresh report without them is refreshed with a flagged query (only while the runner sends the flag at all); `options.holderCount`
+   * (audit finding 3): a holder_count rule, so a holder count that is unknown or within 60 s of its TTL is refreshed once too. */
+  readEvidence(agentId: string, mint: string, signal: AbortSignal, options?: { tokenFacts: boolean; holderCount?: boolean }): Promise<PrivateDcaEvidenceResult>;
   /** Top-N holder shares of the mint (readPrivateHolderShares over the entry RPC), read only when a typed rule needs them. Absent or
    * failing: every such fact is unknown, so a top-holder filter holds the add. */
   readHolderShares?(agentId: string, mint: string, counts: readonly number[], signal: AbortSignal): Promise<PrivateHolderShares>;
+  /** Data phase 0a: the mint's token facts (readPrivateTokenFacts over the entry fact reader), read once per add check and only when a
+   * tax filter or a creator list needs them; `nowMs` is the worker's clock (the facts' age is counted from it). Absent or failing: every
+   * such fact is unknown, so the filter or the creator list holds the add. With a bonding curve filter (phase 0b audit F1/F3) the curve
+   * alone is also read once after the build, just before the signature, and once before a build check whose record went stale. */
+  readTokenFacts?(agentId: string, mint: string, needs: PrivateTokenFactNeeds, nowMs: number, signal: AbortSignal): Promise<PrivateTokenFacts>;
   build(agentId: string, input: PrivateDcaBuildInput, signal: AbortSignal): Promise<PrivateExecutionBuildOutcome>;
   submit(agentId: string, built: PrivateValidatedExecution, signal: AbortSignal, expiry: () => string | null): Promise<PrivateSubmissionOutcome>;
   now?(): number; monotonicNow?(): number; pollMs?: number;
+  /** A2 T6 (plan sections 2.4, 2.6): the agent's guardrails as an entry applies them (the daemon's one reader). `guardrails`: the add's
+   * amount is the effective one (min of the rule's amount and the effective maxTrade), the per-trade and daily inputs and the daily-cap
+   * requirement come from the guardrails, and the legacy caps are not used; `refused` (or a throw) holds the add with that code. Absent or
+   * `legacy`: the legacy caps, as before. The rule head's exit (`readRules`) is already the effective one under the guardrails. */
+  readGuardrails?(agentId: string): PrivateGuardrailsEntryState;
 }
 export interface PrivateDcaWorkerStatus { reason: string | null; holds: ReadonlyArray<{ mint: string; reason: string }> }
+/** A4c T8 (PLAN-A4C §7, D5 measurement): display-safe counts since the worker started (no mint, address or agent). `signCurveUnknown`:
+ * built adds refused just before the signature because the sign-time curve read gave no usable curve. In memory only. */
+export type PrivateDcaWorkerCounters = PrivateExecutionWorkerCounters;
 interface Hold { reason: string; key: string; untilMs: number }
 interface Candidate { mint: string; parent: PrivatePosition; amountLamports: bigint; trigger: "interval" | "dip"; campaign: PrivateDcaCampaign }
 
@@ -110,6 +134,7 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
   readonly #reasons = new Map<string, string | null>();
   /** Consecutive refused adds per agent and mint (with the parent and rule head they were refused under); reset by a signed add. */
   readonly #refusals = new Map<string, { key: string; count: number }>();
+  #signCurveUnknown = 0;
   constructor(options: PrivateDcaWorkerOptions) { this.#options = options; }
   get pollMs(): number { return this.#options.pollMs ?? PRIVATE_DCA_POLL_MS; }
   #now(): number { return (this.#options.now ?? Date.now)(); }
@@ -118,6 +143,8 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
     return { reason: this.#reasons.get(agentId) ?? null, holds: [...(this.#holds.get(agentId) ?? new Map<string, Hold>())]
       .filter(([, hold]) => this.#monotonic() < hold.untilMs).map(([mint, hold]) => ({ mint, reason: hold.reason })) };
   }
+  /** A4c T8: the display-safe refusal counts (a frozen copy). */
+  counters(): PrivateDcaWorkerCounters { return Object.freeze({ signCurveUnknown: this.#signCurveUnknown }); }
   #note(agentId: string, reason: string | null): void { this.#reasons.set(agentId, reason === null ? null : code(reason)); }
 
   /** Resolves interrupted `running` adds from the journal only (never rebuilt). True once none is left. */
@@ -234,12 +261,16 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
     if (!runtime || runtime.mode !== "live_armed" || !runtime.armed || runtime.lifecycle !== "idle" || runtime.entries !== "enabled") {
       this.#note(agentId, "runtime_disallowed"); return;
     }
-    const candidate = this.#candidate(agentId, rules, runtime);
+    let guardrails: PrivateGuardrailsEntryState = { mode: "legacy" };
+    if (o.readGuardrails) { try { guardrails = o.readGuardrails(agentId); } catch { this.#note(agentId, "state_unavailable"); return; } }
+    if (guardrails.mode === "refused") { this.#note(agentId, guardrails.code); return; }
+    const guardrailLimits = guardrails.mode === "guardrails" ? guardrails.guardrails.limits : null;
+    const candidate = this.#candidate(agentId, rules, runtime, guardrailLimits);
     if (typeof candidate === "string") { this.#note(agentId, candidate); return; }
     const gatePlan: PrivateExecutionGatePlan = { runtimeVersion: runtime.version, ruleRevisionId: rules.revisionId, risks: rules.risks,
       exit: { stopLossBps: rules.exit.stopLossBps } };
     const now = this.#now();
-    const buy = { mint: candidate.mint, maxPositions: rules.maxPositions };
+    const buy = { mint: candidate.mint, maxPositions: rules.maxPositions, amountLamports: candidate.amountLamports };
     const entry = gates.entry(gatePlan, buy, now);
     if (entry) { this.#note(agentId, entry); return; }
     const wallet = o.readWallet(agentId);
@@ -247,25 +278,48 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
     const start = gates.start(wallet.address, now);
     if (start) { this.#note(agentId, start); return; }
     if (!gates.armedSynced()) { this.#note(agentId, "arm_unconfirmed"); return; }
-    const limits = o.ledger.status(agentId, now).limits;
-    if (limits.daily.kind !== "lamports") { this.#note(agentId, "dca_daily_cap_required"); return; }
+    // A2 T6: under the guardrails the server's signed daily requirement reads the SIGNED guardrails daily (a local tightening is no signed
+    // amount; the legacy caps are not used).
+    const daily = guardrails.mode === "guardrails" ? guardrails.guardrails.signedDaily : o.ledger.status(agentId, now).limits.daily;
+    if (daily.kind !== "lamports") { this.#note(agentId, "dca_daily_cap_required"); return; }
     const key = `${candidate.parent.entry.buildDigest}:${rules.revisionId}`;
-    const evidence = await o.readEvidence(agentId, candidate.mint, signal).catch((): PrivateDcaEvidenceResult => ({ ok: false, reason: "evidence_missing" }));
+    const evidence = await (privateResearchTokenFactsWanted(rules.rules, undefined)
+      ? o.readEvidence(agentId, candidate.mint, signal, { tokenFacts: true, ...(privateResearchHolderCountWanted(rules.rules) ? { holderCount: true } : {}) })
+      : o.readEvidence(agentId, candidate.mint, signal))
+      .catch((): PrivateDcaEvidenceResult => ({ ok: false, reason: "evidence_missing" }));
     if (signal.aborted) return;
     if (!evidence.ok) { this.#hold(agentId, candidate.mint, evidence.reason, key, PRIVATE_DCA_RETRY_MS); this.#note(agentId, evidence.reason); return; }
-    const refused = await this.#entryRules(agentId, rules.rules, candidate.mint, evidence.reports, signal);
+    const entryRules = await this.#entryRules(agentId, rules.rules, candidate.mint, evidence.reports, signal);
     if (signal.aborted) return;
+    const refused = entryRules.refused;
     if (refused) { this.#hold(agentId, candidate.mint, refused, key, this.#backoff(agentId, candidate.mint, key)); this.#note(agentId, refused); return; }
-    await this.#run(agentId, candidate, rules, runtime, wallet.address, evidence.evidence, gates, gatePlan, signal);
+    await this.#run(agentId, candidate, rules, runtime, wallet.address, evidence.evidence, gates, gatePlan, signal, entryRules.records);
   }
-  /** The signal buy's entry rules on the add's fresh evidence (see step 3 of the module comment); null passes. Never throws except on
-   * cancellation. */
-  async #entryRules(agentId: string, rules: BehaviorRules, mint: string, reports: readonly PrivateDcaReportFacts[], signal: AbortSignal): Promise<string | null> {
+  /** The signal buy's entry rules on the add's fresh evidence (see step 3 of the module comment); `refused` null passes. `records` are
+   * the token facts read for it (the build's curve re-check reuses them). Never throws except on cancellation. */
+  async #entryRules(agentId: string, rules: BehaviorRules, mint: string, reports: readonly PrivateDcaReportFacts[], signal: AbortSignal):
+    Promise<{ refused: string | null; records: readonly PrivateEntryFactRecord[] }> {
+    let records: readonly PrivateEntryFactRecord[] = [];
+    const refused = await this.#entryRefusal(agentId, rules, mint, reports, signal, (read) => { records = read; });
+    return { refused, records };
+  }
+  async #entryRefusal(agentId: string, rules: BehaviorRules, mint: string, reports: readonly PrivateDcaReportFacts[], signal: AbortSignal,
+    keep: (records: readonly PrivateEntryFactRecord[]) => void): Promise<string | null> {
     if (reports.length === 0) return "entry_facts_missing";
     const symbols = new Set(reports.map((item) => item.symbol));
     const symbol = symbols.size === 1 ? [...symbols][0] ?? null : null;
-    // No creator fact exists yet: a creator list holds every add, like every signal buy; the reason names the missing fact.
-    const avoid = privateAvoidRefusal(rules, { mint, symbol, creator: null });
+    // Data phase 0a: one read of the token facts a tax filter or a creator list needs (the signal buy's read). The creator counts only
+    // as privateEntryCreator accepts it (a pump.fun curve naming a wallet, fresh); otherwise a creator list holds, the reason names it.
+    const needs = privateTokenFactNeeds(rules);
+    let tokenFacts: PrivateTokenFacts = { records: [] };
+    if (privateTokenFactsNeeded(needs) && this.#options.readTokenFacts) {
+      try { tokenFacts = await this.#options.readTokenFacts(agentId, mint, needs, this.#now(), signal); } catch { tokenFacts = { records: [] }; }
+    }
+    keep(tokenFacts.records);
+    const nowMs = this.#now();
+    // Data phase 0c: the reports' launch signer is the primary creator, the curve creator its cross-check (privateResearchEntryCreator).
+    const research = reports.map((item) => item.tokenFacts);
+    const avoid = privateAvoidRefusal(rules, { mint, symbol, creator: privateResearchEntryCreator(research, tokenFacts.creator, nowMs) });
     if (avoid) return avoid;
     if (rules.entry.conditions.some((condition) => !isTypedEntryCondition(condition) && !["chain", "risk_verdict", "risk.verdict"].includes(condition.field))) {
       return "entry_facts_missing";
@@ -275,16 +329,20 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
     if (counts.length && this.#options.readHolderShares) {
       try { holders = await this.#options.readHolderShares(agentId, mint, counts, signal); } catch { holders = {}; }
     }
-    const facts = privateEntryFacts(rules, reports.map((item) => item.market), holders);
+    // An add has no launchpad signal: its token age and holder count come only from the reports' token facts (data phase 0c), which
+    // exist only when the request asked for them; otherwise they stay unknown (PLAN-VERI-FAZ0 §3.4 limit).
+    const facts = privateEntryFacts(rules, reports.map((item) => item.market), holders, { nowMs, records: tokenFacts.records, research });
     const typed = privateTypedEntryOutcome(rules, facts);
     if (typed === "unknown") return "entry_facts_missing";
     if (typed === "fail") return "entry_rule_failed";
-    const legacy: BehaviorRules = { ...rules, entry: { ...rules.entry, signals: { minRequired: 0, checks: [] } } };
+    // P16: only the untyped conditions are checked again (the typed ones were decided above, ranges included).
+    const untyped = privateUntypedEntryRules(rules);
+    const legacy: BehaviorRules = { ...untyped, entry: { ...untyped.entry, signals: { minRequired: 0, checks: [] } } };
     if (reports.some((item) => !engine.preCheckEntryRules(legacy, [privateWithEntryFacts({ chain: "solana", risk_verdict: item.verdict, "risk.verdict": item.verdict },
       facts)]).allowed)) return "entry_rule_failed";
     return null;
   }
-  #candidate(agentId: string, rules: PrivateDcaRules, runtime: RunnerAgentState): Candidate | string {
+  #candidate(agentId: string, rules: PrivateDcaRules, runtime: RunnerAgentState, guardrails: RunnerGuardrailsLimits | null): Candidate | string {
     const o = this.#options; const dca = rules.rules.dca!;
     const positions = o.readPositions(agentId);
     const unmanaged = privateUnmanagedMints(o.readManagedFrom(agentId));
@@ -317,11 +375,20 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
         .filter((item) => now - item.observedAtMs <= PRIVATE_DCA_VALUATION_MAX_AGE_MS && now >= item.observedAtMs).sort((a, b) => b.observedAtMs - a.observedAtMs);
       const valuation = valuations[0];
       const spend = o.ledger.status(agentId, now);
-      const perTrade = spend.limits.perTrade.kind === "lamports" ? BigInt(spend.limits.perTrade.lamports) : null;
-      const daily = spend.remaining.kind === "lamports" ? BigInt(spend.remaining.lamports) : null;
-      if (spend.limits.perTrade.kind === "unset" || spend.remaining.kind === "unset") return "limits_missing";
-      // The never-buy symbol and creator lists need the evidence; they are checked on it (#entryRules), never skipped.
-      const scan = mintOnlyAvoid(rules.rules);
+      let perTrade: bigint | null; let daily: bigint | null;
+      if (guardrails) {
+        // A2 T6: the guardrails' effective per-trade and today's room under their daily (the reservation re-applies all five limits).
+        perTrade = guardrails.maxTrade.kind === "lamports" ? BigInt(guardrails.maxTrade.lamports) : null;
+        const used = BigInt(spend.spentLamports) + BigInt(spend.reservedLamports);
+        daily = guardrails.daily.kind === "lamports" ? (BigInt(guardrails.daily.lamports) > used ? BigInt(guardrails.daily.lamports) - used : 0n) : null;
+      } else {
+        perTrade = spend.limits.perTrade.kind === "lamports" ? BigInt(spend.limits.perTrade.lamports) : null;
+        daily = spend.remaining.kind === "lamports" ? BigInt(spend.remaining.lamports) : null;
+        if (spend.limits.perTrade.kind === "unset" || spend.remaining.kind === "unset") return "limits_missing";
+      }
+      // The never-buy symbol and creator lists need the evidence; they are checked on it (#entryRules), never skipped. A2 T6: the rule's add
+      // amount is lowered to the effective maxTrade (plan section 2.4), never refused for being above it.
+      const scan = privateEffectiveDcaRules(mintOnlyAvoid(rules.rules), guardrails);
       const decision = privateDcaDecision({ rules: scan, runtime, nowMs: now, mint, avoid: { mint, symbol: null, creator: null },
         campaign: this.#view(campaign, adds), buysOfToken: privateTokenBuyCount(positions, attempts, mint),
         perTradeCapLamports: perTrade, dailyRemainingLamports: daily,
@@ -336,13 +403,14 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
     return reason;
   }
   async #run(agentId: string, candidate: Candidate, rules: PrivateDcaRules, runtime: RunnerAgentState, walletAddress: string,
-    evidence: readonly PrivateDcaEvidence[], gates: PrivateExecutionSharedGates, gatePlan: PrivateExecutionGatePlan, signal: AbortSignal): Promise<void> {
+    evidence: readonly PrivateDcaEvidence[], gates: PrivateExecutionSharedGates, gatePlan: PrivateExecutionGatePlan, signal: AbortSignal,
+    records: readonly PrivateEntryFactRecord[]): Promise<void> {
     const o = this.#options;
     const key = `${candidate.parent.entry.buildDigest}:${rules.revisionId}`;
     // Re-checked after the evidence read: still no exit of the mint, the parent still open, the shared gates still pass.
     const before = this.#addRefusal(agentId, { reservationId: "", mint: candidate.mint, parentEntryBuildDigest: candidate.parent.entry.buildDigest }, false);
     if (before) { this.#note(agentId, before); return; }
-    const recheck = gates.entry(gatePlan, { mint: candidate.mint, maxPositions: rules.maxPositions }, this.#now())
+    const recheck = gates.entry(gatePlan, { mint: candidate.mint, maxPositions: rules.maxPositions, amountLamports: candidate.amountLamports }, this.#now())
       ?? gates.start(walletAddress, this.#now());
     if (recheck) { this.#note(agentId, recheck); return; }
     const createdAt = this.#now();
@@ -369,8 +437,23 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
       this.#note(agentId, change.state === "submitted" ? null : "reason" in change ? change.reason : null);
     };
     const own = (): string | null => this.#addRefusal(agentId, add, true);
+    // Data phase 0b: the signal buy's choke-point curve re-check, on this add's own fresh read (#entryRules, just before): each of the
+    // build's two pre-reservation checks decides the curve filters again on the worker's clock (30 s TTL from that read). Audit F3: a
+    // usable curve record that went stale before a check (the sealed-settings check, the assessment) is re-read once (curve only, the
+    // same reader; a failure is unknown) and replaces it, never used stale. Without a curve rule nothing is re-read.
+    const curveRule = privateTokenFactNeeds(rules.rules).curve;
+    let entryRecords = records;
+    const readCurve = async (abort: AbortSignal): Promise<readonly PrivateEntryFactRecord[]> => {
+      if (!o.readTokenFacts) return [];
+      try { return (await o.readTokenFacts(agentId, candidate.mint, PRIVATE_CURVE_FACT_NEEDS, this.#now(), abort)).records; } catch { return []; }
+    };
+    const checkEntry = (): string | null => privateEntryCurveRefusal(rules.rules, entryRecords, this.#now());
+    const refreshEntry = async (abort?: AbortSignal): Promise<void> => {
+      if (!privateEntryCurveStale(entryRecords, this.#now())) return;
+      entryRecords = privateWithFreshCurve(entryRecords, await readCurve(abort ?? signal));
+    };
     let built: PrivateExecutionBuildOutcome;
-    try { built = await o.build(agentId, { add, evidence, risks: rules.risks, checkAdd: own }, signal); }
+    try { built = await o.build(agentId, { add, evidence, risks: rules.risks, checkAdd: own, checkEntry, ...(curveRule ? { refreshEntry } : {}) }, signal); }
     catch { finish({ state: "held", reason: "build_outcome_unknown" }); return; }
     if (built.outcome === "unknown") { finish({ state: built.reservation === "released" ? "refused" : "held", reason: "build_outcome_unknown" }); return; }
     if (built.outcome === "refused") {
@@ -383,11 +466,26 @@ export class PrivateDcaWorker implements PrivateExecutionDcaStep {
       else this.#hold(agentId, candidate.mint, built.reason, key, this.#backoff(agentId, candidate.mint, key));
       return;
     }
+    // Audit F1 of phase 0b: a DCA add signs through the same submission as a signal buy, so its curve is read once more after the build
+    // exchange and the preflight (the last await before the signature) and decided in the expiry below. Nothing may return between the
+    // validated build and the submission (only the submission releases the reservation and the lock): a failed or cancelled read is
+    // simply an unknown curve. Without a curve rule nothing is read and the check passes. Review L3: the read is bounded by the validated
+    // token's remaining lifetime (it holds the reservation and the wallet lock); a timed-out read is unknown.
+    const signCurve = curveRule ? await privateBoundedRead(readCurve, signal, built.expiresAtMs - this.#now()) : undefined;
     // Withhold an unsent add on exit: the signature is refused (and the reservation released) once any of the add's gates changed.
     const expiry = (): string | null => {
       const refusal = own();
       if (refusal) return refusal;
-      return evidence.some((item) => !(this.#now() < Date.parse(item.staleAt))) ? "evidence_stale" : null;
+      if (evidence.some((item) => !(this.#now() < Date.parse(item.staleAt)))) return "evidence_stale";
+      const curveRefusal = privateEntryCurveRefusal(rules.rules, signCurve, this.#now());
+      if (curveRefusal === PRIVATE_SIGN_CURVE_UNKNOWN) this.#signCurveUnknown += 1;
+      if (curveRefusal) return curveRefusal;
+      // Stage K (review K-4): the kernel limits once more with the add's built gross input, as the signal buy's last-moment check (the add has
+      // no journal attempt yet, so it is not counted twice).
+      if (!gates.kernel) return null;
+      let gross: bigint;
+      try { gross = BigInt(built.swap.inAmount) + BigInt(built.swap.feeAmount); } catch { return "state_unavailable"; }
+      return gates.kernel(gross, this.#now());
     };
     let submitted: PrivateSubmissionOutcome;
     try { submitted = await o.submit(agentId, built, signal, expiry); }

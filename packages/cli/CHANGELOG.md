@@ -7,7 +7,47 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [0.9.0] — 2026-11-XX
+## [Unreleased]
+
+## [0.10.0] — 2026-12-03
+
+### Install
+
+Install an exact version, never an unpinned name or the `latest` tag. The version to install is the one named on
+<https://balchemy.ai/docs/hub/agent-onboarding>.
+
+### Added: AI sell records are read (AI sells ship switched off)
+
+- The runner reads and finishes an AI sell of an AI-bought position (the AI sell count kept on a position and the AI sell mark kept on a journaled sell), whatever its switches. Starting a new AI sell stays switched off in this release; your stop-loss and take-profit always decide first. An older CLI cannot read these records: once it meets one it stops every automatic sell of that agent, the stop-loss included.
+- The runner also reads the three new reasons a held signal may carry once AI position checks are switched on (AI positions at what the AI budget can check, AI position checks not running, the rest of today's AI budget kept for those checks). The checks themselves ship switched off. An older CLI cannot read a signal held for one of these reasons: it then cannot read the runner's signal and chat record at all, so new buys and chat stop for every agent of that runner.
+- The setup card's texts for AI sells are built in and ship switched off with them: once AI sells are switched on, the START card lists each sell sentence you confirmed with the share the program sells, the sentences that cannot sell, at most 4 AI sells per position, how many open AI positions your AI budget can check, and how often the AI checks; until then the card is unchanged.
+
+### Changed: AI-mode rules need your own stop while a position is open (shipped switched off)
+
+- Once AI execution is switched on (it ships off), a confirm of any AI-mode rule revision, a first switch, an AI to AI edit or a rollback onto one, is refused with a new rules-channel code (`judgment_stop_required`) unless the rules state your own worst-case loss stop, while a position, an unfinished trade or an unsettled DCA add is open. Ship the cockpit and the runner daemon together: an older cockpit does not know the new code and shows its unknown-outcome text for that refusal. Nothing changes while AI execution is off.
+
+### Added: wallet-signed guardrails (shipped switched off)
+
+- Five limits signed with your own wallet are built into the runner: a bankroll, the most SOL in one trade, the most SOL in open trades, the most open trades and the deepest stop-loss. **They ship switched off.** None of them is active in this release; the agent keeps using the spend ceiling signed in Hub, and a plan without a stop-loss is still refused. Once they are switched on, the limits override the directive (a plan can be stricter, never looser).
+- Stop-loss and take-profit exits run only while the computer is on, the runner is running and the wallet is unlocked. Disarm and Stop sent from Hub also stop the exits. A DCA add is refused while the signed daily limit is no limit.
+- **Going back to an older CLI after guardrails have been signed is not safe.** An older CLI cannot read the newer spend record (new buys stay refused, recovery commands do not work, arming for exits only can be refused and leave open positions unwatched) and reports recovery as required when it meets the authority-mark file. Go back only to a release that supports guardrails, and disarm and review open positions first.
+
+### Changed: the package is pinned
+
+- The CLI depends on `@balchemyai/agent-sdk` and `@balchemyai/agent-rules` at exact versions, not ranges, and ships an `npm-shrinkwrap.json` that pins every third-party dependency with its integrity, including the native file-lock addon `fs-native-extensions`.
+- The `repository` and `bugs` links are removed from the CLI, SDK and rules packages, and the old mirror link is removed from this README.
+
+### Changed: one START, one pairing code, a simpler seal
+
+- **Setup card: one typed START** (`START <agent>` when the runner has more than one agent) saves the whole summary and starts live trading. The runner's own check is first compared field by field with the summary; if anything differs, everything stays saved and the arm card follows (its review, typed `ARM <agent>` and the passphrase). Enter never starts. The guardrails card keeps CONFIRM.
+- **Pairing: the terminal shows one code** to type on the pairing page (never in the link). The runner signs the page's request only when it carries that code. If a request was approved in an earlier run, the runner shows the wallet again and continues only after a typed `LINK`. Sites without the new routes keep the two-code flow, so 0.9.0 keeps working.
+- **Seal card:** the address's last 6 characters are no longer typed (0.9.0 asked to "type its last 6 characters"); you still compare the whole Hub wallet address and press Enter.
+
+### Notes
+
+- **Planned, not in any released version:** a later CLI release will send closed-list error and usage facts (error code and class, versions, operating system, command names, runner events) to Balchemy. It will not be optional, will show a notice before sending, and never sends keys, passwords, seed phrases, rules, chats, addresses, file paths or message text. Until that release the CLI sends nothing. The privacy text is a draft pending legal review. See the README section "Telemetry".
+
+## [0.9.0] — 2026-11-23
 
 ### Changed: the cockpit is one screen
 
@@ -287,7 +327,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [0.5.0] — 2026-11-11
+## [0.5.0] — 2026-11-11 (never published to npm)
 
 ### Upgrading
 

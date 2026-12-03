@@ -13,6 +13,9 @@ import { privateLamportsToSol } from "../runner/private-spend-cap.js";
 import { formatPrivateModelUsd } from "../runner/private-model-prices.js";
 import { formatPrivateDcaStatus } from "../runner/private-dca.js";
 import type { RunnerExecutionStatus } from "../runner/protocol.js";
+import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
+import type { PrivateGuardrailsUsageFacts } from "../runner/private-guardrails-text.js";
+import { cockpitLimitsUsageLines } from "./cockpit-limits-text.js";
 import { displayWidth, sliceToWidth, wrapText } from "../tui/text-layout.js";
 import { safeText } from "../tui/cockpit/safe-text.js";
 import type { CockpitRecordMark, CockpitRole } from "../tui/cockpit/theme.js";
@@ -80,6 +83,8 @@ export function factFreshness(state: CockpitFactState<unknown>, clock: (ms: numb
 }
 
 export interface CockpitPanelFacts {
+  /** Cockpit UX S4: the first setup is open (no rules confirmed): an agent that is not armed reads SETUP instead of NOT ARMED. */
+  setupOpen?: boolean;
   walletAddress?: string;
   /** Already formatted with its unit, such as "0.5 SOL". */
   balanceSol?: string;
@@ -100,8 +105,11 @@ export interface CockpitPanelFacts {
   freshness?: Partial<Record<CockpitFact, CockpitFreshness>>;
   /** The runner's state did not come back three reads in a row; `lastAnswer` (HH:MM) when it ever did. */
   offline?: { lastAnswer?: string };
-  /** The setup checklist, only while setup is unfinished. */
+  /** The setup checklist (setup-steps.ts, the owner's step list), only while the first setup is not over; absent: the Money block shows. */
   setup?: readonly { title: string; state: "done" | "todo" | "unknown" }[];
+  /** A2 T7 (KOKPIT-SPEC section 5 item 4): the effective guardrails and the usage block, only in guardrails mode. `usage` null: not readable
+   * (never drawn as 0). */
+  guardrails?: { limits: RunnerGuardrailsLimits; usage: PrivateGuardrailsUsageFacts | null };
 }
 /** The owner's plain lines from the runner's execution status: new buys stopped at the max positions, and the DCA worker's line. */
 export function cockpitExecutionNotes(execution: RunnerExecutionStatus | undefined): string[] {
@@ -122,7 +130,7 @@ export function shortAddress(address: string): string {
 
 /** The mode word, its plain consequence and the record row a change to it writes into the conversation. */
 export interface CockpitModeView {
-  /** "ARMED", "PAUSED", "SHADOW", "NOT ARMED", "STOPPED", "LOCKED", "OFFLINE" or "CHECKING" (not read yet). */
+  /** "ARMED", "PAUSED", "SETUP", "NOT ARMED", "STOPPED", "LOCKED", "OFFLINE" or "CHECKING" (not read yet). */
   word: string;
   consequence: string;
   role: CockpitRole;
@@ -132,7 +140,9 @@ export interface CockpitModeView {
   record?: { mark: CockpitRecordMark; text: string };
 }
 export function cockpitModeKey(view: Pick<CockpitModeView, "word" | "consequence">): string { return `${view.word} · ${view.consequence}`; }
-export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletLocked" | "offline">): CockpitModeView {
+/** Owner decision of 26 Nov 2026 (cockpit UX S4 A): an agent that cannot trade because it is not armed reads NOT ARMED (shadow and live but
+ * not armed alike: for the owner the result is the same), and SETUP while its first setup is open. `setupOpen`: setup-steps.ts firstSetupOpen. */
+export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletLocked" | "offline" | "setupOpen">): CockpitModeView {
   if (facts.offline) return { word: "OFFLINE", consequence: "runner not answering", role: "failure", trading: false,
     record: { mark: "failed", text: "The runner is not answering. Stop-loss and take-profit may not be running." } };
   switch (facts.mode) {
@@ -151,10 +161,9 @@ export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletL
     // Exits run only while armed (private-execution-gate.ts exit_build), so an unarmed pause trades nothing at all.
     case "paused": return { word: "PAUSED", consequence: "cannot trade", role: "caution", trading: false,
       record: { mark: "held", text: "Paused: not armed, nothing trades." } };
-    case "live, not armed": return { word: "NOT ARMED", consequence: "cannot trade", role: "muted", trading: false,
-      record: { mark: "check", text: "Not armed: the agent cannot trade." } };
-    default: return { word: "SHADOW", consequence: "cannot trade", role: "muted", trading: false,
-      record: { mark: "check", text: "Shadow mode: the agent cannot trade." } };
+    default: return facts.setupOpen
+      ? { word: "SETUP", consequence: "cannot trade", role: "muted", trading: false, record: { mark: "check", text: "Setup is not finished: the agent cannot trade." } }
+      : { word: "NOT ARMED", consequence: "cannot trade", role: "muted", trading: false, record: { mark: "check", text: "Not armed: the agent cannot trade." } };
   }
 }
 /** The record row for a mode change, or undefined: the first known mode is a baseline, not a change, and CHECKING never writes one.
@@ -162,7 +171,7 @@ export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletL
 export function cockpitModeRecord(previousKey: string | undefined, previousTrading: boolean, next: CockpitModeView):
   { mark: CockpitRecordMark; text: string } | undefined {
   if (!next.record || previousKey === undefined || previousKey === cockpitModeKey(next)) return undefined;
-  if (previousTrading && !next.trading && (next.word === "SHADOW" || next.word === "NOT ARMED" || next.word === "PAUSED")) {
+  if (previousTrading && !next.trading && (next.word === "SETUP" || next.word === "NOT ARMED" || next.word === "PAUSED")) {
     return { mark: "held", text: "Disarmed: nothing trades. Stop-loss and take-profit are off." };
   }
   return next.record;
@@ -192,6 +201,9 @@ function positionRow(view: PrivatePositionView, width: number): string {
   return sliceToWidth(`  ${token}  ${cost}  ${state}`, width);
 }
 
+function balanceText(facts: CockpitPanelFacts): string {
+  return facts.freshness?.balance?.kind === "unreadable" ? "not readable" : facts.balanceSol !== undefined ? safeText(facts.balanceSol) : "not readable yet";
+}
 /** The panel rows for a text width (33 at 36 columns, 43 at 46). The mode block is first, so a short terminal cuts from the bottom. */
 export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitPanelRow[] {
   const mode = cockpitModeView(facts);
@@ -224,7 +236,26 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
     rows.push({ text: "" }, { text: "Notices", heading: true });
     for (const note of notes) rows.push(...wrapped(`! ${note}`, width, 2, { role: "caution", lead: "!" }));
   }
-  // 4. Positions (not during setup).
+  // T12: the Money block once setup is over (it takes the checklist's place): the wallet, the result so far and the open result. An unread
+  // value says so; it is never drawn as 0.
+  if (!setup?.length) {
+    rows.push({ text: "" }, heading("Money", fresh.balance, width));
+    rows.push({ text: sliceToWidth(value("Wallet", balanceText(facts)), width) });
+    if (facts.walletAddress) rows.push({ text: sliceToWidth(value("Address", shortAddress(facts.walletAddress)), width) });
+    rows.push({ text: sliceToWidth(value("Result so far", fresh.positions?.kind === "unreadable" ? "not readable"
+      : facts.positions ? formatPnl(totalRealizedPnl(facts.positions)) : "not readable yet"), width) },
+    { text: sliceToWidth(value("Open result", "not available yet"), width) });
+  }
+  // 4. Guardrails with usage (guardrails mode only, not during setup). A line at its limit gets `!` and "new buys wait".
+  if (!setup?.length && facts.guardrails) {
+    rows.push({ text: "" }, { text: "Safety limits", heading: true });
+    // Column-aligned values (never re-wrapped, which would collapse the alignment); a full line gets its own "new buys wait" row.
+    for (const line of cockpitLimitsUsageLines(facts.guardrails.limits, facts.guardrails.usage)) {
+      if (line.full) rows.push({ text: sliceToWidth(`! ${line.text}`, width), role: "caution", lead: "!" }, { text: "    new buys wait" });
+      else rows.push({ text: sliceToWidth(`  ${line.text}`, width) });
+    }
+  }
+  // 5. Positions (not during setup).
   if (!setup?.length) {
     rows.push({ text: "" }, heading("Positions", fresh.positions, width));
     const open = facts.positions?.filter((view) => view.state !== "closed");
@@ -235,15 +266,14 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
       if (!open.length) rows.push({ text: "  No open positions" });
       for (const view of open.slice(0, limit)) rows.push({ text: positionRow(view, width) });
       if (open.length > limit) rows.push({ text: `  +${open.length - limit} more: /positions` });
-      rows.push({ text: sliceToWidth(value("Realized", formatPnl(totalRealizedPnl(facts.positions))), width) },
-        { text: sliceToWidth(value("Unrealized", "not available yet"), width) });
     }
   }
-  // 5. Wallet.
-  rows.push({ text: "" }, heading("Wallet", fresh.balance, width));
-  rows.push({ text: sliceToWidth(value("Balance", fresh.balance?.kind === "unreadable" ? "not readable"
-    : facts.balanceSol !== undefined ? safeText(facts.balanceSol) : "not readable yet"), width) });
-  if (facts.walletAddress) rows.push({ text: sliceToWidth(value("Address", shortAddress(facts.walletAddress)), width) });
+  // 5. Wallet, during setup (funding needs the balance); afterwards it is part of the Money block.
+  if (setup?.length) {
+    rows.push({ text: "" }, heading("Wallet", fresh.balance, width));
+    rows.push({ text: sliceToWidth(value("Balance", balanceText(facts)), width) });
+    if (facts.walletAddress) rows.push({ text: sliceToWidth(value("Address", shortAddress(facts.walletAddress)), width) });
+  }
   // 6. Activity.
   rows.push({ text: "" }, heading("Activity", fresh.counters, width));
   if (fresh.counters?.kind === "unreadable") rows.push({ text: "  not readable" });

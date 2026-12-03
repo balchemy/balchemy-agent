@@ -4,7 +4,7 @@ import { isId } from "./protocol.js";
 import { createHash } from "node:crypto";
 import type { BehaviorRules, BehaviorRuleRevision } from "@balchemyai/agent-rules";
 import { PrivateRuleStore, PrivateRuleStoreError, PRIVATE_RULE_SNAPSHOT_FILE, PRIVATE_RULE_INITIALIZED_FILE, privateRuleDefaultContext,
-  type PrivateRuleStoreOptions, type ProposeRuleInput, type RuleContext } from "./private-rule-store.js";
+  compilePrivateRuleDraft, privateRuleStopLossStated, type PrivateRuleStoreOptions, type ProposeRuleInput, type RuleContext } from "./private-rule-store.js";
 import { parsePrivateRuleRequest, privateRuleFailure, privateRuleSuccess, RULE_PAGE_BYTES, MAX_RULE_DOCUMENT_BYTES,
   type PrivateRuleRequest, type PrivateRuleResponse, type RuleDocumentPage } from "./private-rule-protocol.js";
 import type { RuleHead } from "./private-rule-store.js";
@@ -18,6 +18,23 @@ export interface ConversationRuleView {
 }
 export interface ConversationRuleProposal {
   proposalId: string; chain: "solana" | "base"; state: "compiled" | "held_requires_review" | "invalid"; diagnosticCount: number;
+}
+/** Canary finding 19: the rule compiler's verdict on a chat draft BEFORE anything is proposed. `held`: the statements (or messages) of its
+ * diagnostics, untrusted text. `stopLoss`: the draft states its own stop-loss. `stopLossRequired`: the cockpit card refuses rules without
+ * one (false only under latched signed guardrails, which supply it). Nothing is stored. */
+export interface ConversationRuleCheck {
+  state: "compiled" | "held_requires_review" | "invalid"; held: readonly string[]; stopLoss: boolean; stopLossRequired: boolean;
+}
+/** The dry compile of a chat draft against the chain of the head that was read (the same compiler and context an edit proposal uses). */
+export function checkConversationRuleDraft(view: ConversationRuleView, exactSource: string, stopLossRequired = true): ConversationRuleCheck {
+  let result: ReturnType<typeof compilePrivateRuleDraft>;
+  try { result = compilePrivateRuleDraft(exactSource, view.head.chain); }
+  catch { return { state: "invalid", held: [], stopLoss: false, stopLossRequired }; }
+  const { compilation, valid } = result;
+  let stopLoss = false;
+  try { stopLoss = privateRuleStopLossStated(compilation); } catch { stopLoss = false; }
+  return { state: !valid || compilation.status === "invalid" ? "invalid" : compilation.status === "compiled" ? "compiled" : "held_requires_review",
+    held: compilation.diagnostics.map((item) => item.statement ?? item.message), stopLoss, stopLossRequired };
 }
 
 /** Whole-document replacement uses a trusted baseline, never the previous head. Neither an IPC client nor a model may
@@ -76,11 +93,41 @@ export class PrivateRuleService {
     const store = this.getStore(); const head = store.head(scope);
     return { head, revision: head.revisionId ? store.revision(scope, head.revisionId) : null };
   }
+  /** Delivery 3a-1 (M2): one stored revision by id (a DCA add's revision). Throws when the store or the revision cannot be read; never
+   * initializes rules. This read grants no execution authority. */
+  readRevision(agentId: string, chain: "solana" | "base", revisionId: string): BehaviorRuleRevision {
+    if (this.closed) throw new PrivateRuleStoreError("state_unavailable");
+    this.options.assertAvailable();
+    if (!isId(this.options.localProfileId) || !this.options.agentIds.includes(agentId) || (chain !== "solana" && chain !== "base"))
+      throw new PrivateRuleStoreError("invalid_request");
+    if (!this.store && !this.unavailable) {
+      const files = fs.readdirSync(this.options.directory);
+      // A never-configured agent has no revision to read; this read must not initialize rules.
+      if (!files.includes(PRIVATE_RULE_SNAPSHOT_FILE) && !files.includes(PRIVATE_RULE_INITIALIZED_FILE)) throw new PrivateRuleStoreError("state_unavailable");
+    }
+    return this.getStore().revision({ localProfileId: this.options.localProfileId, agentId, chain }, revisionId);
+  }
   /** A2a socket gate: the kind of one stored proposal (a rules confirm is classified from it, never from the frame). Throws when the
    * proposal or the store cannot be read (the gate then treats the confirm as raising). */
   readProposalKind(agentId: string, chain: "solana" | "base", proposalId: string): SocketProofRuleProposal {
     if (this.closed) throw new PrivateRuleStoreError("state_unavailable");
     return this.getStore().proposalKind({ localProfileId: this.options.localProfileId, agentId, chain }, proposalId);
+  }
+  /** Delivery 3a-1 (M9): whether confirming this stored proposal switches the agent from a legacy (or empty) head to AI judgment mode
+   * (decided from the stored records, never the frame). Throws when the proposal or the store cannot be read. */
+  readJudgmentSwitch(agentId: string, chain: "solana" | "base", proposalId: string): boolean {
+    if (this.closed) throw new PrivateRuleStoreError("state_unavailable");
+    return this.getStore().proposalSwitchesToJudgment({ localProfileId: this.options.localProfileId, agentId, chain }, proposalId);
+  }
+  /** Delivery 3a-2 (T5d, review F1): whether the stored proposal is an AI judgment head (also an AI to AI edit or a judgment rollback). Throws when it cannot be read. */
+  readJudgmentHead(agentId: string, chain: "solana" | "base", proposalId: string): boolean {
+    if (this.closed) throw new PrivateRuleStoreError("state_unavailable");
+    return this.getStore().proposalIsJudgment({ localProfileId: this.options.localProfileId, agentId, chain }, proposalId);
+  }
+  /** Delivery 3a-2 (T5d): whether the stored proposal carries the owner's typed worst-case stop. Throws when it cannot be read. */
+  readJudgmentOwnerStop(agentId: string, chain: "solana" | "base", proposalId: string): boolean {
+    if (this.closed) throw new PrivateRuleStoreError("state_unavailable");
+    return this.getStore().proposalOwnerStop({ localProfileId: this.options.localProfileId, agentId, chain }, proposalId);
   }
   /** A2a authority watermark: the stored proposal kind that produced the confirmed head (null without a head; never initializes rules). */
   readHeadProposalKind(agentId: string, chain: "solana" | "base"): SocketProofRuleProposal | null {
@@ -120,7 +167,10 @@ export class PrivateRuleService {
         case "head": return privateRuleSuccess(request, { kind: "head", head: store.head(scope) });
         case "propose": case "rollback": case "approval": {
           const input: ProposeRuleInput = { ...scope, proposalId: request.proposalId, expectedRevision: request.expectedRevision,
-            expectedRevisionId: request.expectedRevisionId, ...(request.action === "propose" ? { kind: "edit", exactSource: request.exactSource } as const
+            expectedRevisionId: request.expectedRevisionId, ...(request.action === "propose" ? { kind: "edit", exactSource: request.exactSource,
+              ...(request.mode === "judgment" ? { mode: "judgment" } : {}),
+              // L4: the owner's confirmed readings (canonical, checked by the protocol; the store refuses them while the readings seam is off).
+              ...(request.mode === "judgment" && request.readings !== undefined ? { readings: request.readings } : {}) } as const
               : request.action === "rollback" ? { kind: "rollback", targetRevisionId: request.targetRevisionId } as const
                 : { kind: "approval", setting: request.setting } as const) };
           const proposal = store.propose(input, this.trustedContext(store, input));

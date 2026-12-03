@@ -28,7 +28,8 @@ export const COCKPIT_GUTTER = 10;
 export const NARROW_INDENT = 3;
 export function cockpitLayout(columns: number): CockpitLayout {
   const width = Math.max(40, Math.min(160, Math.floor(columns) || 100));
-  const sideWidth = width >= 140 ? 46 : width >= 96 ? 36 : 0;
+  // Finding 29 (27 Nov 2026, "the column is too narrow"): a wider panel from 100 columns; the main column keeps at least 60 there.
+  const sideWidth = width >= 140 ? 52 : width >= 100 ? 40 : width >= 96 ? 36 : 0;
   const mainWidth = width - sideWidth;
   const gutter = width >= 60;
   // Below 60 columns every body row starts with a code-owned rail (` │ `), so untrusted text can never sit where a label stands.

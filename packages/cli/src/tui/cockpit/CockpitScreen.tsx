@@ -8,16 +8,16 @@
  * Colour only reinforces labels and marks (theme.ts) and is off with NO_COLOR.
  * A1 one screen: Ctrl+E (or /card, or a risk-raising command) asks the flow to run the card; the screen stays mounted and the card is
  * drawn here from the card host (card-host.ts), between the conversation and the input. While it is open it owns every key. Esc returns
- * to the chat and leaves the chip "▸ <what is waiting> · Ctrl+E opens it"; Ctrl+E opens it again. No card path leaves the screen.
+ * to the chat and leaves the line "Next: <what is waiting>. Press Ctrl+E to continue."; Ctrl+E opens it again. No card path leaves the screen.
  * K5b: slash commands are parsed ONLY from the line typed into the input here (the Enter key), never from a model reply or a feed
  * line. Risk-lowering commands act at once; risk-raising ones open a code-built card with the command's own typed confirmation
  * (cockpit-commands.ts). Ctrl+S opens the settings, Ctrl+N the agents, `?` the help; PgUp/PgDn scroll. */
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Box, Text, useInput, useStdout, type Key } from "ink";
-import { applyPromptEditorInput, isTranscriptPageDownInput, isTranscriptPageUpInput, type PromptEditorState } from "../ChatPanel.js";
+import { applyPromptEditorInput, isTranscriptPageDownInput, isTranscriptPageUpInput, type PromptEditorState } from "../prompt-editor.js";
 import { displayWidth, sliceToWidth, wrapText } from "../text-layout.js";
 import type { CardHost, CardHostSnapshot } from "./card-host.js";
-import { CardFrame, cardChipRow, cardFrameRows } from "./card-view.js";
+import { CardFrame, cardChipRow, cardFrameRows, cardIdleRow, cardLook, cardOfflineRow, cardQrRows } from "./card-view.js";
 import { cockpitLayout, conversationRows, formatClock, headerRow, promptRows, type ConversationEntry, type ConversationRow } from "./conversation.js";
 import { safeText } from "./safe-text.js";
 import { processCockpitTheme, type CockpitRecordMark, type CockpitTheme } from "./theme.js";
@@ -26,12 +26,12 @@ import { requestPrivateBrain, type PrivateBrainTarget } from "../../runner/priva
 import { PrivateChatSession, privateModelSummary, type PrivateBrainTransport } from "../../runner/private-brain-ui.js";
 import { splitSetupCard } from "../../runner/private-setup-card.js";
 import { privateSecretKind, privateSecretRefusal } from "../../runner/private-secret-guard.js";
-import { SETUP_STEPS, type SetupStepState } from "../../runner/setup-state.js";
+import { setupFlowChecklist, setupReadIndex, type SetupStepState } from "../../runner/setup-state.js";
 import type { PrivatePositionView } from "../../runner/private-position-protocol.js";
 import type { PrivateLaunchpadView } from "../../runner/private-launchpads.js";
 import { cardLabel, parseCockpitCard, type CockpitCard } from "../../cockpit/cockpit-cards.js";
 import type { CockpitChatExit } from "../../cockpit/cockpit-flow.js";
-import { applyCockpitSetting, classifySources, cockpitHelpLines, cockpitLanguageNote, COCKPIT_LANGUAGES, COCKPIT_SETTINGS, nextCockpitLanguage,
+import { applyCockpitSetting, classifySources, cockpitHelpLines, cockpitLanguageNote, cockpitUnbreakableSummary, COCKPIT_LANGUAGES, COCKPIT_SETTINGS, nextCockpitLanguage,
   parseSlashCommand, runCockpitCommand, unavailableCommandDeps, type CockpitAgentRow, type CockpitCommandDeps, type CockpitCommandOutcome,
   type CockpitCommandState, type CockpitLanguage } from "../../cockpit/cockpit-commands.js";
 import { COCKPIT_UNREADABLE_AFTER, cockpitModeKey, cockpitModeRecord, cockpitModeView, cockpitPanelFit, cockpitPanelRows, cockpitStatusStrip,
@@ -60,10 +60,38 @@ export interface CockpitSide {
   counters?: CockpitCounters;
   /** Why buys or DCA adds wait (cockpitExecutionNotes). */
   notes?: readonly string[];
+  /** A2 T7: the effective guardrails and their usage, only in guardrails mode (absent: legacy, nothing about them is drawn). */
+  guardrails?: CockpitPanelFacts["guardrails"];
+  /** F18/F21: the saved revisions a chat proposal is checked against (absent field: unreadable now). A proposal whose revision changed
+   * since it arrived (saved by its card, or by a command outside the cockpit) is dropped. */
+  revisions?: CockpitRevisions;
+  /** Review F-03: the first setup is still open (cockpit-cards.ts readFirstSetupOpen: rules, spend limits and buy size not all saved). It
+   * keeps the SETUP mode word and the proposal gate after a batch save that stopped part way. Absent (unreadable now): the screen keeps the
+   * last value it read; never read: judged by the setup card alone. */
+  setupOpen?: boolean;
 }
+export interface CockpitRevisions { rules?: string; limits?: string; sizing?: string }
+/** The saved revision a proposal card was made against. */
+function revisionKey(card: CockpitCard): keyof CockpitRevisions | undefined {
+  return card.kind === "rules_review" ? "rules" : card.kind === "limits_review" ? "limits" : card.kind === "sizing" ? "sizing" : undefined;
+}
+/** True when the revision the proposal was made against has changed since (both readings known). */
+export function cockpitProposalStale(card: CockpitCard, basis: CockpitRevisions, now: CockpitRevisions | undefined): boolean {
+  const key = revisionKey(card);
+  if (!key || !now) return false;
+  const before = basis[key], after = now[key];
+  return before !== undefined && after !== undefined && before !== after;
+}
+function sameCard(a: CockpitCard, b: CockpitCard): boolean { return JSON.stringify(a) === JSON.stringify(b); }
+/** `fallback`: the revisions last read before the proposal arrived, used as its basis only when a card closes before a fresh read did. */
+interface Proposal { card: CockpitCard; basis?: CockpitRevisions; fallback?: CockpitRevisions; seq: number }
 /** A line the cockpit adds to the conversation itself: the agent's narrated activity (decisions, trades), never model text.
  * `mark`: its record mark (cockpit-feed.ts, from closed states only); without one it is a routine check. */
-export interface CockpitFeedLine { id: string; text: string; mark?: CockpitRecordMark }
+export interface CockpitFeedLine { id: string; text: string; mark?: CockpitRecordMark;
+  /** Cockpit UX S5 A: the plain reason of a routine "checked, no buy" line (the feed folds such lines into one summary line). */
+  noBuy?: string;
+  /** S5 A: the line replaces the row of the same id in place (the rolling checks summary) instead of being added once. */
+  update?: true }
 /** The conversation kept by the cockpit across agent switches. `at` (ms) is the time of a record row; `mark` its record mark. */
 export interface CockpitMemory {
   entries: Array<{ key: string; who: "you" | "agent" | "note" | "feed"; text: string; at?: number; mark?: CockpitRecordMark }>; seen: Set<string>;
@@ -85,6 +113,9 @@ export interface CockpitScreenProps {
   refreshMs?: number;
   /** A message the screen sends once when it opens (the setup handover), as the owner's own words. */
   opening?: string;
+  /** Cockpit UX T4: the card the screen opens by itself once when it mounts (the first setup's one setup card), so no Ctrl+E is needed.
+   * While it is the next card, no chat proposal opens a card or outranks it. */
+  autoCard?: CockpitCard;
   memory?: CockpitMemory;
   /** A1: the in-screen card host (cockpit-terminal.tsx). Its open card owns the input; its `Balchemy` rows join the conversation. */
   host?: CardHost;
@@ -149,7 +180,8 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
   // The newest host row when this chat mounted: an untagged row older than that belongs to no chat on screen.
   const hostMark = useRef(hosted.rows.reduce((max, row) => Math.max(max, row.id), 0));
   const [size, setSize] = useState({ width: stdout.columns || 100, height: stdout.rows || 30 });
-  const session = useMemo(() => new PrivateChatSession(target, { transport }), [target, transport]);
+  // F15: an invalid reply is tried once more as a new job (the same daily AI budget), then shown as a clear failure.
+  const session = useMemo(() => new PrivateChatSession(target, { transport, retryInvalidOnce: true }), [target, transport]);
   const chat = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
   const [side, setSide] = useState<CockpitSide>(props.initial);
   const [tracked, setTracked] = useState<Tracked>(() => seedTracked(props.initial, now()));
@@ -159,7 +191,21 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
   });
   const [input, setInput] = useState<PromptEditorState>(EMPTY);
   const [notice, setNotice] = useState("");
-  const [proposal, setProposal] = useState<CockpitCard>();
+  const [proposalState, setProposalState] = useState<Proposal>();
+  const proposalRef = useRef<Proposal | undefined>(undefined);
+  const setProposalNow = (next: Proposal | undefined) => { proposalRef.current = next; setProposalState(next); };
+  const proposal = proposalState?.card;
+  /** Side reads started so far: a proposal's basis is taken only from a read that started after it arrived. */
+  const readSeq = useRef(0);
+  const tickRef = useRef<(() => Promise<void>) | undefined>(undefined);
+  const sideRef = useRef(side);
+  sideRef.current = side;
+  /** T4: whether the first setup is open (the setup card is next): the autoCard at mount, then each side read that named a next card. */
+  const firstSetup = useRef(props.autoCard?.kind === "setup");
+  if (side.nextCard) firstSetup.current = side.nextCard.kind === "setup";
+  // Review F-03: the last readable "first setup open" fact; one failed read neither shows SETUP nor drops a proposal.
+  const setupKnown = useRef<boolean | undefined>(undefined);
+  if (side.setupOpen !== undefined) setupKnown.current = side.setupOpen;
   const [overlay, setOverlayState] = useState<Overlay>();
   const [scroll, setScroll] = useState(0);
   const commands = useMemo(() => props.commands ?? unavailableCommandDeps(target.agentId), [props.commands, target.agentId]);
@@ -192,23 +238,45 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
     };
     const refresh = async () => {
       if (props.readSide) {
+        const started = ++readSeq.current;
         let next: CockpitSide | undefined;
         try { next = await props.readSide(); } catch { next = undefined; /* keep the last facts; the read counts as missed */ }
-        if (alive) { if (next) setSide(next); const read = next; setTracked((current) => observeTracked(current, read, now())); }
+        if (alive) { if (next) { setSide(next); reconcile(next.revisions, started); } const read = next; setTracked((current) => observeTracked(current, read, now())); }
       }
       if (props.readFeed) {
         try {
           const lines = await props.readFeed();
-          if (alive && lines.length) setEntries((current) => [...current, ...lines.filter((line) => !seen.current.has(`feed:${line.id}`))
-            .map((line) => { seen.current.add(`feed:${line.id}`);
-              return { key: `feed:${line.id}`, who: "feed" as const, text: line.text, at: now(), ...(line.mark ? { mark: line.mark } : {}) }; })]);
+          if (alive && lines.length) setEntries((current) => {
+            const next = [...current];
+            for (const line of lines) {
+              const key = `feed:${line.id}`;
+              // S5 A: the rolling checks summary is updated in place (its row keeps its place; a new group starts a new row).
+              const at = line.update ? next.findIndex((entry) => entry.key === key) : -1;
+              if (at >= 0) { next[at] = { ...next[at]!, text: line.text }; continue; }
+              if (seen.current.has(key)) continue;
+              seen.current.add(key);
+              next.push({ key, who: "feed" as const, text: line.text, at: now(), ...(line.mark ? { mark: line.mark } : {}) });
+            }
+            return next;
+          });
         } catch { /* the feed is best effort and read-only */ }
       }
     };
     const timer = setInterval(() => { void tick(); }, props.refreshMs ?? 5000);
+    tickRef.current = tick;
     void tick();
-    return () => { alive = false; clearInterval(timer); stdout.off("resize", resize); session.detach(); };
+    return () => { alive = false; tickRef.current = undefined; clearInterval(timer); stdout.off("resize", resize); session.detach(); };
   }, [session, stdout]);
+  /** F18/F21: the first side read that started after a proposal arrived is its basis; any later read whose revision differs drops it (and
+   * its chip), whether its own card saved it or a command outside the cockpit (runner rules ... edit) changed that setting. */
+  const reconcile = (revisions: CockpitRevisions | undefined, started: number) => {
+    const current = proposalRef.current;
+    if (!current || !revisions) return;
+    if (!current.basis) { if (started > current.seq) setProposalNow({ ...current, basis: revisions }); return; }
+    if (!cockpitProposalStale(current.card, current.basis, revisions)) return;
+    setProposalNow(undefined);
+    setWaiting((waitingCard) => (waitingCard && sameCard(waitingCard, current.card) ? undefined : waitingCard));
+  };
 
   // Completed replies join the conversation once; a valid card line becomes the proposal card. Reply text is never parsed for commands.
   useEffect(() => {
@@ -218,22 +286,46 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
       const { text, card } = splitSetupCard(replyText(reply.text));
       setEntries((current) => [...current, { key: reply.jobId, who: "agent", text }]);
       const parsed = card ? parseCockpitCard(card) : undefined;
-      if (parsed) setProposal(parsed);
+      if (!parsed) continue;
+      // T4: in the first setup the setup card is the only path; a proposal (from an older runner) neither opens nor waits as the chip.
+      if (firstSetup.current || setupKnown.current) continue;
+      // A newer proposal replaces the older one; a fresh side read (started now) gives its basis.
+      const fallback = sideRef.current.revisions;
+      setProposalNow({ card: parsed, seq: readSeq.current, ...(fallback ? { fallback } : {}) });
+      void tickRef.current?.();
+      // F17: the proposal's card opens by itself (its typed confirmation is unchanged), unless the owner is busy elsewhere: an open card or
+      // overlay, a running command, text being typed, or a locked wallet (its unlock card comes first). Then it waits as the chip.
+      if (!host?.active() && !overlayRef.current && !working.current && latest.current.input.value === ""
+        && sideRef.current.nextCard?.kind !== "wallet_unlock") leave({ kind: "card", card: parsed });
     }
   }, [chat.replies]);
   // The opening message goes once, when the model is ready. It is code-built, not typed by the owner, so it is never drawn as a You row.
   useEffect(() => {
     if (opened.current || !props.opening || chat.phase !== "ready") return;
     opened.current = true;
-    void session.submit(props.opening);
+    void session.submit(`${cockpitLanguageNote(commandState.current.language)}${props.opening}`);
   }, [chat.phase]);
+  // T4: the first setup's card opens by itself once (no Ctrl+E); after Esc it waits as the chip and never reopens by itself.
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    const card = props.autoCard;
+    if (autoOpened.current || !card) return;
+    // Deferred one tick: the terminal starts listening for this chat's exit right after it mounts the screen.
+    const timer = setTimeout(() => {
+      if (autoOpened.current || host?.active() || overlayRef.current) return;
+      autoOpened.current = true;
+      leave({ kind: "card", card });
+    }, 0);
+    return () => { clearTimeout(timer); };
+  }, []);
 
   // The full trading wallet address goes into the conversation once (to copy for funding); the panel shows it shortened.
   useEffect(() => {
     if (!side.walletAddress || seen.current.has(`wallet:${side.walletAddress}`)) return;
     seen.current.add(`wallet:${side.walletAddress}`);
     setEntries((current) => [...current, { key: `wallet:${side.walletAddress}`, who: "note",
-      text: `Your trading wallet: ${side.walletAddress}. Fund it with only what the agent may spend.` }]);
+      // Finding 29: the address stands alone at the end of its line (no period glued to it, so a copy takes exactly the address).
+      text: `Your trading wallet (fund it with only what the agent may spend): ${side.walletAddress}` }]);
   }, [side.walletAddress]);
   // A1: the card host's code-built rows (card results, step text written outside a card) join the conversation once, as Balchemy rows.
   // Card bodies never do: they live only in the open card and are discarded when it closes.
@@ -250,36 +342,51 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
     if (!hosted.closed) return;
     if (hosted.escaped && requested.current) setWaiting(requested.current);
     requested.current = undefined;
+    // F18/F21: a card just closed (it may have saved): read the state again now, so a saved or superseded proposal leaves the hint line.
+    // A proposal whose fresh basis read has not come back yet takes the revisions read before it arrived.
+    const pending = proposalRef.current;
+    if (pending && !pending.basis && pending.fallback) setProposalNow({ ...pending, basis: pending.fallback });
+    void tickRef.current?.();
   }, [hosted.closed]);
-  // A locked wallet blocks everything else, so its card wins over an older proposal. The chip names the card left with Esc first.
-  const card = side.nextCard?.kind === "wallet_unlock" ? side.nextCard : proposal ?? side.nextCard;
+  // A locked wallet blocks everything else, so its card wins over an older proposal; T4: so does the first setup's card. The chip names the
+  // card left with Esc first.
+  const card = side.nextCard?.kind === "wallet_unlock" || side.nextCard?.kind === "setup" ? side.nextCard : proposal ?? side.nextCard ?? (firstSetup.current ? props.autoCard : undefined);
   const chipCard = waiting ?? card;
   // Ink re-binds the input handler only after a render's effects run; keystrokes read the latest values through this ref,
   // so a fast key never acts on an older card and fast typing never drops characters.
-  const latest = useRef({ card: chipCard, input, phase: chat.phase });
-  latest.current = { card: chipCard, input, phase: chat.phase };
+  const latest = useRef({ card: chipCard, input, phase: chat.phase, offline: false });
+  latest.current = { card: chipCard, input, phase: chat.phase, offline: latest.current.offline };
 
   // A1: the status facts with their freshness. A mode that has not come back three reads in a row is OFFLINE; one never read is CHECKING.
   const offline = tracked.mode.misses >= COCKPIT_UNREADABLE_AFTER
     ? (tracked.mode.at !== undefined ? { lastAnswer: clock(tracked.mode.at) } : {}) : undefined;
+  latest.current.offline = offline !== undefined;
   const freshness: Partial<Record<CockpitFact, CockpitFreshness>> = {};
   for (const fact of ["mode", "balance", "positions", "budget", "counters"] as const) {
     const state = factFreshness(tracked[fact], clock);
     if (state) freshness[fact] = state;
   }
-  const unfinished = side.checklist.some((state) => state !== "done");
+  // T2/T12: the owner's step list (setup-steps.ts), shown while the first setup is not over; once the setup card's batch is saved (a read
+  // said so) the checklist goes and the Money block takes its place, also when funding or arming are still to do (the Next line names them).
+  const flowRows = setupFlowChecklist(side.guardrails ? "guardrails" : "legacy", side.checklist, {
+    armed: side.armed === true ? true : side.armed === false ? false : "unknown",
+    funded: fundedFact(tracked.balance.value) });
+  // Before the first "setup open" read comes back, the read checklist's strategy step (the saved batch) tells it.
+  const setupOver = !firstSetup.current && (setupKnown.current === false
+    || (setupKnown.current === undefined && flowRows.some((row) => row.id === "strategy" && row.state === "done")));
+  const setupRows = !setupOver && flowRows.some((row) => row.state !== "done") ? flowRows : undefined;
   const panelFacts: CockpitPanelFacts = {
     ...(!offline && tracked.mode.value !== undefined ? { mode: tracked.mode.value } : {}),
     // Locked: its unlock card is next. Unlocked: the checklist's wallet step is done only when the wallet reads unlocked (setup-state.ts).
-    ...(offline ? { offline } : {}), freshness, walletLocked: side.nextCard?.kind === "wallet_unlock",
-    walletUnlocked: side.nextCard?.kind !== "wallet_unlock" && side.checklist[SETUP_STEPS.indexOf("Trading wallet")] === "done",
+    ...(offline ? { offline } : {}), freshness, walletLocked: side.nextCard?.kind === "wallet_unlock", ...(firstSetup.current || setupKnown.current ? { setupOpen: true } : {}),
+    walletUnlocked: side.nextCard?.kind !== "wallet_unlock" && side.checklist[setupReadIndex("wallet")] === "done",
     ...(side.walletAddress ? { walletAddress: side.walletAddress } : {}),
     ...(tracked.balance.value !== undefined ? { balanceSol: tracked.balance.value } : {}),
     ...(tracked.positions.value ? { positions: tracked.positions.value } : {}), ...(tracked.budget.value ? { budget: tracked.budget.value } : {}),
     ...(tracked.counters.value ? { counters: tracked.counters.value } : {}), ...(side.keepAwake ? { keepAwake: side.keepAwake } : {}),
-    ...(side.notes?.length ? { notes: side.notes } : {}),
+    ...(side.notes?.length ? { notes: side.notes } : {}), ...(side.guardrails ? { guardrails: side.guardrails } : {}),
     ...(chat.model ? { model: privateModelSummary(chat.model).replace(/ · provider checked per request$/, "") } : {}),
-    ...(unfinished ? { setup: SETUP_STEPS.map((title, index) => ({ title, state: side.checklist[index] ?? ("unknown" as SetupStepState) })) } : {}),
+    ...(setupRows ? { setup: setupRows.map(({ title, state }) => ({ title, state })) } : {}),
   };
   const modeView = cockpitModeView(panelFacts);
   const modeKey = cockpitModeKey(modeView);
@@ -305,9 +412,12 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
       const view = await commands.launchpads().catch(() => undefined);
       setOverlay({ kind: "signals", index: 0, ...(view ? { view } : {}), selected: view ? [...view.subscribedIds] : [], review: false }); return;
     }
-    const [budget, sizing] = await Promise.all([commands.budget().catch(() => undefined), commands.sizing().catch(() => undefined)]);
+    const [budget, sizing, limits] = await Promise.all([commands.budget().catch(() => undefined), commands.sizing().catch(() => undefined),
+      commands.limits().catch(() => undefined)]);
     setOverlay({ kind: "settings", index: 0, values: { model: chat.model ? privateModelSummary(chat.model).replace(/ · provider checked per request$/, "") : "not ready",
       budget: budget ? formatPrivateModelUsd(budget.limitMicroUsd) : "?", slippage: sizing ? String(sizing.slippageBps) : "not set",
+      // Stage K (TK2): the unbreakable limits as saved (read-only here; Enter opens their card).
+      limits: limits ? cockpitUnbreakableSummary(limits) : "?",
       strategy: "show with /directive", language: COCKPIT_LANGUAGES[commandState.current.language], rpc: "Balchemy's connection unless set" } });
   };
   const handle = async (outcome: CockpitCommandOutcome) => {
@@ -418,6 +528,8 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
     if (overlayRef.current) { overlayKey(value, key); return; }
     if (key.ctrl && value === "q") { leave({ kind: "quit" }); return; }
     if (key.ctrl && value === "e") { const current = latest.current.card; if (current) leave({ kind: "card", card: current }); return; }
+    // T13 R4: only while the runner is not answering (OFFLINE); the flow takes the start path again (repair, start, unlock). Otherwise ignored.
+    if (key.ctrl && value === "r") { if (latest.current.offline) leave({ kind: "restart" }); return; }
     if (key.ctrl && value === "s") { void openOverlay("settings"); return; }
     if (key.ctrl && value === "n") { void openOverlay("agents"); return; }
     const page = Math.max(1, bodyRowsRef.current - 1);
@@ -438,14 +550,19 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
   const style = theme.style, glyphs = theme.glyphs;
   // Hints hide below 16 rows (`?` still opens the help).
   const hintsShown = height >= 16;
-  // A1: an open card is drawn here (between the conversation and the input) and replaces the chip, notices, prompt and hints;
-  // otherwise a waiting card is one chip line.
-  const openCard = hosted.card ? cardFrameRows(hosted.card, mainWidth, Math.max(7, height - 9)) : undefined;
-  const chip = !openCard && chipCard ? cardChipRow(safeText(cardLabel(chipCard)), mainWidth) : undefined;
+  // A1: an open card is drawn here (between the conversation and the input) and replaces the "Next:" line, notices, prompt and hints;
+  // otherwise T12: one "Next:" line names the card the code chose (Ctrl+E opens it), or says there is nothing to do while armed.
+  const look = cardLook(theme);
+  // Finding 29: a QR code the card frame cannot show whole gets the dedicated QR view over the whole main column until Enter.
+  const qrView = hosted.card ? cardQrRows(hosted.card, mainWidth, Math.max(7, height - 9), height, look) : undefined;
+  if (hosted.card) host?.qrView(hosted.card.id, qrView !== undefined);
+  const openCard = hosted.card ? cardFrameRows(hosted.card, mainWidth, Math.max(7, height - 9), (view) => host?.viewport(hosted.card!.id, view), look) : undefined;
+  const chip = openCard ? undefined : offline ? cardOfflineRow(mainWidth) : chipCard ? cardChipRow(safeText(cardLabel(chipCard)), mainWidth)
+    : side.armed ? cardIdleRow(mainWidth) : undefined;
   const status = openCard ? [] : [notice || chat.notice].map(safeText).filter(Boolean).flatMap((line) => wrapText(line, mainWidth - 1).slice(0, 2).map((row) => ` ${row}`));
   const prompt = openCard ? [] : promptRows(input.value, input.cursorIndex, mainWidth, glyphs);
-  const hints = openCard || !hintsShown ? [] : [fitHints(["Enter send", "? help", ...(chipCard ? ["Ctrl+E card"] : []), "Ctrl+Q leave",
-    ...(layout.sideWidth ? [] : ["/status"]), "Ctrl+S settings", "Ctrl+N agents", "PgUp/PgDn scroll"], mainWidth)];
+  // T12: one hint line; the other keys are on the `?` help.
+  const hints = openCard || !hintsShown ? [] : [fitHints(["Enter send", "? help", "/pause stop buying", "/stop stop all", "Ctrl+Q leave"], mainWidth)];
   const below = openCard ? openCard.length : (chip ? 1 : 0) + status.length + 1 + prompt.length + hints.length;
   const bodyRows = Math.max(3, height - 2 - below);
   bodyRowsRef.current = bodyRows;
@@ -467,7 +584,7 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
   const rightMode = !scrolled && head.right.startsWith(modeView.word) ? modeView.word : "";
   const rule = glyphs.rule.repeat(Math.max(1, Math.floor(mainWidth / displayWidth(glyphs.rule))));
   if (size.height < 12) return <Box width={width}><Text wrap="truncate">Make this window at least 12 rows tall.</Text></Box>;
-  const main = <Box flexDirection="column" width={mainWidth}>
+  const main = qrView ? <Box flexDirection="column" width={mainWidth}><CardFrame rows={qrView} theme={theme} /></Box> : <Box flexDirection="column" width={mainWidth}>
     <Text wrap="truncate">{" "}<Text {...style("control")}>Balchemy</Text>{head.left.slice(" Balchemy".length)}{" ".repeat(headPad)}{rightMode
       ? <><Text {...style(modeView.role)}>{rightMode}</Text>{head.right.slice(rightMode.length)}</> : head.right}</Text>
     <Text wrap="truncate" {...style("muted")}>{rule}</Text>
@@ -510,6 +627,11 @@ export function CockpitScreen(props: CockpitScreenProps): React.ReactElement {
   </Box>;
 }
 
+/** T2: whether the trading wallet holds SOL, from the panel's balance text ("0.5 SOL"); unread or unparsable is unknown, never 0. */
+function fundedFact(balance: string | undefined): boolean | "unknown" {
+  const match = /^([0-9]+(?:\.[0-9]+)?) SOL$/.exec(balance ?? "");
+  return match ? Number(match[1]) > 0 : "unknown";
+}
 /** The text of an open overlay (code-built; Esc closes it). */
 function overlayText(overlay: Overlay, language: CockpitLanguage): string[] {
   switch (overlay.kind) {

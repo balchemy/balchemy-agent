@@ -11,6 +11,10 @@ import type { PrivateSignalPlan, PrivateSignalPlanReason } from "./private-signa
 import type { PrivateSignalAssessment, PrivateAssessmentPretradeReason, PrivateAssessmentNotRequestedReason,
   PrivateAssessmentFailureReason, PrivateAssessmentUnavailableReason } from "./private-signal-job.js";
 import type { PrivateExecutionIntentState, PrivateExecutionOutcomeView } from "./private-execution-intents.js";
+import { privateEntryRuleReasonText } from "./private-typed-rules.js";
+import { privateKernelReasonText } from "./private-kernel-limits.js";
+import { privateDecisionDisplayText, privateJudgmentLamportsSol } from "./private-judgment.js";
+import { PRIVATE_READING_SIZE_TEXT, privateReadingCodeLine } from "./private-readings.js";
 
 interface Options {
   action: "list" | "read"; args: string[]; directory: string;
@@ -80,22 +84,49 @@ const PLAN_REASONS: Record<PrivateSignalPlanReason, string> = {
   amount_unit_unsupported: "The rule amount was not an exact SOL amount.", amount_invalid: "No valid exact buy amount could be selected.",
   setup_policy_missing: "Owner sizing was not configured.",
   native_cap_exceeded: "The selected amount exceeded the recorded native trade cap.", evidence_stale: "Required research evidence was stale or missing.",
+  judgment_not_executing: "AI mode only watches in this version: the AI's decision was recorded and nothing was bought.",
+  caps_required: "AI mode needs a per-trade and a daily SOL limit; one of them was not set.",
+  size_unquoted: "The AI asked for a different buy size, but the words it quoted are not in your strategy or do not state that size, so the buy is held: AI mode follows your strategy and never sizes a buy by itself.",
 };
 const PLAN_GATES: Record<PrivateSignalPlan["unavailableGates"][number], string> = {
   price: "price", balance: "balance", spending_ceiling: "spending ceiling", global_fee: "fee policy", pretrade: "pre-trade checks",
   slippage_policy: "slippage policy", positions: "positions", trade_rate: "trade rate", approval: "approval",
   live_permission: "live permission", signer: "signer", submission: "submission", reconciliation: "reconciliation",
 };
+/** Delivery 3a-2: the multiples of the per-buy amount in words (never "200%"). */
+const MULTIPLE_TEXT: Readonly<Record<number, string>> = Object.freeze({ 20000: "twice", 30000: "three times" });
+/** Owner correction of 28 Nov 2026: an AI-mode amount follows the owner's strategy (the per-buy amount, or a share or, 3a-2, a multiple
+ * quoted from it). The quote is shown only when the builder found it in the saved strategy. */
+function modelAmountSource(sizeBps: number | undefined, judgment: PrivateSignalPlan["judgment"]): string {
+  // Review R1 I5: a plan v3 names the confirmed reading code applied, by its id and its fixed code line (the AI cites, code sizes).
+  if (judgment?.readingsDigest !== undefined) {
+    const rule = judgment.sizeRuleId ?? judgment.baseRuleId ?? null;
+    if (rule === null || sizeBps === undefined || sizeBps === 10000) return "Amount source: your per-buy amount (no confirmed size reading applied).";
+    if (!Object.hasOwn(PRIVATE_READING_SIZE_TEXT, sizeBps)) return "Amount source: unavailable.";
+    const line = privateReadingCodeLine({ kind: "size", value: { bps: sizeBps as keyof typeof PRIVATE_READING_SIZE_TEXT,
+      when: judgment.sizeRuleId ? "condition" : "always" } });
+    return `Amount source: your confirmed reading ${rule}: ${line}`;
+  }
+  const quote = judgment?.sizeQuoteFound === true && typeof judgment.sizeQuote === "string" ? privateDecisionDisplayText(judgment.sizeQuote) : "";
+  if (sizeBps === 10000) return "Amount source: your per-buy amount (AI mode follows your strategy).";
+  if (!quote || sizeBps === undefined) return "Amount source: unavailable.";
+  const size = Object.hasOwn(MULTIPLE_TEXT, sizeBps) ? `${MULTIPLE_TEXT[sizeBps]!} your per-buy amount` : `${sizeBps / 100}% of your per-buy amount`;
+  return `Amount source: ${size}, per your strategy: '${quote}'.`;
+}
 /** Historical parameters remain separate from every outstanding execution gate. */
 export function formatPrivateSignalPlan(plan: Pick<PrivateSignalPlan,
-  "state" | "reason" | "amount" | "slippageBps" | "policy" | "rule" | "risks" | "unavailableGates">): string {
+  "state" | "reason" | "amount" | "slippageBps" | "policy" | "rule" | "risks" | "unavailableGates" | "judgment" | "spendCaps">): string {
   const lines = ["Decision plan", plan.state === "resolved" ? "Parameters resolved; execution unavailable."
     : plan.state === "held" ? "Parameters held; execution unavailable." : "No buy plan for this decision; execution unavailable."];
   if (plan.reason) lines.push(`Reason: ${PLAN_REASONS[plan.reason]}`);
+  // Delivery 3a-2 (plan v2 only; a v1 plan's text is unchanged): the buy and the most per buy that held it, never lowered.
+  if (plan.reason === "native_cap_exceeded" && plan.judgment && plan.spendCaps && plan.amount)
+    lines.push(`Held: ${plan.amount.amountSol} SOL is above your most per buy (${privateJudgmentLamportsSol(plan.spendCaps.perTradeLamports)} SOL); AI mode never lowers a buy.`);
   if (plan.amount) {
     lines.push(`Amount: ${plan.amount.amountSol} SOL`, `Lamports: ${plan.amount.amountBaseUnits}`,
       plan.amount.source === "rule" ? `Amount source: confirmed rule${plan.amount.statementIndex === null ? "" : ` statement ${plan.amount.statementIndex + 1}`}.`
-        : `Amount source: owner sizing policy revision ${plan.policy?.revision ?? "unavailable"}.`);
+        : plan.amount.source === "model" ? modelAmountSource(plan.amount.sizeBps, plan.judgment)
+          : `Amount source: owner sizing policy revision ${plan.policy?.revision ?? "unavailable"}.`);
   } else lines.push(plan.state === "not_applicable" ? "Amount: not applicable to this decision." : "Amount: unresolved; no fallback amount selected.");
   lines.push(`Slippage: ${plan.slippageBps === null ? "unavailable" : `${plan.slippageBps} bps`}`,
     `Sizing policy revision: ${plan.policy?.revision ?? "not configured"}`,
@@ -179,6 +210,20 @@ const FEE_POLICY_TEXT: Readonly<Record<string, string>> = Object.freeze({
   fee_policy_recipient_unknown: "Not bought: the fee would go to an address that is not one of Balchemy's fee wallets built into this runner. "
     + "Nothing was signed or spent.",
 });
+/** A2 T5 (plan section 2.3): the wallet-signed guardrails' own refusals at the reservation (`build:local:<code>`), each naming the limit
+ * that held the buy (the amount is never reduced to fit, decision 4). The per-trade and per-day codes are shared with the legacy caps and
+ * keep their legacy rendering (the code itself names the limit). */
+const GUARDRAIL_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  open_trades_cap_exceeded: "Not bought: your open trades limit is reached (tokens held or being bought). Nothing was spent. "
+    + "A buy into a token already held is not limited by it.",
+  open_exposure_cap_exceeded: "Not bought: this buy would take the SOL in open trades above your guardrail. Nothing was spent.",
+  bankroll_exceeded: "Not bought: this buy would take open trades plus losses so far above your bankroll guardrail. Nothing was spent. "
+    + "Losses start again from 0 only when you sign a new bankroll.",
+  guardrails_unsealed: "Not bought: your signed guardrails could not be verified on this computer, so new buys are held. Nothing was spent; "
+    + "stop-loss and other exits keep running. Sign your guardrails again to resume.",
+  guardrails_check_unavailable: "Not bought: the runner could not yet check with Balchemy whether you signed guardrails for this agent. "
+    + "Nothing was spent; buys resume once the check answers.",
+});
 /** The owner's "max N positions at a time" (private-typed-rules.ts privateMaxPositionsRefusal). */
 function maxPositionsText(reason: string | null): string | null {
   const limit = /^max_positions:([1-9][0-9]{0,3})$/.exec(reason ?? "");
@@ -191,8 +236,16 @@ export function privateExecutionReasonText(reason: string | null): string | null
   if (reason !== null && Object.hasOwn(SYNC_WAIT_TEXT, reason)) return SYNC_WAIT_TEXT[reason]!;
   const positions = maxPositionsText(reason);
   if (positions) return positions;
+  // Stage K (plan 12.2): the owner's most in open trades and daily loss stop, at the entry gate or just before the signature (submit:).
+  const kernel = privateKernelReasonText(reason);
+  if (kernel) return kernel;
+  // Follow-up I2: the owner's typed rules at the build choke point (build:local:rule_*) and just before the signature (submit:rule_*).
+  const rule = privateEntryRuleReasonText(reason);
+  if (rule) return rule;
   const policy = reason?.match(/^build:(?:local|preflight):(fee_policy_[a-z_]+)$/)?.[1];
   if (policy !== undefined && Object.hasOwn(FEE_POLICY_TEXT, policy)) return FEE_POLICY_TEXT[policy]!;
+  const guardrail = reason?.match(/^build:local:([a-z_]+)$/)?.[1];
+  if (guardrail !== undefined && Object.hasOwn(GUARDRAIL_TEXT, guardrail)) return GUARDRAIL_TEXT[guardrail]!;
   const code = reason?.startsWith("build:server:") ? reason.slice("build:server:".length) : null;
   return code !== null && Object.hasOwn(OWNER_APPROVAL_TEXT, code) ? OWNER_APPROVAL_TEXT[code]! : null;
 }

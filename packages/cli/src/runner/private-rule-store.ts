@@ -3,13 +3,28 @@
  * Trusted compilation contexts are closed: the default baseline with no overrides, or that baseline with the owner's
  * explicit approval-off setting (BEHAVIOR_RULE_APPROVAL_OFF_OVERRIDES). Neither a model, an IPC client nor rule text can
  * supply any other override. An `approval` proposal recompiles the exact source of the head it names under the approval
- * context for its setting, so only the approval fields change; it is confirmed like any other proposal. */
+ * context for its setting, so only the approval fields change; it is confirmed like any other proposal.
+ *
+ * Delivery 3a-1 (AI judgment mode): each of the two contexts also exists with `trustedOverrides.judgment: true` (compiler 1.5.0). A
+ * judgment context is accepted for a new proposal only under the judgment entries test seam (`judgmentEntries`; production
+ * PRIVATE_JUDGMENT_ENTRIES_ENABLED is false), but always when a store is read, so a build with the seam off still opens a store written
+ * with it on. An `approval` proposal keeps its parent's mode; a judgment proposal whose rules contain DCA is invalid (M2).
+ *
+ * Data track DR (compiler 1.6.0): the judgment tier has two compiler versions, 1.5.0 and 1.6.0 (data facts). No context here carries
+ * the `dataFacts` override yet, because this runner declares no data fact feature, so every judgment compile is 1.5.0 byte for byte;
+ * a stored 1.6.0 record cannot match a trusted context and reads as state_unavailable (fail closed). Task DW adds the override with its
+ * feature.
+ *
+ * Agent language layer L4 (design 2.4, D-20261129-24, D-20261129-27): each judgment context also exists with the trusted override
+ * `readings` (the owner's confirmed setup readings, compiler 1.7.0). A new edit carries them only under the readings seam
+ * (`judgmentReadings`; production off); an approval keeps its parent's readings; every read accepts them (tolerant reader first). */
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import {
-  BehaviorRuleCompilerService, BEHAVIOR_RULE_APPROVAL_OFF_OVERRIDES, BEHAVIOR_RULE_COMPILER_VERSION, DEFAULT_BEHAVIOR_RULES,
-  isBehaviorRuleRevisionIntegrityValid, replayBehaviorRuleCompilation,
-  validateBehaviorRules, type BehaviorRuleCompilation, type BehaviorRuleRevision,
+  BehaviorRuleCompilerService, BEHAVIOR_RULE_APPROVAL_OFF_OVERRIDES, BEHAVIOR_RULE_COMPILER_VERSION, BEHAVIOR_RULE_JUDGMENT_COMPILER_VERSIONS,
+  BEHAVIOR_RULE_READING_MAX_COUNT, DEFAULT_BEHAVIOR_RULES,
+  coachBehaviorRuleCompilation, compareBehaviorRuleReadingOverrides, isBehaviorRuleRevisionIntegrityValid, normalizeBehaviorRuleReadingOverride,
+  replayBehaviorRuleCompilation, validateBehaviorRules, type BehaviorRuleCompilation, type BehaviorRuleReadingOverride, type BehaviorRuleRevision,
   type BehaviorRules, type BehaviorRuleTrustedOverrides,
 } from "@balchemyai/agent-rules";
 import { exactKeys, isId, isRecord } from "./protocol.js";
@@ -25,8 +40,13 @@ export interface RuleScope { localProfileId: string; agentId: string; chain: "so
 export interface ExpectedRuleHead { expectedRevision: number; expectedRevisionId: `brr_${string}` | null }
 export interface RuleContext { baseRules: BehaviorRules; trustedOverrides: BehaviorRuleTrustedOverrides }
 export type PrivateRuleApprovalSetting = "off" | "on";
+/** Delivery 3a-1: `mode: "judgment"` (an edit only) compiles the owner's text in the AI judgment tier. Absent is the legacy tier, with
+ * the legacy input bytes unchanged. */
+export type PrivateRuleMode = "judgment";
+/** L4 (design 2.4, D-20261129-27): `readings` (an edit with `mode: "judgment"` only; a canonical non-empty list) are the owner's confirmed
+ * setup readings, compiled as the trusted override of compiler 1.7.0. Absent: the input bytes as before. */
 export type ProposeRuleInput = RuleScope & ExpectedRuleHead & { proposalId: string } & (
-  { kind: "edit"; exactSource: string } | { kind: "rollback"; targetRevisionId: `brr_${string}` }
+  { kind: "edit"; exactSource: string; mode?: PrivateRuleMode; readings?: BehaviorRuleReadingOverride[] } | { kind: "rollback"; targetRevisionId: `brr_${string}` }
   | { kind: "approval"; setting: PrivateRuleApprovalSetting }
 );
 /** Whole-document replacement uses this trusted baseline, never the previous head. */
@@ -38,9 +58,61 @@ export function privateRuleApprovalContext(setting: PrivateRuleApprovalSetting):
   return { baseRules: structuredClone(DEFAULT_BEHAVIOR_RULES) as BehaviorRules,
     trustedOverrides: setting === "off" ? { ...BEHAVIOR_RULE_APPROVAL_OFF_OVERRIDES } : {} };
 }
-/** True only for one of the two closed trusted contexts. */
-export function isTrustedPrivateRuleContext(value: unknown): value is RuleContext {
-  try { return equal(value, privateRuleDefaultContext()) || equal(value, privateRuleApprovalContext("off")); } catch { return false; }
+/** Delivery 3a-1: the default (`on`) or approval-off (`off`) context of the AI judgment tier (compiler 1.5.0). */
+export function privateRuleJudgmentContext(approval: PrivateRuleApprovalSetting): RuleContext {
+  const context = privateRuleApprovalContext(approval);
+  return { baseRules: context.baseRules, trustedOverrides: { ...context.trustedOverrides, judgment: true } };
+}
+/** Agent language layer L4 (design 2.4, D-20261129-27): a canonical, non-empty list of the owner's confirmed setup readings (each item in
+ * the shared normal form, strictly ascending, at most BEHAVIOR_RULE_READING_MAX_COUNT), or undefined. */
+export function privateRuleCanonicalReadings(value: unknown): BehaviorRuleReadingOverride[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > BEHAVIOR_RULE_READING_MAX_COUNT) return undefined;
+  const items = value.map(normalizeBehaviorRuleReadingOverride);
+  try {
+    if (items.some((item, index) => item === undefined || !equal(item, value[index])
+      || (index > 0 && compareBehaviorRuleReadingOverrides(items[index - 1]!, item) >= 0))) return undefined;
+  } catch { return undefined; }
+  return items as BehaviorRuleReadingOverride[];
+}
+/** L4: the judgment context of `approval` with the owner's confirmed readings (compiler 1.7.0, D-20261129-27): the closed judgment context
+ * plus the trusted override `readings`. A model, an IPC client or rule text never supplies it: the readings come only from the owner's
+ * typed START on the setup card, and the compiler re-checks every one against the owner's own statements. */
+export function privateRuleReadingsContext(approval: PrivateRuleApprovalSetting, readings: readonly BehaviorRuleReadingOverride[]): RuleContext {
+  const context = privateRuleJudgmentContext(approval);
+  return { baseRules: context.baseRules, trustedOverrides: { ...context.trustedOverrides, readings: structuredClone([...readings]) } };
+}
+/** L4: the confirmed readings a trusted context carries (compiler 1.7.0), or undefined. */
+export function privateRuleContextReadings(value: unknown): BehaviorRuleReadingOverride[] | undefined {
+  return isRecord(value) && isRecord(value.trustedOverrides) && Object.hasOwn(value.trustedOverrides, "readings")
+    ? privateRuleCanonicalReadings(value.trustedOverrides.readings) : undefined;
+}
+/** True only for one of the two closed trusted contexts, or (`judgment` true: a new judgment proposal under the seam, or any read of a
+ * stored record) one of their two judgment variants. L4 (`readings` true, with `judgment`: a new proposal under the readings seam, or any
+ * read of a stored record): one of the two judgment variants with a canonical list of confirmed readings (compiler 1.7.0). */
+export function isTrustedPrivateRuleContext(value: unknown, judgment = false, readings = false): value is RuleContext {
+  try {
+    if (equal(value, privateRuleDefaultContext()) || equal(value, privateRuleApprovalContext("off"))
+      || (judgment && (equal(value, privateRuleJudgmentContext("on")) || equal(value, privateRuleJudgmentContext("off"))))) return true;
+    const confirmed = judgment && readings ? privateRuleContextReadings(value) : undefined;
+    return confirmed !== undefined && (equal(value, privateRuleReadingsContext("on", confirmed)) || equal(value, privateRuleReadingsContext("off", confirmed)));
+  } catch { return false; }
+}
+/** True when a trusted context selects the AI judgment tier. */
+export function isPrivateRuleJudgmentContext(value: RuleContext | null | undefined): boolean {
+  return value?.trustedOverrides.judgment === true;
+}
+/** The approval context of a setting in the given mode (an approval change keeps its parent's mode). L4: a parent with confirmed readings
+ * keeps them, so turning approval off never drops a 1.7.0 head back to the word readers (design 2.4). */
+function approvalContextFor(setting: PrivateRuleApprovalSetting, judgment: boolean, readings?: readonly BehaviorRuleReadingOverride[]): RuleContext {
+  if (judgment && readings !== undefined) return privateRuleReadingsContext(setting, readings);
+  return judgment ? privateRuleJudgmentContext(setting) : privateRuleApprovalContext(setting);
+}
+/** The validation every proposal records and every read recomputes: the shared rule validation, plus M2 (DCA is off in AI mode). It
+ * depends on the rules alone, never on a switch, so a store reads the same under every build. */
+export function privateRuleProposalValidation(rules: BehaviorRules): { valid: boolean; errors: string[] } {
+  const result = validateBehaviorRules(rules);
+  if (rules.judgment !== undefined && rules.dca !== undefined) return { valid: false, errors: [...result.errors, "DCA is off in AI mode"] };
+  return result;
 }
 export interface ConfirmRuleInput extends RuleScope, ExpectedRuleHead {
   operationId: string; proposalId: string; proposalDigest: `sha256:${string}`;
@@ -79,6 +151,13 @@ export class PrivateRuleStoreError extends Error {
 }
 export interface PrivateRuleStoreOptions {
   directory: string; localProfileId: string; agentIds: readonly string[]; assertAvailable(): void;
+  /** Delivery 3a-1 test seam (PrivateJudgmentCapabilities.entries): true lets a new judgment edit be proposed and confirmed. Absent or
+   * false (production) refuses one with `invalid_request`; reading a stored judgment record never depends on it. */
+  judgmentEntries?: boolean;
+  /** Agent language layer L4 test seam (PrivateJudgmentCapabilities readings with entries; production PRIVATE_JUDGMENT_READINGS_ENABLED is
+   * false): true lets a new judgment edit carry confirmed readings (compiler 1.7.0), and a 1.7.0 head take an approval or rollback
+   * proposal. Absent or false refuses them; reading a stored 1.7.0 record never depends on it (tolerant reader, D-20261127-18). */
+  judgmentReadings?: boolean;
 }
 function fail(code: PrivateRuleErrorCode): never { throw new PrivateRuleStoreError(code); }
 function canonical(value: unknown): string {
@@ -99,6 +178,22 @@ function state(revision: BehaviorRuleRevision): ConfirmedRuleState { return revi
 const scopeKeys = ["localProfileId", "agentId", "chain"];
 const expectedKeys = ["expectedRevision", "expectedRevisionId"];
 const compiler = new BehaviorRuleCompilerService();
+
+/** Canary finding 19 (26 Nov 2026): a dry compile of a chat draft under exactly the context an `edit` proposal uses
+ * (privateRuleDefaultContext); nothing is stored. `valid` is the proposal's own validation of the compiled rules. Throws when the
+ * compiler refuses the text outright. */
+export function compilePrivateRuleDraft(exactSource: string, chain: "solana" | "base", mode?: PrivateRuleMode): { compilation: BehaviorRuleCompilation; valid: boolean } {
+  // Delivery 3a-1: `mode` "judgment" dry-compiles exactly as a judgment edit proposal does (the cockpit's draft check).
+  const context = mode === "judgment" ? privateRuleJudgmentContext("on") : privateRuleDefaultContext();
+  const compilation = compiler.compileNaturalLanguage(exactSource, context.baseRules, chain, context.trustedOverrides);
+  return { compilation, valid: privateRuleProposalValidation(compilation.rules).valid };
+}
+/** Whether compiled rules state their own stop-loss (an owner clause or a structured one): the cockpit's rule cards refuse to confirm
+ * rules without one (PRIVATE_RULE_STOP_LOSS_REQUIRED). Throws when the coach cannot read the compilation. */
+export function privateRuleStopLossStated(compilation: BehaviorRuleCompilation): boolean {
+  const coach = coachBehaviorRuleCompilation(compilation);
+  return coach.stopLoss.source === "owner_clause" || coach.stopLoss.source === "structured";
+}
 
 export class PrivateRuleStore {
   private readonly options: PrivateRuleStoreOptions;
@@ -140,7 +235,7 @@ export class PrivateRuleStore {
     const captured = compilation.source.kind === "natural_language" ? compilation.source.compilationContext : null;
     if (!captured) fail("rules_invalid");
     if (!equal(context, captured)) fail("context_conflict");
-    const body = { input, context: captured, compilation, validation: validateBehaviorRules(compilation.rules), createdAt: Date.now() };
+    const body = { input, context: captured, compilation, validation: privateRuleProposalValidation(compilation.rules), createdAt: Date.now() };
     const proposal: RuleProposal = { ...body, proposalDigest: hash("balchemy.private-rule-proposal.v1", body) };
     if (Buffer.byteLength(JSON.stringify(proposal), "utf8") > MAX_PRIVATE_RULE_DOCUMENT_BYTES) fail("proposal_too_large");
     const next = structuredClone(this.snapshot); next.proposals.push(proposal); this.commit(next);
@@ -160,11 +255,14 @@ export class PrivateRuleStore {
     if (proposal.input.expectedRevision !== input.expectedRevision || proposal.input.expectedRevisionId !== input.expectedRevisionId) fail("revision_conflict");
     this.expectHead(input);
     if (this.snapshot.revisions.length >= MAX_PRIVATE_RULE_RECORDS || this.snapshot.receipts.length >= MAX_PRIVATE_RULE_RECORDS) fail("journal_full");
-    if (proposal.compilation.compilerVersion !== BEHAVIOR_RULE_COMPILER_VERSION) fail("compiler_conflict");
+    // A current compiler of the proposal's tier: 1.4.0 for legacy text, 1.5.0 or 1.6.0 for a judgment proposal (its context says which
+    // tier; the fresh compile below binds the exact version).
+    if (isPrivateRuleJudgmentContext(proposal.context) ? !BEHAVIOR_RULE_JUDGMENT_COMPILER_VERSIONS.includes(proposal.compilation.compilerVersion)
+      : proposal.compilation.compilerVersion !== BEHAVIOR_RULE_COMPILER_VERSION) fail("compiler_conflict");
     if (!equal(currentContext, proposal.context)) fail("context_conflict");
     const fresh = this.compileInput(proposal.input, currentContext);
     if (!equal(fresh, proposal.compilation)) fail("context_conflict");
-    if (!proposal.validation.valid || !validateBehaviorRules(fresh.rules).valid) fail("rules_invalid");
+    if (!proposal.validation.valid || !privateRuleProposalValidation(fresh.rules).valid) fail("rules_invalid");
     const nextRevision = input.expectedRevision + 1;
     if (!Number.isSafeInteger(nextRevision)) fail("revision_conflict");
     const transition = { revision: nextRevision, parentRevisionId: input.expectedRevisionId, chain: input.chain };
@@ -207,6 +305,28 @@ export class PrivateRuleStore {
     const found = this.snapshot.revisions.filter((item) => sameScope(item.scope, scope)).at(-1);
     return found ? this.proposalKind(scope, found.proposalId) : null;
   }
+  /** Delivery 3a-1 (M9): true when confirming this stored proposal would switch the agent from a legacy (or empty) head to AI judgment
+   * mode: its compiled rules carry the judgment marker and the current head's do not. Decided from the stored records only (never a
+   * frame), so a rollback onto a judgment target counts too. Throws when the proposal or the head cannot be read. */
+  proposalSwitchesToJudgment(scope: RuleScope, id: string): boolean {
+    this.checkScope(scope); this.assertAvailable();
+    const proposal = this.findProposal(scope, id);
+    if (proposal.compilation.rules.judgment === undefined) return false;
+    const head = this.snapshot.revisions.filter((item) => sameScope(item.scope, scope)).at(-1);
+    return head?.revision.rules.judgment === undefined;
+  }
+  /** Delivery 3a-2 (T5d, review F1): true when this stored proposal's compiled rules are an AI judgment head, whatever the current head is
+   * (an AI to AI edit or a rollback onto a judgment target counts too). Stored records only; throws when it cannot be read. */
+  proposalIsJudgment(scope: RuleScope, id: string): boolean {
+    this.checkScope(scope); this.assertAvailable();
+    return this.findProposal(scope, id).compilation.rules.judgment !== undefined;
+  }
+  /** Delivery 3a-2 (T5d, D-20261129-07): whether the owner typed the worst-case stop in this stored proposal (the rule coach's `owner_clause`,
+   * the same reading as privateStopLossSource over a revision; the compiler's base default never counts). Throws when it cannot be read. */
+  proposalOwnerStop(scope: RuleScope, id: string): boolean {
+    this.checkScope(scope); this.assertAvailable();
+    return coachBehaviorRuleCompilation(this.findProposal(scope, id).compilation).stopLoss.source === "owner_clause";
+  }
   /** Daemon-private owner rule source; never companion/status output. */
   revision(scope: RuleScope, id: string): BehaviorRuleRevision {
     this.checkScope(scope); this.assertAvailable(); return structuredClone(this.findRevision(scope, id).revision);
@@ -240,7 +360,14 @@ export class PrivateRuleStore {
   private parseProposalInput(value: unknown): ProposeRuleInput {
     if (!isRecord(value) || (value.kind !== "edit" && value.kind !== "rollback" && value.kind !== "approval") || !isId(value.proposalId)
       || !exactKeys(value, [...scopeKeys, ...expectedKeys, "proposalId", "kind",
-        value.kind === "edit" ? "exactSource" : value.kind === "rollback" ? "targetRevisionId" : "setting"])) fail("invalid_request");
+        value.kind === "edit" ? "exactSource" : value.kind === "rollback" ? "targetRevisionId" : "setting",
+        ...(value.kind === "edit" && Object.hasOwn(value, "mode") ? ["mode"] : []),
+        ...(value.kind === "edit" && Object.hasOwn(value, "readings") ? ["readings"] : [])])) fail("invalid_request");
+    // Closed and optional; refusing it while the seam is off happens at propose (trustedContextFor/compileInput), never here, so a
+    // build with the seam off still reads a stored judgment proposal.
+    if (Object.hasOwn(value, "mode") && value.mode !== "judgment") fail("invalid_request");
+    // L4: confirmed readings only with the judgment tier, as one canonical non-empty list (the seam is checked at propose, as for `mode`).
+    if (Object.hasOwn(value, "readings") && (value.mode !== "judgment" || privateRuleCanonicalReadings(value.readings) === undefined)) fail("invalid_request");
     this.checkScope(scopeOf(value as unknown as RuleScope)); this.expected(value);
     if (value.kind === "edit") {
       if (typeof value.exactSource !== "string" || !value.exactSource.trim() || value.exactSource.length > 8000
@@ -275,20 +402,57 @@ export class PrivateRuleStore {
    * target revision's own (trusted) context for a rollback. Callers pass it back; propose/confirm re-check it. */
   trustedContextFor(value: ProposeRuleInput): RuleContext {
     const input = this.parseProposalInput(value); this.assertAvailable();
-    if (input.kind === "edit") return privateRuleDefaultContext();
-    if (input.kind === "approval") return privateRuleApprovalContext(input.setting);
+    const readingsSeam = this.options.judgmentEntries === true && this.options.judgmentReadings === true;
+    if (input.kind === "edit") {
+      if (input.mode === "judgment" && this.options.judgmentEntries !== true) fail("invalid_request");
+      // L4: confirmed readings only under the readings seam (production off: refused before anything is compiled or stored).
+      if (input.readings !== undefined && !readingsSeam) fail("invalid_request");
+      return this.expectedContext(input, false)!;
+    }
+    if (input.kind === "approval") {
+      // Turning approval off (which arming needs) never drops a judgment head back to legacy, or the reverse.
+      if (input.expectedRevisionId === null) fail("revision_not_found");
+      const parent = this.findRevision(input, input.expectedRevisionId).revision;
+      const judgment = parent.source.kind === "natural_language" && isPrivateRuleJudgmentContext(parent.source.compilationContext);
+      if (judgment && this.options.judgmentEntries !== true) fail("context_conflict");
+      // L4: a 1.7.0 parent keeps its confirmed readings; it takes an approval change only under the readings seam.
+      const readings = judgment && parent.source.kind === "natural_language" ? privateRuleContextReadings(parent.source.compilationContext) : undefined;
+      if (readings !== undefined && !readingsSeam) fail("context_conflict");
+      return approvalContextFor(input.setting, judgment, readings);
+    }
     const target = this.findRevision(input, input.targetRevisionId).revision;
     const captured = target.source.kind === "natural_language" ? target.source.compilationContext : null;
-    if (!isTrustedPrivateRuleContext(captured)) fail("context_conflict");
+    if (!isTrustedPrivateRuleContext(captured, this.options.judgmentEntries === true, readingsSeam)) fail("context_conflict");
     return structuredClone(captured);
+  }
+  /** The one context a proposal input may be compiled under (a rollback's is checked against its target below). L4: an edit with confirmed
+   * readings compiles under the readings context; an approval under its parent's readings (`parentReadings`). */
+  private expectedContext(input: ProposeRuleInput, judgmentParent: boolean, parentReadings?: readonly BehaviorRuleReadingOverride[]): RuleContext | null {
+    if (input.kind === "edit") {
+      if (input.mode === "judgment" && input.readings !== undefined) return privateRuleReadingsContext("on", input.readings);
+      return input.mode === "judgment" ? privateRuleJudgmentContext("on") : privateRuleDefaultContext();
+    }
+    if (input.kind === "approval") return approvalContextFor(input.setting, judgmentParent, parentReadings);
+    return null;
   }
   private compileInput(input: ProposeRuleInput, context: RuleContext): BehaviorRuleCompilation {
     if (!isRecord(context) || !exactKeys(context, ["baseRules", "trustedOverrides"]) || Buffer.byteLength(canonical(context), "utf8") > 64 * 1024) fail("invalid_request");
-    if (!isTrustedPrivateRuleContext(context)) fail("context_conflict");
-    if (input.kind === "approval" && !equal(context, privateRuleApprovalContext(input.setting))) fail("context_conflict");
-    if (input.kind === "edit" && !equal(context, privateRuleDefaultContext())) fail("context_conflict");
+    const judgmentEntries = this.options.judgmentEntries === true;
+    const readingsSeam = judgmentEntries && this.options.judgmentReadings === true;
+    if (input.kind === "edit" && input.mode === "judgment" && !judgmentEntries) fail("invalid_request");
+    if (input.kind === "edit" && input.readings !== undefined && !readingsSeam) fail("invalid_request");
+    if (!isTrustedPrivateRuleContext(context, judgmentEntries, readingsSeam)) fail("context_conflict");
+    if (input.kind === "approval" && input.expectedRevisionId === null) fail("revision_not_found");
+    const parentRevision = input.kind === "approval" ? this.findRevision(input, input.expectedRevisionId!).revision : null;
+    const judgmentParent = parentRevision?.source.kind === "natural_language" && isPrivateRuleJudgmentContext(parentRevision.source.compilationContext);
+    const parentReadings = judgmentParent && parentRevision?.source.kind === "natural_language"
+      ? privateRuleContextReadings(parentRevision.source.compilationContext) : undefined;
+    const expected = this.expectedContext(input, judgmentParent, parentReadings);
+    if (expected && !equal(context, expected)) fail("context_conflict");
     const target = input.kind === "rollback" ? this.findRevision(input, input.targetRevisionId).revision : null;
-    if (target && target.compilerVersion !== BEHAVIOR_RULE_COMPILER_VERSION) fail("compiler_conflict");
+    // A rollback target is a current compiler of either tier (1.4.0 legacy; 1.5.0 or 1.6.0 judgment).
+    if (target && target.compilerVersion !== BEHAVIOR_RULE_COMPILER_VERSION
+      && !BEHAVIOR_RULE_JUDGMENT_COMPILER_VERSIONS.includes(target.compilerVersion)) fail("compiler_conflict");
     // An approval change keeps the exact source of the head it was proposed against; only the approval fields change.
     if (input.kind === "approval" && input.expectedRevisionId === null) fail("revision_not_found");
     const parent = input.kind === "approval" ? this.findRevision(input, input.expectedRevisionId!).revision : null;
@@ -328,9 +492,16 @@ export class PrivateRuleStore {
       const input = this.parseProposalInput(raw.input);
       if (ids.has(input.proposalId)) fail("state_unavailable"); ids.add(input.proposalId);
       const candidate = raw as unknown as RuleProposal;
-      if (!isTrustedPrivateRuleContext(candidate.context)
-        || (input.kind === "approval" && !equal(candidate.context, privateRuleApprovalContext(input.setting)))
-        || (input.kind === "edit" && !equal(candidate.context, privateRuleDefaultContext()))) fail("state_unavailable");
+      // Read tolerance: the judgment contexts are accepted whatever this build's seam (an approval's mode is checked against its parent
+      // below, once the revisions are known).
+      // L4 read tolerance (D-20261127-18): a judgment context with confirmed readings (compiler 1.7.0) reads whatever this build's seams; an
+      // approval's readings are checked against its parent's below.
+      const candidateReadings = privateRuleContextReadings(candidate.context);
+      if (!isTrustedPrivateRuleContext(candidate.context, true, true)
+        || (input.kind === "approval" && !equal(candidate.context, privateRuleApprovalContext(input.setting))
+          && !equal(candidate.context, privateRuleJudgmentContext(input.setting))
+          && !(candidateReadings !== undefined && equal(candidate.context, privateRuleReadingsContext(input.setting, candidateReadings))))
+        || (input.kind === "edit" && !equal(candidate.context, this.expectedContext(input, false)))) fail("state_unavailable");
       const source = candidate.compilation?.source;
       if (source?.kind !== "natural_language" || (input.kind === "edit" && source.exactSource !== input.exactSource)) fail("state_unavailable");
       // Readback validates the exact historical compiler without upgrading or
@@ -338,7 +509,7 @@ export class PrivateRuleStore {
       const compilation = replayBehaviorRuleCompilation(candidate.compilation);
       if (compilation.chain !== input.chain) fail("state_unavailable");
       if (!equal(compilation, candidate.compilation) || !equal(compilation.source.kind === "natural_language" ? compilation.source.compilationContext : null, candidate.context)
-        || !equal(validateBehaviorRules(compilation.rules), candidate.validation)) fail("state_unavailable");
+        || !equal(privateRuleProposalValidation(compilation.rules), candidate.validation)) fail("state_unavailable");
       const { proposalDigest, ...body } = candidate;
       if (proposalDigest !== hash("balchemy.private-rule-proposal.v1", body)) fail("state_unavailable");
       proposals.push(candidate);
@@ -394,7 +565,11 @@ export class PrivateRuleStore {
       if (proposal.input.kind === "approval") {
         const parentId = proposal.input.expectedRevisionId;
         const parent = revisions.find((item) => sameScope(item.scope, proposal.input) && item.revision.revisionId === parentId);
-        if (!parent || parent.revision.source.exactSource !== proposal.compilation.source.exactSource) fail("state_unavailable");
+        if (!parent || parent.revision.source.exactSource !== proposal.compilation.source.exactSource
+          || parent.revision.source.kind !== "natural_language"
+          || isPrivateRuleJudgmentContext(parent.revision.source.compilationContext) !== isPrivateRuleJudgmentContext(proposal.context)
+          // L4: an approval keeps its parent's confirmed readings exactly (or has none, as its parent).
+          || !equal(privateRuleContextReadings(parent.revision.source.compilationContext) ?? null, privateRuleContextReadings(proposal.context) ?? null)) fail("state_unavailable");
       }
     }
     return { schemaVersion: 1, localProfileId: this.options.localProfileId, proposals, revisions, receipts };

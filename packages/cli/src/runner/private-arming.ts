@@ -18,17 +18,20 @@
  * (or recovers) one approval for the current caps after every other precheck passes, `approval_poll` reads it; neither arms. The
  * check is re-run at `arm`, so an approval that stopped covering (caps raised, new binding) between review and arm refuses. */
 import { createHash, randomUUID } from "node:crypto";
-import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExecutionBinding, type BehaviorRuleRevision } from "@balchemyai/agent-rules";
-import { PRIVATE_RULE_EXECUTION_OPTIONS } from "./private-typed-rules.js";
+import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExitSnapshot, type BehaviorRuleExecutionOptions,
+  type BehaviorRuleExitSnapshot, type BehaviorRuleRevision, type BehaviorRules } from "@balchemyai/agent-rules";
+import { PRIVATE_RULE_LIVE_EXECUTION_OPTIONS } from "./private-typed-rules.js";
+import { privateJudgmentRevision } from "./private-judgment.js";
 import type { RunnerAssessmentRequest, RunnerCapBasis } from "@balchemyai/agent-sdk";
 import type { PrivateAssessmentReceipt } from "./private-assessment.js";
 import { privateApprovalRequired, PRIVATE_EXECUTION_CAPABILITIES, type PrivateExecutionCapabilities } from "./private-execution-gate.js";
 import { parsePrivateArmingRequest, privateArmingFailure, privateArmingSuccess, PRIVATE_ARMING_CHANNEL_ERRORS,
   type PrivateArmingChannelError, type PrivateArmingFee, type PrivateArmingRefusal, type PrivateArmingRequest, type PrivateArmingResponse,
-  type PrivateArmingSummary, type PrivateSpendCapProposalView, type PrivateSpendCapQuote, type PrivateSpendLimitsView } from "./private-arming-protocol.js";
+  type PrivateArmingGuardrailCaps, type PrivateArmingSummary, type PrivateSpendCapProposalView, type PrivateSpendCapQuote, type PrivateSpendLimitsView } from "./private-arming-protocol.js";
 import { privateCapTuple, privateFixedPercentCap, validPrivateCapPair, PRIVATE_SPEND_CAP_BASIS_MAX_AGE_MS, PRIVATE_SPEND_CAP_MAX_LAMPORTS,
   type PrivateCapBasis, type PrivateCapChoice, type PrivateCapRequest, type PrivateCapSetting } from "./private-spend-cap.js";
 import { PRIVATE_ASSESSMENT_INPUT_MINT } from "./private-signal-job.js";
+import type { PrivateGuardrailsServerCheck } from "./private-guardrails-protocol.js";
 import { privateSizingSlippageUsable, type PrivateBuyAmountPolicy } from "./private-sizing.js";
 import { privateRpcClassExecutable, type PrivateEffectiveRpcStatus } from "./private-solana-rpc-settings.js";
 import { PrivateSpendLedgerError, type PrivateSpendLedger, type PrivateSpendStatus } from "./private-spend-ledger.js";
@@ -37,11 +40,14 @@ import { privateOwnerApprovalBasis, PrivateOwnerApprovalError, type PrivateOwner
 import type { PrivateTradingBindingRecord } from "./private-trading-binding.js";
 import type { PrivateAuthorityCheck } from "./private-authority-seal.js";
 import type { TradingWalletStatus } from "./private-trading-keystore-protocol.js";
+import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
+import { privateEffectiveAmountLamports, privateEffectiveStopLossBps, privateGuardrailCap, privateLamportsSol,
+  privateStopLossSource } from "./private-effective-plan.js";
 import type { RuleHead } from "./private-rule-store.js";
 import type { RunnerAgentState, RunnerRequest, RunnerResponse } from "./protocol.js";
 import type { RunnerRuntimeActiveLease } from "./runtime-bridge.js";
 import type { RunnerEntriesHold, RunnerEntriesRelease } from "./state.js";
-import { isPrivateSubmissionTerminal, privateSubmissionArmingCounts, privateSubmissionReleased, PRIVATE_SUBMISSION_MAX_RESENDS,
+import { isPrivateSubmissionTerminal, privateSubmissionArmingCounts, privateSubmissionReleased, privateSubmissionUnrelayed, PRIVATE_SUBMISSION_MAX_RESENDS,
   type PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import { addRunnerAgent } from "./agent-roster.js";
 
@@ -51,9 +57,16 @@ import { addRunnerAgent } from "./agent-roster.js";
  * exits-only arming is refused. Phase 1 audit M1: a buy that already made its first relay plus PRIVATE_SUBMISSION_MAX_RESENDS can never
  * be sent again by this runner, so it does not count (its relay closes at its blockhash expiry; it stays unfinished, so entries stay
  * paused until it resolves). */
-export function privateArmingSubmissionCounts(attempts: readonly PrivateSubmissionAttempt[]): { unfinished: number; copyHolds: number; unrelayed: number;
-  relayableBuys: number } {
-  return { ...privateSubmissionArmingCounts(attempts), relayableBuys: attempts.filter((item) => item.swap.direction === "buy"
+/** A4a C1 (owner decision of 23 Nov 2026, version 2 under D5 only: the daemon passes `releasedUnrelayedFree`): an unrelayed buy whose
+ * wallet lock the witness alone released (private-submission.ts #settleBuys) can never be sent again and no longer holds the sell, so it
+ * is not counted as `unrelayed`: arming then proceeds exits-only (it still counts as unfinished: new entries stay paused until both runs
+ * settle it). Without the option (version 1) the count is exactly privateSubmissionArmingCounts'. */
+export function privateArmingSubmissionCounts(attempts: readonly PrivateSubmissionAttempt[], options: { readonly releasedUnrelayedFree?: boolean } = {}):
+  { unfinished: number; copyHolds: number; unrelayed: number; relayableBuys: number } {
+  const counts = privateSubmissionArmingCounts(attempts);
+  const unrelayed = options.releasedUnrelayedFree === true ? attempts.filter((item) => privateSubmissionUnrelayed(item) && !privateSubmissionReleased(item)).length
+    : counts.unrelayed;
+  return { ...counts, unrelayed, relayableBuys: attempts.filter((item) => item.swap.direction === "buy"
     && !isPrivateSubmissionTerminal(item.state) && item.relay === "open" && !privateSubmissionReleased(item)
     && !(item.submits >= 1 + PRIVATE_SUBMISSION_MAX_RESENDS)).length };
 }
@@ -135,6 +148,19 @@ export interface PrivateArmingOptions {
    * answer) arms for exits only: new entries stay paused until the watermark verifies and the owner resumes them (entries_resume refuses
    * with the code meanwhile); a locked wallet or no wallet refuses. The daemon always supplies it; absent means no watermark check. */
   verifyAuthority?(agentId: string, signal?: AbortSignal): Promise<PrivateAuthorityCheck>;
+  /** A2 guardrails (plan section 2.2): true while the agent is in guardrails mode (a verified guardrails record or the sealed latch). Then
+   * the first_enable approval is not used for arming at all (it covers nothing: entries follow the guardrails latch through
+   * `verifyAuthority`, which holds them as `guardrails_unsealed` until the usage block exists), so an agent whose guardrails broke still
+   * arms for exits only. Never throws in the daemon; absent means legacy. */
+  readGuardrailsMode?(agentId: string): boolean;
+  /** A2 T6 (plan sections 2.4, 2.6), read only in guardrails mode: the sealed latch's verified guardrails (record version, the effective
+   * limits an entry applies and the sealed stop-loss guardrail), or why there are none (`guardrails_missing`: no sealed guardrails record;
+   * `guardrails_unverifiable`: a record or seal that cannot be read or verified). Absent or a throw: unverifiable. */
+  readGuardrails?(agentId: string): PrivateArmingGuardrails;
+  /** A2 security G1 item 3 (display only, outside the digest): why this daemon run's guardrails recovery read did not count (`unanswered`: no
+   * answer; `unverified`: an answer whose evidence did not verify), so the verified guardrails shown are the version sealed on this computer,
+   * not checked against the newest version Balchemy holds. Absent, undefined or a throw: answered (nothing is shown). */
+  readGuardrailsServerCheck?(agentId: string): PrivateGuardrailsServerCheck | undefined;
   arm(input: { id: string; agentId: string; expectedVersion: number }): RunnerResponse;
   /** The daemon's per-agent owner-config guard: `busy` while a change to rules, RPC, sizing or limits is being applied,
    * `generation` bumped when each such change starts and ends. An arm whose generation moved since its first check refuses. */
@@ -142,14 +168,30 @@ export interface PrivateArmingOptions {
   now?(): number;
   /** Test-only seam (see private-execution-gate.ts); production never sets it. */
   capabilities?: PrivateExecutionCapabilities;
+  /** Delivery 3a-2 (T5b): the rule execution options arming derives the head's policy and approval with (the daemon passes the options of
+   * its judgment execution seam). Absent: PRIVATE_RULE_LIVE_EXECUTION_OPTIONS, the production value, under which a judgment head (no
+   * `judgment.v1`) is refused `rules_not_executable`. */
+  liveExecutionOptions?: BehaviorRuleExecutionOptions;
 }
+
+/** A2 T6: what arming reads of the guardrails (PrivateArmingOptions.readGuardrails). */
+export type PrivateArmingGuardrails = { state: "verified"; version: number; limits: RunnerGuardrailsLimits; maxStopLossBps: number }
+  | { state: "unverified"; code: "guardrails_missing" | "guardrails_unverifiable" };
 
 class Refused extends Error { constructor(readonly code: PrivateArmingChannelError) { super(code); } }
 function refuse(code: PrivateArmingRefusal | PrivateArmingChannelError): never { throw new Refused(code); }
 function readOrRefuse<T>(reader: () => T): T { try { return reader(); } catch { return refuse("state_unavailable"); } }
-type PrivateArmingExit = NonNullable<ReturnType<typeof toBehaviorRuleExecutionBinding>>["exitSnapshot"];
+type PrivateArmingExit = BehaviorRuleExitSnapshot;
+/** Delivery 2 A.5: the ONE derivation of the exit snapshot arming binds (its stop-loss and take-profit levels), from the rules alone: the
+ * same `{ stopLossPct: risk.stopLossPct, ...exit }` composition deriveBehaviorRuleExecutionPolicy builds its policy exit from, so the setup
+ * card's compilation (before it is saved) and arming's confirmed revision give the same values. Null: no executable exit. */
+export function privateRuleExitSnapshot(rules: Pick<BehaviorRules, "risk" | "exit">): BehaviorRuleExitSnapshot | null {
+  return toBehaviorRuleExitSnapshot({ stopLossPct: rules.risk.stopLossPct, ...rules.exit });
+}
 
-type Facts = Omit<PrivateArmingSummary, "fee" | "summaryDigest"> & { rpcRevision: number };
+/** `guardrails` (internal, never shown, guardrails mode only): the tuple the digest binds there (A2 T6, plan section 2.4): the record
+ * version, the effective stop-loss and the effective buy amount, or the reason no verified guardrails apply. */
+type Facts = Omit<PrivateArmingSummary, "fee" | "summaryDigest"> & { rpcRevision: number; guardrails?: readonly (string | number)[] };
 /** The facts plus which runner holds an exits-only arm places (internal: never shown; `entriesHold` is what the digest binds). */
 type Evaluated = Facts & { holds: { submissions: boolean; authority: boolean } };
 /** Binds every confirmed fact except the informational fee (plus the RPC endpoint revision, so a changed URL on the same host
@@ -161,14 +203,25 @@ export function privateArmingSummaryDigest(facts: Omit<Facts, "perTrade" | "dail
     privateCapTuple(facts.daily), basisTuple(facts.perTradeBasis), basisTuple(facts.dailyBasis), facts.rulesRevisionId, facts.stopLossBps,
     facts.takeProfitLevels, facts.sizingAmountSol, facts.sizingAmountLamports, facts.sizingSlippageBps,
     // Phase 1: exits-only arming is part of what the owner confirms; an arm without it keeps the v2 digest unchanged.
-    ...(facts.entriesHold ? ["entries_hold", facts.entriesHold] : [])]), "utf8").digest("hex");
+    ...(facts.entriesHold ? ["entries_hold", facts.entriesHold] : []),
+    // A2 T6: guardrails mode binds its own tuple; a legacy arm keeps the v2 digest byte for byte.
+    ...(facts.guardrails ? ["guardrails", ...facts.guardrails] : []),
+    // A2 security G1 item 4: the bankroll, open SOL and open trades in force (guardrails mode, verified only), so a local tightening between
+    // the precheck and the arm is never armed unseen.
+    ...(facts.guardrailCaps ? ["guardrail_caps", capTuple(facts.guardrailCaps.bankroll), capTuple(facts.guardrailCaps.maxOpenExposure),
+      facts.guardrailCaps.maxOpenTrades.kind === "none" ? "none" : facts.guardrailCaps.maxOpenTrades.count] : []),
+    // Review A F-6: an AI judgment head's arm card names its largest buy differently; a legacy arm keeps the digest byte for byte.
+    ...(facts.judgment ? ["judgment"] : []),
+    // Stage K (review K-2): the kernel limits in force; an arm without them keeps the digest byte for byte.
+    ...(facts.kernelCaps ? ["kernel_caps", facts.kernelCaps.openTotal?.lamports ?? "none", facts.kernelCaps.dailyLoss?.lamports ?? "none"] : [])]), "utf8").digest("hex");
 }
+function capTuple(cap: RunnerGuardrailsLimits["bankroll"]): string { return cap.kind === "none" ? "none" : cap.lamports; }
 function basisTuple(basis: PrivateCapBasis | null): unknown[] { return basis ? [basis.percentBps, basis.balanceLamports, basis.observedAt] : ["none"]; }
 function limitsView(status: PrivateSpendStatus): PrivateSpendLimitsView {
   const limits = status.limits;
   return { agentId: status.agentId, revision: limits.revision, perTrade: limits.perTrade, daily: limits.daily, perTradeBasis: limits.perTradeBasis,
     dailyBasis: limits.dailyBasis, utcDay: status.utcDay, spentLamports: status.spentLamports, reservedLamports: status.reservedLamports,
-    remaining: status.remaining };
+    remaining: status.remaining, ...(limits.openTotal ? { openTotal: limits.openTotal } : {}), ...(limits.dailyLoss ? { dailyLoss: limits.dailyLoss } : {}) };
 }
 
 export class PrivateArming {
@@ -202,7 +255,11 @@ export class PrivateArming {
         const pausedArmed = current?.mode === "live_armed" && current.armed === true && current.lifecycle === "idle"
           && current.version === request.expectedVersion && current.entries === "paused";
         const authority = pausedArmed ? await this.#authority(agentId, signal) : undefined;
-        return privateArmingSuccess(request, { kind: "entries_resumed", state: this.#resumeEntries(agentId, request.expectedVersion, authority) });
+        const state = this.#resumeEntries(agentId, request.expectedVersion, authority);
+        // A2 security G1 item 3 (display only): resumed under the version sealed here while the check of the newest one did not count. A resume
+        // that applied has a covering seal; in guardrails mode that seal holds the latch, so the note never reaches a legacy agent.
+        const serverCheck = this.#guardrailsMode(agentId) ? this.#serverCheck(agentId) : undefined;
+        return privateArmingSuccess(request, { kind: "entries_resumed", state, ...(serverCheck ? { serverCheck } : {}) });
       }
       if (request.action === "limits_proposal") {
         const proposal = this.#options.readProposal?.(agentId, request.proposalId, this.#now());
@@ -226,7 +283,8 @@ export class PrivateArming {
           if (basis && !keeps(basis, cap, storedBasis, storedCap) && (basis.observedAt > now || now - basis.observedAt > PRIVATE_SPEND_CAP_BASIS_MAX_AGE_MS)) refuse("basis_stale");
         }
         this.#options.ledger.configure(agentId, { expectedRevision: request.expectedRevision, perTrade: request.perTrade, daily: request.daily,
-          perTradeBasis: request.perTradeBasis, dailyBasis: request.dailyBasis }, now);
+          perTradeBasis: request.perTradeBasis, dailyBasis: request.dailyBasis,
+          ...(request.openTotal ? { openTotal: request.openTotal } : {}), ...(request.dailyLoss ? { dailyLoss: request.dailyLoss } : {}) }, now);
         return privateArmingSuccess(request, { kind: "limits_set", expectedRevision: request.expectedRevision,
           limits: limitsView(this.#options.ledger.status(agentId, now)) });
       }
@@ -236,12 +294,21 @@ export class PrivateArming {
       try {
         if (request.action === "precheck") {
           const sizing = await this.#sizing(agentId, signal);
-          const facts = this.#evaluate(agentId, sizing, true, await this.#authority(agentId, signal));
+          const authority = await this.#authority(agentId, signal);
+          const facts = this.#evaluate(agentId, sizing, true, authority);
           const summaryDigest = privateArmingSummaryDigest(facts);
           const fee = await this.#fee(agentId, facts, signal);
-          const { rpcRevision: _rpcRevision, holds: _holds, ...shown } = facts;
-          void _rpcRevision; void _holds;
-          return privateArmingSuccess(request, { kind: "precheck", summary: { ...shown, fee, summaryDigest } });
+          const { rpcRevision: _rpcRevision, holds: _holds, guardrails: _guardrails, ...shown } = facts;
+          void _rpcRevision; void _holds; void _guardrails;
+          // D2 F5: the reason of an authority hold that is only the unanswered recovery read (switched on, legacy mode), outside the summary
+          // and its digest, so the card names it instead of "settings not sealed". Absent in every other case (the legacy reply is unchanged).
+          const checkPending = authority && !authority.ok && authority.code === "guardrails_check_unavailable" && facts.entriesHold === "authority_unsealed"
+            && facts.limitsRevision !== 0;
+          // A2 security G1 item 3: verified guardrails shown while the check of the newest signed version did not count (display only).
+          const serverCheck = facts.guardrailCaps !== undefined ? this.#serverCheck(agentId) : undefined;
+          return privateArmingSuccess(request, { kind: "precheck", summary: { ...shown, fee, summaryDigest },
+            ...(checkPending ? { holdCode: "guardrails_check_unavailable" as const } : {}),
+            ...(serverCheck ? { serverCheck } : {}) });
         }
         if (request.action === "approval_request") {
           // Every other precheck must pass first (so exits_unavailable still refuses before anything is sent); then exactly the
@@ -286,7 +353,8 @@ export class PrivateArming {
         if (this.#guard(agentId).generation !== generation) refuse("summary_changed");
         const result = this.#options.arm({ id: request.id, agentId, expectedVersion: request.expectedVersion });
         if (result.ok && result.state?.mode === "live_armed") {
-          if (!after.entriesHold) return privateArmingSuccess(request, { kind: "armed", state: result.state });
+          // Delivery 3b T10: a clean arm ends any authority hold an earlier arm of this daemon run left behind (reviewsHeld reads it).
+          if (!after.entriesHold) { this.#authorityHeld.delete(agentId); return privateArmingSuccess(request, { kind: "armed", state: result.state }); }
           // Exits only: new entries pause in the same synchronous step as the arm (no await in between, so no entry step can run).
           const held = this.#holdExitsOnly(agentId, after.holds);
           return held ? privateArmingSuccess(request, { kind: "armed", state: held, exitsOnly: true }) : privateArmingFailure(request, "state_unavailable");
@@ -373,7 +441,7 @@ export class PrivateArming {
     try {
       const check = await verify(agentId, signal);
       if (check.ok === true || check.code === "authority_unsealed" || check.code === "wallet_locked" || check.code === "wallet_missing"
-        || check.code === "state_unavailable") return check;
+        || check.code === "state_unavailable" || check.code === "guardrails_unsealed" || check.code === "guardrails_check_unavailable") return check;
     } catch { /* Fail closed below. */ }
     return { ok: false, code: "state_unavailable" };
   }
@@ -389,6 +457,38 @@ export class PrivateArming {
     }
   }
 
+  /** A2: guardrails mode (a throw reads as guardrails mode: entries then follow the latch, exits still arm). */
+  #guardrailsMode(agentId: string): boolean {
+    try { return this.#options.readGuardrailsMode?.(agentId) === true; } catch { return true; }
+  }
+  /** A2 security G1 item 3: why the recovery read did not count (display only; a throw or any other value reads as answered). */
+  #serverCheck(agentId: string): PrivateGuardrailsServerCheck | undefined {
+    let check: unknown;
+    try { check = this.#options.readGuardrailsServerCheck?.(agentId); } catch { return undefined; }
+    return check === "unanswered" || check === "unverified" ? check : undefined;
+  }
+
+  /** A2 T6: the verified guardrails, or why none apply (an absent reader, a throw or a malformed answer is unverifiable). */
+  #guardrails(agentId: string): PrivateArmingGuardrails {
+    const unverifiable: PrivateArmingGuardrails = { state: "unverified", code: "guardrails_unverifiable" };
+    try {
+      const value = this.#options.readGuardrails?.(agentId);
+      if (value?.state === "verified" && Number.isSafeInteger(value.version) && value.version >= 1 && Number.isSafeInteger(value.maxStopLossBps)
+        && value.maxStopLossBps > 0 && value.maxStopLossBps <= 10_000) return value;
+      if (value?.state === "unverified" && (value.code === "guardrails_missing" || value.code === "guardrails_unverifiable")) return value;
+    } catch { /* Unverifiable below. */ }
+    return unverifiable;
+  }
+  /** A2 T6 (plan section 2.6): in guardrails mode a revision without a stop-loss of its own takes the guardrail's; only when no verified
+   * guardrail supplies one is it refused, with the guardrails' own code instead of `stop_loss_missing`. A2 security F1: `exitsOnly` (arming's
+   * precheck and arm only) never refuses for the guardrails here: unverified guardrails arm the exits-only form (`#limits`: entries held,
+   * open positions keep their own stop), so the plan's own executability below decides. Entries resume and approval_request keep refusing. */
+  #stopLossMissing(agentId: string, exitsOnly = false): void {
+    if (!this.#guardrailsMode(agentId)) refuse("stop_loss_missing");
+    const guardrails = this.#guardrails(agentId);
+    if (guardrails.state !== "verified" && !exitsOnly) refuse(guardrails.code);
+  }
+
   /** The stored owner approval's coverage of these facts; an unreadable store refuses (never "missing"). */
   #coverage(agentId: string, binding: PrivateOwnerApprovalBinding, caps: PrivateOwnerApprovalCaps): PrivateOwnerApprovalCoverage {
     try {
@@ -399,33 +499,74 @@ export class PrivateArming {
   }
 
   /** The confirmed-rules prerequisites of arming and of an entries resume, in arming's order: confirmed, compiled Solana rules
-   * with a stop-loss, an executable exit, not shadow mode, and no per-trade owner approval requirement. */
-  #rules(agentId: string): { revisionId: string; exit: PrivateArmingExit } {
+   * with a stop-loss, an executable exit, not shadow mode, and no per-trade owner approval requirement. `exitsOnly`: arming's precheck and
+   * arm (A2 security F1, see #stopLossMissing). */
+  #rules(agentId: string, exitsOnly = false): { revisionId: string; exit: PrivateArmingExit; revision: BehaviorRuleRevision; judgmentHeld: boolean } {
+    const options = this.#options.liveExecutionOptions ?? PRIVATE_RULE_LIVE_EXECUTION_OPTIONS;
     const { head, revision } = readOrRefuse(() => this.#options.readRules(agentId));
     if (head.state === "empty" || !head.revisionId || !revision) refuse("rules_missing");
     if (head.state !== "compiled" || revision.revisionId !== head.revisionId || revision.chain !== "solana") refuse("rules_not_executable");
     const stopLossPct = revision.rules.risk?.stopLossPct;
-    if (typeof stopLossPct !== "number" || !Number.isFinite(stopLossPct) || stopLossPct === 0) refuse("stop_loss_missing");
-    const policy = deriveBehaviorRuleExecutionPolicy(revision, PRIVATE_RULE_EXECUTION_OPTIONS);
-    const exit = policy ? toBehaviorRuleExecutionBinding(policy)?.exitSnapshot : undefined;
+    if (typeof stopLossPct !== "number" || !Number.isFinite(stopLossPct) || stopLossPct === 0) this.#stopLossMissing(agentId, exitsOnly);
+    const policy = deriveBehaviorRuleExecutionPolicy(revision, options);
+    // Byte-equal to toBehaviorRuleExecutionBinding(policy).exitSnapshot: the policy's exit is exactly this composition of the revision's rules.
+    const exit = policy ? privateRuleExitSnapshot(revision.rules) ?? undefined : undefined;
     if (!policy || !exit) refuse("rules_not_executable");
-    if (!(exit.stopLossBps > 0)) refuse("stop_loss_missing");
+    if (!(exit.stopLossBps > 0)) this.#stopLossMissing(agentId, exitsOnly);
+    // Plan D-14.2: an AI judgment head needs the owner's own worst-case loss stop (a stop clause the owner typed, as the setup limits step
+    // appends it); the compiler's base default (-15 %, DEFAULT_BEHAVIOR_RULES) never counts, nor a source that cannot be told. Read only
+    // after the policy, so a judgment head under the production options still refuses rules_not_executable as before; legacy heads unchanged.
+    // D-20261129-29 (review A F-1 and its follow-up N1): a judgment head never buys in guardrails mode (a guardrail stop or a lowered buy would
+    // replace the owner's own numbers, D-20261128-02); an unreadable mode reads as guardrails mode (#guardrailsMode). Arming (`exitsOnly`) still
+    // arms it, but only in the exits-only form (`judgmentHeld`: #evaluate forces the entries hold, so open positions keep their stop-loss and
+    // take-profit across a restart); an entries resume, the change settle and approval_request refuse. The owner stop keeps the base exits-only
+    // behaviour (#stopLossMissing): required in legacy mode; in the exits-only form each open position keeps the stop it opened with.
+    const judgmentHeld = privateJudgmentRevision(revision) && this.#guardrailsMode(agentId);
+    if (judgmentHeld && !exitsOnly) refuse("judgment_guardrails_unsupported");
+    if (privateJudgmentRevision(revision) && privateStopLossSource(revision) !== "owner_clause") this.#stopLossMissing(agentId, exitsOnly);
     if (policy.shadowMode) refuse("rules_shadow_mode");
-    if (privateApprovalRequired(policy.approval) || !isBehaviorRuleApprovalAutomatic(revision, PRIVATE_RULE_EXECUTION_OPTIONS)) refuse("owner_approval_required");
-    return { revisionId: head.revisionId, exit };
+    if (privateApprovalRequired(policy.approval) || !isBehaviorRuleApprovalAutomatic(revision, options)) refuse("owner_approval_required");
+    return { revisionId: head.revisionId, exit, revision, judgmentHeld };
   }
 
-  /** The answered caps and, with `binding`, the stored owner wallet approval's coverage of them (arming and an entries resume). */
-  #limits(agentId: string, binding: PrivateOwnerApprovalBinding | null): { spend: PrivateSpendStatus; perTrade: PrivateCapChoice; daily: PrivateCapChoice } {
+  /** The answered caps and, with `binding`, the stored owner wallet approval's coverage of them (arming and an entries resume). `exitsOnly`
+   * (arming's precheck and arm only): the A2 T6 decision (a) placeholder below may stand in for caps that were never answered.
+   * `judgmentHeld` (D-20261129-29, N1): a judgment head in guardrails mode always takes that exits-only placeholder, also under verified
+   * guardrails (it never buys there, so no cap is shown or bound as if it applied). */
+  #limits(agentId: string, binding: PrivateOwnerApprovalBinding | null, exitsOnly = false, judgmentHeld = false):
+    { spend: PrivateSpendStatus; perTrade: PrivateCapChoice; daily: PrivateCapChoice; exitsOnlyCaps?: true } {
     const spend = readOrRefuse(() => this.#options.ledger.status(agentId, this.#now()));
+    // A2 T6 (plan section 2.6): in guardrails mode the limits are the signed guardrails (`limits_missing` reads them): verified ones are the
+    // caps shown and bound, and the legacy caps are not needed (and never shown: D2 F4).
+    const guarded = judgmentHeld || this.#guardrailsMode(agentId);
+    const guardrails = guarded ? this.#guardrails(agentId) : undefined;
+    if (guardrails?.state === "verified" && !judgmentHeld) {
+      if (binding) this.#ownerPin(agentId);
+      return { spend, perTrade: privateGuardrailCap(guardrails.limits.maxTrade), daily: privateGuardrailCap(guardrails.limits.daily) };
+    }
+    const unanswered = !spend.configured || spend.limits.perTrade.kind === "unset" || spend.limits.daily.kind === "unset";
+    if (guardrails) {
+      // A2 T6 decision (a), plan section 2.2: a guardrails-mode agent whose signed guardrails do not verify (missing, damaged, older, or a
+      // recovered record not sealed yet) still arms FOR EXITS ONLY, so its open positions keep their stop-loss: no caps are in force (none,
+      // none, limits revision 0) and the caller forces the entries hold. D2 F4 (b): ALWAYS this form, also when legacy caps were answered once
+      // (in guardrails mode they are not the limits, so they are never shown as if they were). Never for an entries resume (the only gate of
+      // the exits-only resume) or approval_request (no first_enable for none/none). Re-verify D2 N1: no owner pin is required here: this
+      // form trusts no owner value at all (no caps, no approval, entries held), and a lost or broken pin (which also makes the guardrails
+      // unverifiable) must never leave open positions without their stop-loss and take-profit.
+      if (!exitsOnly) refuse("guardrails_unsealed");
+      return { spend, perTrade: { kind: "none" }, daily: { kind: "none" }, exitsOnlyCaps: true };
+    }
     // `unset` (never answered) refuses; an explicit `none` is a valid answer.
-    if (!spend.configured || spend.limits.perTrade.kind === "unset" || spend.limits.daily.kind === "unset") refuse("limits_missing");
+    if (unanswered) refuse("limits_missing");
     const perTrade = spend.limits.perTrade as PrivateCapChoice, daily = spend.limits.daily as PrivateCapChoice;
     if (binding) {
       // A2a: the approval is verified against the sealed owner pin's identity; a missing or broken pin is named before the coverage.
       this.#ownerPin(agentId);
-      const coverage = this.#coverage(agentId, binding, { perTrade, daily });
-      if (coverage !== "covered") refuse(coverage);
+      // A2: in guardrails mode a first_enable approval (even `none`) covers nothing and is not asked for.
+      if (!guarded) {
+        const coverage = this.#coverage(agentId, binding, { perTrade, daily });
+        if (coverage !== "covered") refuse(coverage);
+      }
     }
     return { spend, perTrade, daily };
   }
@@ -518,6 +659,7 @@ export class PrivateArming {
     if (hold?.kind === "held" && hold.state.mode === "live_armed" && hold.state.entries === "paused") {
       if (holds.submissions) this.#exitsOnly.set(agentId, hold.state.version);
       if (holds.authority) this.#authorityHeld.set(agentId, hold.state.version);
+      else this.#authorityHeld.delete(agentId);
       try { this.#options.onExitsOnly?.(agentId, "held"); } catch { /* The daemon's next interval reports and reconciles. */ }
       return hold.state;
     }
@@ -544,6 +686,22 @@ export class PrivateArming {
       const state = this.#options.readState(agentId);
       return state?.mode === "live_armed" && state.entries === "paused" && state.version === version;
     } catch { return false; }
+  }
+
+  /** Delivery 3b T10 (D-20261202-08), read-only: true while position reviews must not run for this live_armed agent, so only its stop-loss
+   * and take-profit act: new entries were held by this daemon run for unsealed owner settings or in the exits-only form of D-20261129-29
+   * (both record the authority hold) and are still paused, whatever control moved the version since (an owner pause does not end that hold;
+   * only the owner's entries resume, a clean arm or leaving live_armed does); or the confirmed head is an AI judgment head in guardrails
+   * mode (the D-20261129-29 form itself). An owner pause alone, or an exits-only arm for unresolved trades, is not held. False when the agent
+   * is not live_armed (the reviewer checks that itself). Synchronous; an unreadable fact reads true. */
+  reviewsHeld(agentId: string): boolean {
+    try {
+      const state = this.#options.readState(agentId);
+      if (!state || state.mode !== "live_armed") return false;
+      if (this.#authorityHeld.has(agentId) && state.entries === "paused") return true;
+      const { revision } = this.#options.readRules(agentId);
+      return privateJudgmentRevision(revision) && this.#guardrailsMode(agentId);
+    } catch { return true; }
   }
 
   /** Phase 1: the daemon's periodic check of an exits-only arm. `none`: no such arm; `ended`: a control moved the state (a Hub or CLI
@@ -601,9 +759,10 @@ export class PrivateArming {
     // Decision 12: a public endpoint is shadow-only; live execution needs the owner's own RPC or (owner decision of 17 Nov 2026) the
     // two Balchemy-provided sources.
     if (!privateRpcClassExecutable(rpc.class)) refuse("rpc_public");
-    const { revisionId: rulesRevisionId, exit } = this.#rules(agentId);
+    const { revisionId: rulesRevisionId, exit, revision, judgmentHeld } = this.#rules(agentId, approval);
     // S6 moment 3: the owner's wallet approval must cover this binding and the current caps (verified locally, offline).
-    const { spend, perTrade, daily } = this.#limits(agentId, approval ? { walletBindingId: bound.walletBindingId, tradingWalletAddress: wallet.address } : null);
+    const { spend, perTrade, daily, exitsOnlyCaps } = this.#limits(agentId, approval ? { walletBindingId: bound.walletBindingId, tradingWalletAddress: wallet.address } : null,
+      approval, judgmentHeld);
     if (!sizing) refuse("sizing_missing");
     // A stored size above the execution bound could never buy: refused, never quietly reviewed at a lower slippage.
     if (!privateSizingSlippageUsable(sizing.slippageBps)) refuse("sizing_slippage_above_bound");
@@ -618,6 +777,15 @@ export class PrivateArming {
       if (authority.code === "wallet_locked" || authority.code === "wallet_missing") refuse(authority.code);
       authorityHold = true;
     }
+    // A2 T6 decision (a): the exits-only placeholder caps hold new entries from the same read that produced them, whatever the watermark
+    // answered; only the owner's entries_resume lifts it (once the guardrails verify again, entriesResumeRefusal stops refusing).
+    // D-20261129-29 (N1): a judgment head in guardrails mode arms only this way, and its hold is never lifted under this code (entries resume,
+    // the exits-only release and the change settle all refuse judgment_guardrails_unsupported through #rules).
+    if (exitsOnlyCaps) {
+      if (!o.holdEntries || !o.releaseEntries || !o.disarm) refuse(judgmentHeld ? "judgment_guardrails_unsupported" : "guardrails_unsealed");
+      authorityHold = true;
+    }
+    if (judgmentHeld && !exitsOnlyCaps) refuse("judgment_guardrails_unsupported");
     const submissions = read(() => o.readSubmissions(agentId));
     if (submissions.copyHolds > 0) refuse("copy_unacknowledged");
     // M3.6 D6 K1 and B1: when every unresolved attempt is a trade Balchemy never received, the refusal names that hold (the runner's own
@@ -640,13 +808,42 @@ export class PrivateArming {
     // A2a: an exits-only arm needs the same internal hold, release and ensure-disarm; without them the watermark's own code refuses.
     if (authorityHold && (!o.holdEntries || !o.releaseEntries || !o.disarm)) refuse(authority && !authority.ok ? authority.code : "authority_unsealed");
     const entriesHold = authorityHold ? "authority_unsealed" as const : submissionsHold ? "submission_unresolved" as const : undefined;
+    // A2 T6 (plan section 2.4): in guardrails mode the owner reviews the EFFECTIVE plan (the stop-loss the next position opens with and the
+    // buy size the next buy is lowered to) and the digest binds the record version with both; legacy mode keeps every value and the v2 digest.
+    let stopLossBps = exit.stopLossBps; let sizingAmountSol = sizing.amountSol; let sizingAmountLamports = sizing.amountBaseUnits;
+    // Verified guardrails: the limits shown are the signed record's, so their revision is its version.
+    // The exits-only placeholder shows limits revision 0 (no caps in force; the parser accepts 0 only in this form).
+    let guardrailsTuple: (string | number)[] | undefined; let guardrailsVerified = false; let limitsRevision = exitsOnlyCaps ? 0 : spend.limits.revision;
+    let guardrailCaps: PrivateArmingGuardrailCaps | undefined;
+    if (judgmentHeld || this.#guardrailsMode(agentId)) {
+      const guardrails = this.#guardrails(agentId);
+      // D-20261129-29 (N1): the judgment exits-only form binds its own reason, never the verified record's effective plan (it buys nothing).
+      if (judgmentHeld) guardrailsTuple = ["judgment_guardrails_unsupported"];
+      else if (guardrails.state === "verified") {
+        guardrailsVerified = true; limitsRevision = guardrails.version;
+        // A2 security G1 item 4: the three guardrail values the arm card shows next to the caps (the effective ones entries apply).
+        guardrailCaps = { bankroll: structuredClone(guardrails.limits.bankroll), maxOpenExposure: structuredClone(guardrails.limits.maxOpenExposure),
+          maxOpenTrades: structuredClone(guardrails.limits.maxOpenTrades) };
+        stopLossBps = privateEffectiveStopLossBps(exit.stopLossBps, privateStopLossSource(revision), guardrails.maxStopLossBps);
+        const amount = privateEffectiveAmountLamports(BigInt(sizing.amountBaseUnits), guardrails.limits);
+        if (amount.toString() !== sizing.amountBaseUnits) { sizingAmountLamports = amount.toString(); sizingAmountSol = privateLamportsSol(amount); }
+        guardrailsTuple = [guardrails.version, stopLossBps, sizingAmountLamports];
+      } else guardrailsTuple = [guardrails.code];
+    }
+    // Stage K (review K-2, D-20261202-01): the kernel limits in force, only in legacy mode (no guardrails tuple) with caps in force.
+    const kernelCaps = !guardrailsTuple && !exitsOnlyCaps && (spend.limits.openTotal || spend.limits.dailyLoss)
+      ? { ...(spend.limits.openTotal ? { openTotal: structuredClone(spend.limits.openTotal) } : {}),
+        ...(spend.limits.dailyLoss ? { dailyLoss: structuredClone(spend.limits.dailyLoss) } : {}) } : undefined;
     // Last, synchronously before the caller's arm(): an owner change being applied right now refuses this arm.
     if (this.#guard(agentId).busy) refuse("busy");
     return { holds: { submissions: submissionsHold, authority: authorityHold }, ...(entriesHold ? { entriesHold } : {}), agentId, runtimeVersion: state.version, mode: state.mode, walletAddress: wallet.address, walletBindingId: bound.walletBindingId,
-      rpcHost: rpc.host, rpcRevision: rpc.revision, limitsRevision: spend.limits.revision, perTrade, daily,
-      perTradeBasis: spend.limits.perTradeBasis, dailyBasis: spend.limits.dailyBasis, rulesRevisionId, stopLossBps: exit.stopLossBps,
-      takeProfitLevels: exit.takeProfitLevels.length, sizingAmountSol: sizing.amountSol, sizingAmountLamports: sizing.amountBaseUnits,
-      sizingSlippageBps: sizing.slippageBps };
+      rpcHost: rpc.host, rpcRevision: rpc.revision, limitsRevision, perTrade, daily,
+      // A2 T6: verified guardrails are signed amounts, never a fixed percentage of a balance.
+      perTradeBasis: guardrailsVerified || exitsOnlyCaps ? null : spend.limits.perTradeBasis, dailyBasis: guardrailsVerified || exitsOnlyCaps ? null : spend.limits.dailyBasis,
+      rulesRevisionId, stopLossBps,
+      takeProfitLevels: exit.takeProfitLevels.length, sizingAmountSol, sizingAmountLamports,
+      sizingSlippageBps: sizing.slippageBps, ...(guardrailCaps ? { guardrailCaps } : {}), ...(guardrailsTuple ? { guardrails: guardrailsTuple } : {}),
+      ...(privateJudgmentRevision(revision) ? { judgment: true as const } : {}), ...(kernelCaps ? { kernelCaps } : {}) };
   }
 
   /** One read-only assessment of the configured trade size into the reference mint, for the global fee display only. */

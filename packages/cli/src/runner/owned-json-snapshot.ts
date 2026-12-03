@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { privateOwned, sameIdentity } from "./kernel-lock.js";
 import { isRecord } from "./protocol.js";
+import { isRegisteredSnapshotStore } from "./store-registry.js";
 
 export class OwnedJsonSnapshotError extends Error {
   constructor(readonly code: "state_unavailable" | "snapshot_too_large") {
@@ -58,7 +59,9 @@ export class OwnedJsonSnapshot<T> {
       || options.maximumBytes < 1 || options.maximumBytes > 64 * 1024 * 1024
       || !/^[a-z][a-z0-9.-]{0,100}$/.test(options.snapshotFile)
       || !/^[a-z][a-z0-9.-]{0,100}$/.test(options.markerFile)
-      || options.snapshotFile === options.markerFile || typeof options.assertAvailable !== "function"
+      || options.snapshotFile === options.markerFile
+      // A store `runner recover` does not list would leave a power-loss folder it refuses forever (store-registry.ts): refuse it here, in tests.
+      || !isRegisteredSnapshotStore(options.snapshotFile, options.markerFile) || typeof options.assertAvailable !== "function"
       || typeof options.decode !== "function" || !isRecord(options.marker)) fail();
     this.options = { ...options, marker: structuredClone(options.marker) };
     this.directory = path.resolve(options.directory);

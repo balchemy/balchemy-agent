@@ -12,6 +12,7 @@ import { SOCKET_PROOF_CLIENT_TIMEOUT_MS } from "./private-socket-proof.js";
 import { parsePrivateSolanaRpcSetInput, parsePrivateSolanaRpcStatus, type PrivateSolanaRpcSetInput,
   type PrivateSolanaRpcStatus } from "./private-solana-rpc-settings.js";
 import { parsePrivateBalchemyRpcStatus, type PrivateBalchemyRpcStatus } from "./private-balchemy-rpc.js";
+import { parsePrivateBalchemyGatewayStatus, type PrivateBalchemyGatewayStatus } from "./private-balchemy-gateway.js";
 
 export interface PrivateSolanaRpcBinding {
   channel: "private_solana_rpc"; version: 1; id: string; localProfileId: string; instanceId: string; agentId: string;
@@ -27,8 +28,9 @@ export const PRIVATE_SOLANA_RPC_CHANNEL_ERRORS = ["invalid_request", "profile_co
   "proof_required", "passphrase_rejected", "wallet_locked", "proof_throttled", "cancelled"] as const;
 export type PrivateSolanaRpcChannelError = typeof PRIVATE_SOLANA_RPC_CHANNEL_ERRORS[number];
 /** `provided` (owner decision of 17 Nov 2026, status only): the Balchemy-provided connection of this agent (closed state, provider
- * names). Absent from an older daemon. */
-export type PrivateSolanaRpcData = { kind: "status"; status: PrivateSolanaRpcStatus; provided?: PrivateBalchemyRpcStatus }
+ * names). Absent from an older daemon. `gateway` (A4a, PLAN-A4A §4.5): the same for a version 2 daemon (Balchemy's gateway checked
+ * against the witness; closed states only, never a host, origin or token). At most one of the two; a version 1 daemon sends `provided`. */
+export type PrivateSolanaRpcData = { kind: "status"; status: PrivateSolanaRpcStatus; provided?: PrivateBalchemyRpcStatus; gateway?: PrivateBalchemyGatewayStatus }
   | { kind: "set"; operationId: string; expectedRevision: number; status: PrivateSolanaRpcStatus };
 export type PrivateSolanaRpcResponse = PrivateSolanaRpcBinding & ({ ok: true; data: PrivateSolanaRpcData } | { ok: false; error: PrivateSolanaRpcChannelError });
 
@@ -60,13 +62,17 @@ export function parsePrivateSolanaRpcRequest(value: unknown): PrivateSolanaRpcRe
 export function parsePrivateSolanaRpcResponse(value: unknown): PrivateSolanaRpcResponse {
   exact(value, [...BINDING, "ok"], ["data", "error"]); binding(value);
   if (value.ok === true) {
-    exact(value, [...BINDING, "ok", "data"]); exact(value.data, ["kind", "status"], ["operationId", "expectedRevision", "provided"]);
+    exact(value, [...BINDING, "ok", "data"]); exact(value.data, ["kind", "status"], ["operationId", "expectedRevision", "provided", "gateway"]);
     let status: PrivateSolanaRpcStatus;
     try { status = parsePrivateSolanaRpcStatus(value.data.status, value.agentId as string); } catch { return invalid(); }
     let provided: PrivateBalchemyRpcStatus | undefined;
+    let gateway: PrivateBalchemyGatewayStatus | undefined;
     if (value.data.kind === "status") {
-      exact(value.data, ["kind", "status"], ["provided"]);
+      exact(value.data, ["kind", "status"], ["provided", "gateway"]);
+      // A4a: version 1 (`provided`) or version 2 (`gateway`), never both.
+      if (Object.hasOwn(value.data, "provided") && Object.hasOwn(value.data, "gateway")) invalid();
       if (value.data.provided !== undefined) { try { provided = parsePrivateBalchemyRpcStatus(value.data.provided); } catch { return invalid(); } }
+      if (value.data.gateway !== undefined) { try { gateway = parsePrivateBalchemyGatewayStatus(value.data.gateway); } catch { return invalid(); } }
     } else if (value.data.kind === "set") {
       exact(value.data, ["kind", "status", "operationId", "expectedRevision"]);
       const expected = value.data.expectedRevision;
@@ -74,7 +80,7 @@ export function parsePrivateSolanaRpcResponse(value: unknown): PrivateSolanaRpcR
         || status.endpoint?.revision !== expected + 1) invalid();
     } else invalid();
     bounded(value); return Object.freeze({ ...structuredClone(value), data: Object.freeze({ ...structuredClone(value.data), status,
-      ...(provided ? { provided } : {}) }) }) as unknown as PrivateSolanaRpcResponse;
+      ...(provided ? { provided } : {}), ...(gateway ? { gateway } : {}) }) }) as unknown as PrivateSolanaRpcResponse;
   }
   if (value.ok !== false) invalid();
   exact(value, [...BINDING, "ok", "error"]);

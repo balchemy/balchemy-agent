@@ -4,7 +4,6 @@ export interface CliFlags {
   noColor: boolean;
   json: boolean;
   quiet: boolean;
-  verbose: boolean;
   debug: boolean;
   ci: boolean;
   dryRun: boolean;
@@ -28,7 +27,8 @@ const GLOBAL_FLAG_ALIASES: Record<string, keyof CliFlags> = {
   "--json": "json",
   "--quiet": "quiet",
   "-q": "quiet",
-  "--verbose": "verbose",
+  // --verbose used to be a parsed no-op; it is an alias of --debug so it now has the effect its help text promised.
+  "--verbose": "debug",
   "--debug": "debug",
   "--ci": "ci",
   "--dry-run": "dryRun",
@@ -44,7 +44,6 @@ function defaultFlags(): CliFlags {
     noColor: false,
     json: false,
     quiet: false,
-    verbose: false,
     debug: false,
     ci: false,
     dryRun: false,
@@ -59,7 +58,7 @@ function splitCommandAndArgs(positional: string[]): { commandPath: string[]; arg
 
   if (!first) return { commandPath: [], args: [] };
 
-  if (first === "runner" && ["start", "add", "status", "stop", "arm", "disarm", "shutdown", "recover", "pair", "model", "chat", "result", "model-lock", "model-save", "model-unlock", "model-status", "rules", "intent", "decisions", "decision", "limits", "budget", "sizing", "wallet", "rpc", "trades", "positions", "owner-pin"].includes(second ?? "")) {
+  if (first === "runner" && ["start", "add", "status", "stop", "arm", "disarm", "shutdown", "recover", "pair", "model", "chat", "result", "model-lock", "model-save", "model-unlock", "model-status", "rules", "intent", "decisions", "decision", "limits", "budget", "sizing", "wallet", "rpc", "trades", "positions", "owner-pin", "guardrails", "signals"].includes(second ?? "")) {
     return { commandPath: [first, second as string], args: positional.slice(2) };
   }
 
@@ -114,6 +113,13 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
     }
 
     if (["--per-trade", "--daily"].includes(arg) && positional[0] === "runner" && positional[1] === "wallet") {
+      positional.push(arg);
+      continue;
+    }
+
+    // A2 T7: the wallet-signed guardrails (runner guardrails <id> tighten|raise --bankroll ...).
+    if (["--bankroll", "--per-trade", "--open-sol", "--open-trades", "--stop-loss", "--daily"].includes(arg) && positional[0] === "runner"
+      && positional[1] === "guardrails") {
       positional.push(arg);
       continue;
     }

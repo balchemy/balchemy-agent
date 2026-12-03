@@ -20,15 +20,24 @@ Set up and manage private local agents, connect your model, and review rules and
 ## Quick start
 
 ```bash
-npx balchemy
+npm install -g balchemy@0.10.0
+balchemy
 ```
 
-You can also install it globally and run `balchemy`. It needs Node.js 20 or
-newer on macOS or Linux with glibc. Windows and Alpine/musl are not supported
+Install an exact version, as above, never an unpinned name or the `latest` tag.
+Compare the version with the one named on
+<https://balchemy.ai/docs/hub/agent-onboarding>, which Balchemy keeps current.
+Just want to try it once? `npx balchemy@0.10.0` runs it without installing. The
+install is the primary path because the runner is a long-running process that
+manages a trading wallet, and a cached one-shot copy can run a stale version.
+To update later, install the version that page names the same way and restart
+the runner.
+
+It needs Node.js 20 or newer on macOS or Linux with glibc. Windows and Alpine/musl are not supported
 yet (`balchemy doctor` checks your setup).
 
-Version `0.9.0` pairs with `@balchemyai/agent-sdk@0.9.0` and
-`@balchemyai/agent-rules@1.2.0`.
+Version `0.10.0` pairs with `@balchemyai/agent-sdk@0.10.0` and
+`@balchemyai/agent-rules@2.0.0`.
 
 ## What happens on first run
 
@@ -42,13 +51,15 @@ order:
 3. Daily AI budget in US dollars ($5 by default). It caps the agent's own AI
    API cost per UTC day.
 4. Trading wallet: create or import a local Solana wallet for the agent.
-5. One Hub visit: sign in, link the runner to your Hub account and sign your SOL
-   spend ceiling in the browser.
+5. One Hub visit: sign in, type the code your terminal shows on the pairing
+   page (it links the runner to your Hub account; no code is in the link), and
+   sign your SOL spend ceiling in the browser.
 6. Chat and the setup card (Ctrl+E): strategy and rules (a stop-loss is
    required), signal sources, spend limits, buy size and funding, then one typed
-   confirmation of the whole summary.
-7. Arming is a separate step with its own review, a typed `ARM <agent>` and
-   your passphrase.
+   `START` for the whole summary: it saves everything and starts live trading
+   (your passphrase at most once). The runner compares its own check with the
+   summary first; if anything differs, everything stays saved and the arm card
+   follows, with its own review, a typed `ARM <agent>` and your passphrase.
 
 ## Safety model
 
@@ -65,6 +76,62 @@ order:
   take-profit exits keep running. `/stop` stops everything, exits included.
 - Lowering risk acts at once. Raising it (a higher budget or limit, `/arm`,
   rule changes) opens a card with its own typed confirmation.
+
+## Guardrails (ship switched off)
+
+Five limits you sign with your own wallet are built into the runner: a
+bankroll, the most SOL in one trade, the most SOL in open trades, the most open
+trades and the deepest stop-loss. **The first release that contains them
+ships with them switched off**; earlier releases, including 0.9.0, do not have
+them. Until a later release switches them on, none of these limits is active,
+your agent keeps using the spend ceiling you sign in Hub, and a plan without a
+stop-loss is refused.
+
+Once they are on:
+
+- The limits override your directive. A plan can be stricter than a limit, never
+  looser. The review card shows both numbers where a limit changes the plan.
+- Tightening a limit acts at once; tightening the stop-loss while a position is
+  open asks for your passphrase. Loosening up to what you signed asks for your
+  passphrase, and going above it needs a new wallet signature in Hub.
+- Stop-loss and take-profit exits run only while the computer is on, the runner
+  is running and the wallet is unlocked. A stop-loss is a trigger, not a
+  guarantee; the bankroll is the hard limit.
+- Disarm and Stop from Hub also stop the exits. Anyone who can use your
+  signed-in Hub session can send them.
+- A DCA add is refused while the signed daily limit is no limit.
+- Do not go back to an older CLI after guardrails have been signed. An older CLI
+  cannot read the newer spend record: new buys stay refused, recovery commands
+  do not work, arming for exits only can be refused (which leaves open
+  positions unwatched), and it reports recovery as required when it meets the
+  authority-mark file. Disarm and review open positions first.
+
+## Telemetry
+
+**Status: not active.** No released version of this CLI sends telemetry today.
+A later release is planned to send a small set of error and usage facts to
+Balchemy, and that sending will not be optional and will have no off switch. The
+CLI will show a notice before it sends anything, and it sends nothing until the
+notice has been shown. The privacy text is a draft pending legal review; this
+README makes no claim of legal approval.
+
+What it will send, from closed lists only: an error code and error class,
+stack frames from Balchemy's own packages (file name relative to the package
+and line number),
+CLI, SDK and Node versions, operating system and CPU architecture, command
+names with success or failure and a coarse duration, runner start, stop, crash,
+arm and disarm events, and summary counts of the runner's own blockchain reads
+and checks (per read lane: reads refused for rate limits and those refused by
+the runner's own read budget; buys and DCA orders stopped before signing
+because the price-curve read gave no usable result). There is no install ID,
+account ID or agent ID. Like any request, it reaches Balchemy's servers from
+your IP address; the server keeps a per-address request counter for about a
+minute to limit abuse.
+
+What it never sends: private keys, passwords, passphrases, seed phrases, model
+API keys, your rules or directive text, chats, wallet or token addresses,
+absolute file paths, home-directory names or error message text. Details, storage and retention:
+<https://balchemy.ai/privacy#cli-telemetry>.
 
 ## Cockpit commands
 
@@ -113,6 +180,7 @@ balchemy doctor --runner              # Read-only runner health check
   trading wallet and disarms the agent; unlock the wallet again afterwards.
 - Stop-loss and take-profit exits run only while the computer is on, the runner
   is running and the wallet is unlocked.
+- Disarm and Stop sent from Hub also stop those exits.
 - The runner keeps no log file in this version. Use `runner status`,
   `runner trades`, `runner positions` and `doctor --runner`.
 
@@ -129,7 +197,6 @@ cockpit and the runner commands above are the only way to run an agent.
 
 - [Platform](https://balchemy.ai)
 - [Documentation](https://balchemy.ai/hub/docs)
-- [GitHub](https://github.com/balchemy/balchemy-agent)
 - [npm: balchemy](https://www.npmjs.com/package/balchemy)
 - [X: @balchemyai](https://x.com/balchemyai)
 

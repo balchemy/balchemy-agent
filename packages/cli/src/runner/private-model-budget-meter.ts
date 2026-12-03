@@ -30,7 +30,9 @@ export function privateModelResponseMicroUsd(provider: PrivateBrainProvider, mod
   } catch { return estimateMicroUsd; }
 }
 
-export interface PrivateModelMeterScope { agentId: string; provider: PrivateBrainProvider; model: string }
+/** `keep` (Delivery 3b T10): the micro-USD of today's budget this adapter must leave for position reviews (absent: 0, exactly as before);
+ * a throw refuses the call `state_unavailable` before any provider call. */
+export interface PrivateModelMeterScope { agentId: string; provider: PrivateBrainProvider; model: string; keep?: () => number }
 
 export function meterPrivateModelAdapter(adapter: LlmAdapter, scope: PrivateModelMeterScope, budget: () => PrivateModelBudget): LlmAdapter {
   let model = scope.model;
@@ -43,8 +45,10 @@ export function meterPrivateModelAdapter(adapter: LlmAdapter, scope: PrivateMode
       let estimate: number;
       try { estimate = privateModelCallEstimate(scope.provider, priced, messages, maxTokens ?? ADAPTER_DEFAULT_MAX_TOKENS, captured); }
       catch { throw new PrivateModelBudgetError("invalid_request"); }
-      // Throws model_budget_exhausted, clock_rollback or state_unavailable: the provider is never called then.
-      const reservationId = store.reserve(scope.agentId, estimate);
+      let keep = 0;
+      if (scope.keep) { try { keep = scope.keep(); } catch { throw new PrivateModelBudgetError("state_unavailable"); } }
+      // Throws model_budget_exhausted, review_budget_reserved, clock_rollback or state_unavailable: the provider is never called then.
+      const reservationId = store.reserve(scope.agentId, estimate, keep);
       let actual = estimate;
       try {
         const response = await adapter.chat(messages, maxTokens, options);

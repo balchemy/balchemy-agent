@@ -1,4 +1,5 @@
 import { validateRunnerBrainObservation, validateRunnerKeystoreObservation, type RunnerBrainObservation, type RunnerKeystoreObservation } from "@balchemyai/agent-sdk";
+import { isSolanaAddress } from "./solana-base58.js";
 import { parsePrivateCapSetting, parsePrivateSpendRemaining, privateSpendRemaining, type PrivateCapSetting, type PrivateSpendRemaining } from "./private-spend-cap.js";
 /** Local control only. No credentials, strategy text, signing or trading payloads. The plain control action `arm`
  * is always refused (`execution_unavailable`): arming exists only on the passphrase-verified private arming channel. */
@@ -150,11 +151,10 @@ export type RunnerDcaStatus = { reason: string | null; holds: { mint: string; re
 /** Holds reported per agent (the newest few; the worker keeps at most one per mint). */
 export const RUNNER_DCA_STATUS_MAX_HOLDS = 16;
 const DCA_REASON = /^[a-z0-9_:]{1,96}$/;
-const DCA_MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 function parseDcaStatus(value: unknown): void {
   if (!isRecord(value) || !exactKeys(value, ["reason", "holds"]) || (value.reason !== null && (typeof value.reason !== "string" || !DCA_REASON.test(value.reason)))
     || !Array.isArray(value.holds) || value.holds.length > RUNNER_DCA_STATUS_MAX_HOLDS
-    || value.holds.some((item: unknown) => !isRecord(item) || !exactKeys(item, ["mint", "reason"]) || typeof item.mint !== "string" || !DCA_MINT.test(item.mint)
+    || value.holds.some((item: unknown) => !isRecord(item) || !exactKeys(item, ["mint", "reason"]) || typeof item.mint !== "string" || !isSolanaAddress(item.mint)
       || typeof item.reason !== "string" || !DCA_REASON.test(item.reason))) throw new RunnerProtocolError();
 }
 /** Why the exit worker refuses new buys right now (H1d entry hold); "unavailable" when the worker could not answer (a buy is refused).
@@ -168,7 +168,7 @@ export const RUNNER_EXIT_SUMMARY_HELD_LIMIT = 4;
 /** F2: why S4 has not released a runner dispute yet (process-local, closed set). `wire_blockhash_mismatch` is permanent (never
  * retried); `gate_refused` (halted, disarmed or not the owner's own RPC) is retried only once the gate admits again; every other
  * reason is retried after a back-off. Shown by `runner trades` (per attempt) and `runner status`.
- * SF R10 (owner decision 27, docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md): the same check of a buy Balchemy leaves
+ * SF R10 (owner decision 27, 7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md): the same check of a buy Balchemy leaves
  * unresolved adds `stall_grace` (the first proof held; the 30-minute wait runs), `buy_landed` (the runner's own RPC showed it landed:
  * nothing is released and, like wire_blockhash_mismatch, it is permanent for the process: no later proof runs, so a later absence on
  * an inconsistent RPC can never release it; Balchemy should complete it) and the unproven reasons of the buy proof (R2), none of them
@@ -186,7 +186,7 @@ export function runnerLandingReleaseRetry(reason: RunnerLandingReleaseReason): s
   if (reason === "buy_landed") return "permanent: your RPC showed it landed; nothing is released and it is not checked again in this run, waiting for Balchemy";
   return "retried automatically while armed";
 }
-/** SF2 (docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R2): why the runner has not yet proven, on its own RPC,
+/** SF2 (7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R2): why the runner has not yet proven, on its own RPC,
  * that a buy Balchemy reports failed or expired did not land (process-local, closed set). The first five MAY BE COUNTED (every read
  * succeeded at or past a finalized slot F after the blockhash expired, so the bytes can no longer land): three of them at strictly
  * increasing F, the first and the last at least 10 minutes apart, with the same reason and balance, make the outcome permanent

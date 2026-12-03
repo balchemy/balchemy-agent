@@ -51,8 +51,28 @@ export class TerminalError extends Error {
   }
 }
 
+export function isRecoveryRequired(err: unknown): boolean {
+  return err instanceof Error && err.name === "RunnerLifecycleError" && (err as Error & { code?: unknown }).code === "recovery_required";
+}
+
+/** The runner folder was left by a crash or power loss: say the exact command. Recovery keeps every data file. */
+export function recoveryRequiredError(): TerminalError {
+  return new TerminalError({
+    code: "RUNTIME_ERROR",
+    title: "The local runner needs recovery",
+    cause: "The runner did not exit cleanly last time (a crash or power loss), so it cannot start until it is recovered.",
+    fix: "Run: balchemy runner recover. Your data is kept. Use it only after a crash or power loss; if a runner is running, stop it with: balchemy runner shutdown.",
+    commandSuggestion: "balchemy runner recover",
+    exitCode: 1,
+    retryable: false,
+  });
+}
+
 export function toTerminalError(err: unknown): TerminalError {
   if (err instanceof TerminalError) return err;
+
+  // The runner's lifecycle error (runner/metadata.ts), matched by name and code so that this module loads no runner code.
+  if (isRecoveryRequired(err)) return recoveryRequiredError();
 
   const message = err instanceof Error ? err.message : String(err);
   if (/EACCES|permission denied/i.test(message)) {

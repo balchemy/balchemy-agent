@@ -8,10 +8,11 @@
  * allow automatic entries, and exits keep running throughout. */
 import * as readline from "node:readline";
 import { createHash, randomUUID } from "node:crypto";
-import { BehaviorRuleCompilerService, coachBehaviorRuleCompilation, isBehaviorRuleRevisionIntegrityValid,
-  validateBehaviorRules, type BehaviorRuleCompilation, type BehaviorRuleRevision, type BehaviorRules } from "@balchemyai/agent-rules";
+import { BehaviorRuleCompilerService, isBehaviorRuleRevisionIntegrityValid,
+  validateBehaviorRules, type BehaviorRuleCompilation, type BehaviorRuleReadingOverride, type BehaviorRuleRevision, type BehaviorRules } from "@balchemyai/agent-rules";
 import type { CliFlags } from "../cli-options.js";
 import { TerminalError } from "../errors.js";
+import type { OwnerTextStyle } from "./owner-text.js";
 import { readPrivateBrainTarget } from "./private-brain-client.js";
 import { knownRunnerAgents, runnerNotRunningError } from "./not-running.js";
 import { privateRuleBinding, readPrivateRuleDocument, requestPrivateRule, PrivateRuleRequestError, PrivateRuleTransportError,
@@ -21,10 +22,15 @@ import { parsePrivateRuleRequest, parsePrivateRuleResponse, isRuleDigest, isRule
 import { exactKeys, isId, isRecord } from "./protocol.js";
 import { PRIVATE_EXECUTION_CAPABILITIES } from "./private-execution-gate.js";
 import { parsePrivateChangeEntries, privateChangeEntriesLines, PRIVATE_CHANGE_UNSAVED_TEXT, type PrivateChangeEntries } from "./private-change-entries.js";
-import { isTrustedPrivateRuleContext, privateRuleApprovalContext, privateRuleDefaultContext,
-  type RuleProposal, type RuleHead, type RuleCommitReceipt, type RuleScope, type RuleContext } from "./private-rule-store.js";
+import { isTrustedPrivateRuleContext, privateRuleApprovalContext, privateRuleCanonicalReadings, privateRuleContextReadings, privateRuleDefaultContext,
+  privateRuleJudgmentContext, privateRuleReadingsContext,
+  privateRuleProposalValidation, privateRuleStopLossStated,
+  type PrivateRuleMode, type RuleProposal, type RuleHead, type RuleCommitReceipt, type RuleScope, type RuleContext } from "./private-rule-store.js";
 import { exchangeWithSocketProof, socketProofFailure, socketProofUnlock, terminalSocketProofSecret, type SocketProofSecret } from "./private-socket-proof-client.js";
 import type { PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
+import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
+import { privateGuardrailsCompilationPlan, privateGuardrailsPlanReviewLines, privateGuardrailsPlanRows,
+  PRIVATE_GUARDRAILS_REVIEW_UNREADABLE, PRIVATE_GUARDRAILS_UNDESCRIBED } from "./private-guardrails-text.js";
 
 export type RuleCommand = { agentId: string; chain: "solana" | "base" } & (
   { action: "status" } | { action: "show" } | { action: "edit" } | { action: "review"; proposalId: string }
@@ -35,8 +41,9 @@ export type RuleCommand = { agentId: string; chain: "solana" | "base" } & (
 export interface RulePrompt {
   readonly closed: boolean;
   source(): Promise<string | null>;
-  /** True only for the exact phrase or one of the exact alternates (such as the full operation ID). */
-  confirm(phrase: string, alternates?: readonly string[]): Promise<boolean>;
+  /** True only for the exact phrase or one of the exact alternates (such as the full operation ID). `trimEdges` (F16): leading and
+   * trailing spaces of the typed answer are ignored, nothing else. */
+  confirm(phrase: string, alternates?: readonly string[], options?: ConfirmOptions): Promise<boolean>;
   close(): void;
   /** A2a (optional): a hidden field for the trading-wallet socket proof, asked only when the daemon answers `proof_required` after the
    * typed confirmation (the cockpit card's). The readline CLI prompt has none: the command then opens a raw-mode prompt once it is closed. */
@@ -48,6 +55,23 @@ export const PRIVATE_RULE_REVIEW_UNDESCRIBED = "A rule this review cannot descri
 export const PRIVATE_RULE_UNDESCRIBED_BLOCKED = "These rules contain a rule this review cannot describe in plain words (named above), so they cannot be "
   + "confirmed here. Nothing was changed. Write the directive without that part; the full rule document stays reviewable outside the cockpit "
   + "with the runner's rules command.";
+/** Delivery 3a-1 (M9): the owner text of a confirm refused with `positions_open` (switching to AI mode while armed or with a trade open). */
+export const PRIVATE_RULE_JUDGMENT_POSITIONS_OPEN_TEXT = "Close or sell your open positions and disarm first; AI mode only watches in this version.";
+/** Delivery 3a-2 (T5d, D-20261129-07): the owner text of a confirm refused with `judgment_stop_required` (an AI-mode head without the
+ * worst-case stop you typed, while a position or trade is still open: the head could not be armed to sell it). */
+export const PRIVATE_RULE_JUDGMENT_STOP_REQUIRED_TEXT = "Close or sell your open positions first, or write your own worst-case loss stop into these rules: AI mode needs it to keep automatic exits on your open positions, and an AI-mode rule without it is not accepted while any position is open.";
+/** D-20261129-30 (review A F-2): the owner text of a confirm refused with `judgment_disarm_required` (an AI-mode strategy change of an armed
+ * agent; nothing was held or saved, so new buys and exits run as before). */
+export const PRIVATE_RULE_JUDGMENT_DISARM_TEXT = "This agent is armed, so an AI-mode strategy is not saved now: disarm first, then START. "
+  + "Nothing was changed; the agent keeps running with its current strategy and settings.";
+/** D-20261129-29 (N1): the owner text of a confirm refused with `judgment_guardrails_open` (an AI-mode strategy change in guardrails mode
+ * while a position or trade is open). The mode may come from a guardrails record that is unreadable or not sealed, so never "signed". */
+export const PRIVATE_RULE_JUDGMENT_GUARDRAILS_OPEN_TEXT = "This agent runs under guardrails, and AI mode cannot be combined with them yet: an AI-mode "
+  + "strategy would never buy and could only be armed for exits only. So it is not accepted while a position or trade is still open; those keep "
+  + "the strategy they opened under. Close or sell your open positions first, or keep a rules-only strategy, or remove the guardrails.";
+/** The cause of a rule frame the runner refused with `code`, worded only here (Delivery 3 review F1: the cockpit's setup save matches the
+ * `positions_open` one through this function, so a rewording cannot silently drop it to the unknown-outcome text). */
+export function privateRuleStateCause(code: string): string { return `Local rule state: ${code}.`; }
 const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CHAT_RULE_ID = /^chat-rule-([0-9a-f]{64})$/;
 /** The typed confirmation of one operation (owner decision of 16 Nov 2026). For a random UUID or a chat-drafted proposal's
@@ -58,10 +82,23 @@ export function operationConfirmation(id: string): { phrase: string; alternates:
   const unique = UUID_ID.test(id) ? id : CHAT_RULE_ID.exec(id)?.[1];
   return unique ? { phrase: `CONFIRM ${unique.slice(0, 8)}`, alternates: [full] } : { phrase: full, alternates: [] };
 }
+/** F16 (canary of 26 Nov 2026): the confirm line of an operation phrase. The short form says what the code is, because a bare CONFIRM
+ * cancels. `purpose`: "to save", "to store this revision". */
+export function operationConfirmationText(phrase: string, purpose: string): string {
+  return /^CONFIRM [0-9a-f]{8}$/.test(phrase)
+    ? `Type exactly ${phrase} ${purpose}: type CONFIRM and the 8-character code shown, e.g. ${phrase}. Any other answer cancels.`
+    : `Type exactly ${phrase} ${purpose}; any other answer cancels.`;
+}
+/** F16: a typed operation confirmation with only its leading and trailing spaces removed; case, inner spacing and every other character
+ * still have to match exactly. Used only where the caller opts in (`trimEdges`), never for a passphrase or other typed phrase. */
+export function typedConfirmation(answer: string, trimEdges = false): string { return trimEdges ? answer.replace(/^[ \t]+|[ \t]+$/g, "") : answer; }
+export interface ConfirmOptions { trimEdges?: boolean }
 export interface RuleCommandOptions {
   args: string[]; directory: string; interactive: boolean;
   flags: Pick<CliFlags, "json" | "ci" | "yes" | "force" | "dryRun" | "quiet">;
   write(text: string): void | Promise<void>;
+  /** Cockpit only (finding 31): marks the typed phrase's own line for the card (owner-text.ts); absent on the plain terminal. */
+  ownerText?: OwnerTextStyle;
   transport?: PrivateRuleTransport;
   resolveTarget?(agentId: string, chain: "solana" | "base"): PrivateRuleTarget;
   createPrompt?(): RulePrompt;
@@ -76,16 +113,26 @@ export interface RuleCommandOptions {
    * field (the CLI: a raw-mode prompt once its readline prompt is closed); null: no prompt here. */
   proofSecret?: SocketProofSecret | null;
   walletTransport?: PrivateTradingWalletTransport;
+  /** A2 D2 F2, the CLI command (no `review`): the guardrails in force and the buy size, read once the review is shown. Undefined (legacy,
+   * switched off or no status) adds nothing, so that output is byte for byte as before; otherwise the guardrails lines follow the preview
+   * and a `×` row blocks the confirmation. Re-verify D2 N6: `unreadable` (guardrails mode, no effective limits readable) blocks it too. */
+  guardrails?(agentId: string): Promise<{ limits: RunnerGuardrailsLimits; sizingAmountSol: string | undefined } | "unreadable" | undefined>;
+  /** Delivery 3a-1, `edit` only (the cockpit setup card under the judgment entries seam): the proposal asks for the AI judgment tier
+   * (`mode: "judgment"` in the propose frame; the daemon refuses it while its own seam is off). Absent: the frame is byte for byte as
+   * before. */
+  mode?: PrivateRuleMode;
+  /** Agent language layer L4 (design 2.4, D-20261129-27), `edit` with `mode` "judgment" only: the owner's confirmed setup readings in
+   * canonical form, sent as the propose frame's `readings` (compiler 1.7.0; the daemon refuses them while its readings switch is off).
+   * Absent: the frame is byte for byte as before. */
+  readings?: BehaviorRuleReadingOverride[];
 }
 /** The owner-facing refusal when a rule text states no stop-loss of its own (owner decision of 19 Nov 2026: a missing stop-loss blocks
  * the cockpit's rules confirmation). The base default (-30%) hides a missing clause, so the coach's stop-loss source decides. */
 export const PRIVATE_RULE_STOP_LOSS_REQUIRED = "These rules state no stop-loss. A stop-loss is required before the rules can be confirmed: "
   + "add one, for example \"stop loss at 15%\". Nothing was confirmed.";
 export function privateRuleStopLossRefusal(compilation: BehaviorRuleCompilation): string | undefined {
-  try {
-    const coach = coachBehaviorRuleCompilation(compilation);
-    return coach.stopLoss.source === "owner_clause" || coach.stopLoss.source === "structured" ? undefined : PRIVATE_RULE_STOP_LOSS_REQUIRED;
-  } catch { return "The stop-loss of these rules could not be checked. Nothing was confirmed."; }
+  try { return privateRuleStopLossStated(compilation) ? undefined : PRIVATE_RULE_STOP_LOSS_REQUIRED; }
+  catch { return "The stop-loss of these rules could not be checked. Nothing was confirmed."; }
 }
 export interface RuleCommandResult { kind: string; [key: string]: unknown }
 function invalid(): never {
@@ -115,11 +162,25 @@ function canonical(value: unknown): string {
 function same(a: unknown, b: unknown): boolean { return canonical(a) === canonical(b); }
 function digest(domain: string, value: unknown): string { return `sha256:${createHash("sha256").update(canonical([domain, value])).digest("hex")}`; }
 function scope(target: PrivateRuleTarget): RuleScope { return { localProfileId: target.localProfileId, agentId: target.agentId, chain: target.chain }; }
-/** The one context a proposal of this kind may carry (rollback: any closed trusted context, checked against its target). */
+/** The one context a proposal of this kind may carry (rollback: any closed trusted context, checked against its target). Delivery 3a-1:
+ * a judgment edit carries the judgment context; an approval keeps its parent's mode, which the daemon's store checks, so either mode's
+ * approval context reads here. */
 function expectedContext(input: Record<string, unknown>, context: unknown): RuleContext {
-  if (input.kind === "edit") return privateRuleDefaultContext();
-  if (input.kind === "approval") return privateRuleApprovalContext(input.setting === "off" ? "off" : "on");
-  if (!isTrustedPrivateRuleContext(context)) throw new Error("context");
+  if (input.kind === "edit") {
+    // L4: an edit with confirmed readings carries the readings context (the input's own canonical list).
+    const readings = input.mode === "judgment" && Object.hasOwn(input, "readings") ? privateRuleCanonicalReadings(input.readings) : undefined;
+    if (Object.hasOwn(input, "readings") && readings === undefined) throw new Error("context");
+    if (readings !== undefined) return privateRuleReadingsContext("on", readings);
+    return input.mode === "judgment" ? privateRuleJudgmentContext("on") : privateRuleDefaultContext();
+  }
+  if (input.kind === "approval") {
+    const setting = input.setting === "off" ? "off" : "on";
+    // L4: an approval of a 1.7.0 head keeps its parent's readings (the daemon's store checks them against the parent).
+    const readings = privateRuleContextReadings(context);
+    if (readings !== undefined && same(context, privateRuleReadingsContext(setting, readings))) return privateRuleReadingsContext(setting, readings);
+    return same(context, privateRuleJudgmentContext(setting)) ? privateRuleJudgmentContext(setting) : privateRuleApprovalContext(setting);
+  }
+  if (!isTrustedPrivateRuleContext(context, true, true)) throw new Error("context");
   return structuredClone(context);
 }
 
@@ -154,9 +215,13 @@ export function validateRuleProposal(value: unknown, target: PrivateRuleTarget, 
     const keys = ["localProfileId", "agentId", "chain", "proposalId", "kind", "expectedRevision", "expectedRevisionId"];
     if ((input.kind !== "edit" && input.kind !== "rollback" && input.kind !== "approval") || input.proposalId !== proposalId
       || !same({ localProfileId: input.localProfileId, agentId: input.agentId, chain: input.chain }, scope(target))
-      || !exactKeys(input, [...keys, input.kind === "edit" ? "exactSource" : input.kind === "rollback" ? "targetRevisionId" : "setting"])) throw new Error("binding");
+      || !exactKeys(input, [...keys, input.kind === "edit" ? "exactSource" : input.kind === "rollback" ? "targetRevisionId" : "setting",
+        ...(input.kind === "edit" && Object.hasOwn(input, "mode") ? ["mode"] : []),
+        ...(input.kind === "edit" && Object.hasOwn(input, "readings") ? ["readings"] : [])])
+      || (Object.hasOwn(input, "mode") && input.mode !== "judgment")) throw new Error("binding");
     const base = { ...privateRuleBinding(target), proposalId, expectedRevision: input.expectedRevision, expectedRevisionId: input.expectedRevisionId };
-    parsePrivateRuleRequest(input.kind === "edit" ? { ...base, action: "propose", exactSource: input.exactSource }
+    parsePrivateRuleRequest(input.kind === "edit" ? { ...base, action: "propose", exactSource: input.exactSource,
+      ...(input.mode === "judgment" ? { mode: "judgment" } : {}), ...(Object.hasOwn(input, "readings") ? { readings: input.readings } : {}) }
       : input.kind === "rollback" ? { ...base, action: "rollback", targetRevisionId: input.targetRevisionId }
         : { ...base, action: "approval", setting: input.setting });
     const context = expectedContext(input, value.context);
@@ -166,7 +231,7 @@ export function validateRuleProposal(value: unknown, target: PrivateRuleTarget, 
       || !same(value.context, context)) throw new Error("context");
     const compilation = new BehaviorRuleCompilerService().compileNaturalLanguage(value.compilation.source.exactSource,
       context.baseRules, target.chain, context.trustedOverrides);
-    if (!same(compilation, value.compilation) || !same(validateBehaviorRules(compilation.rules), value.validation)) throw new Error("compilation");
+    if (!same(compilation, value.compilation) || !same(privateRuleProposalValidation(compilation.rules), value.validation)) throw new Error("compilation");
     const { proposalDigest, ...body } = value;
     if (proposalDigest !== digest("balchemy.private-rule-proposal.v1", body)) throw new Error("digest");
     return structuredClone(value) as unknown as RuleProposal;
@@ -178,7 +243,8 @@ function validateRevision(value: unknown, target: PrivateRuleTarget, revisionId:
     const revision = value as unknown as BehaviorRuleRevision;
     if (!isBehaviorRuleRevisionIntegrityValid(revision) || revision.chain !== target.chain || revision.revisionId !== revisionId
       || revision.source.kind !== "natural_language" || !isRuleSource(revision.source.exactSource)
-      || !isTrustedPrivateRuleContext(revision.source.compilationContext) || !validateBehaviorRules(revision.rules).valid) throw new Error("revision");
+      // L4 read tolerance: a 1.7.0 revision (confirmed readings) reads too.
+      || !isTrustedPrivateRuleContext(revision.source.compilationContext, true, true) || !validateBehaviorRules(revision.rules).valid) throw new Error("revision");
     return structuredClone(revision);
   } catch { throw new PrivateRuleTransportError("invalid_document"); }
 }
@@ -260,11 +326,11 @@ export function createRulePrompt(input: NodeJS.ReadableStream = process.stdin, o
       };
       rl.setPrompt("rules> "); rl.prompt();
     }),
-    confirm: (phrase, alternates = []) => new Promise<boolean>((resolve) => {
+    confirm: (phrase, alternates = [], options = {}) => new Promise<boolean>((resolve) => {
       if (closed) { resolve(false); return; }
       if (terminal) rl.write("", { ctrl: true, name: "u" });
       cancel = () => resolve(false);
-      line = (value) => { line = undefined; cancel = undefined; resolve(value === phrase || alternates.includes(value)); };
+      line = (value) => { line = undefined; cancel = undefined; const typed = typedConfirmation(value, options.trimEdges); resolve(typed === phrase || alternates.includes(typed)); };
       rl.setPrompt("approval> "); rl.prompt();
     }),
     close: () => rl.close(),
@@ -357,7 +423,8 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
       if (prompt.closed) return { kind: "cancelled" };
       const request: PrivateRuleRequest = { ...privateRuleBinding(target), proposalId,
         expectedRevision: observed.revision, expectedRevisionId: observed.revisionId,
-        ...(command.action === "edit" ? { action: "propose", exactSource: exactSource! } as const
+        ...(command.action === "edit" ? { action: "propose", exactSource: exactSource!, ...(options.mode === "judgment" ? { mode: "judgment" } : {}),
+          ...(options.mode === "judgment" && options.readings !== undefined ? { readings: options.readings } : {}) } as const
           : command.action === "rollback" ? { action: "rollback", targetRevisionId: command.revisionId } as const
             : { action: "approval", setting: command.setting } as const) };
       let accepted: PrivateRuleData;
@@ -390,10 +457,27 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
     const parent = await readRevision(observed);
     const reviewed = options.review ? options.review(proposal, parent) : approvalDiff(proposal, parent);
     await options.write(reviewed);
-    // Owner decision of 23 Nov 2026: a plain review that names a changed rule it cannot describe blocks the confirmation.
-    if (options.review && reviewed.includes(PRIVATE_RULE_REVIEW_UNDESCRIBED)) {
+    // Owner decision of 23 Nov 2026: a plain review that names a changed rule it cannot describe blocks the confirmation. A2 D2 F2: so does a
+    // guardrails review's `×` row (plan section 2.9).
+    if (options.review && (reviewed.includes(PRIVATE_RULE_REVIEW_UNDESCRIBED) || reviewed.includes(PRIVATE_GUARDRAILS_UNDESCRIBED))) {
       await options.write(`${PRIVATE_RULE_UNDESCRIBED_BLOCKED}\n`);
       return { kind: "review_blocked", proposalId, head: observed, stale: false, validation: proposal.validation, reason: PRIVATE_RULE_UNDESCRIBED_BLOCKED };
+    }
+    // A2 D2 F2: the CLI review in guardrails mode also says what runs under the guardrails (both numbers on each `!` row).
+    if (!options.review && options.guardrails && proposal.input.kind !== "approval" && command.chain === "solana") {
+      const context = await options.guardrails(proposal.input.agentId).catch(() => undefined);
+      if (context === "unreadable") {
+        await options.write(`${PRIVATE_GUARDRAILS_REVIEW_UNREADABLE}\n`);
+        return { kind: "review_blocked", proposalId, head: observed, stale: false, validation: proposal.validation, reason: PRIVATE_GUARDRAILS_REVIEW_UNREADABLE };
+      }
+      if (context) {
+        const rows = privateGuardrailsPlanRows(privateGuardrailsCompilationPlan(proposal.compilation, context.sizingAmountSol), context.limits);
+        await options.write(`${privateGuardrailsPlanReviewLines(rows).join("\n")}\n`);
+        if (rows.some((row) => row.mark === "×")) {
+          await options.write(`${PRIVATE_RULE_UNDESCRIBED_BLOCKED}\n`);
+          return { kind: "review_blocked", proposalId, head: observed, stale: false, validation: proposal.validation, reason: PRIVATE_RULE_UNDESCRIBED_BLOCKED };
+        }
+      }
     }
     const before = parent ? privateRuleApproval(parent.compiled, parent.rules) : "approval_required";
     const after = privateRuleApproval(proposal.compilation.compiled, proposal.compilation.rules);
@@ -424,8 +508,11 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
       await options.write(options.review ? "This revision requires trade approval again, so arming refuses while it applies.\n"
         : `This revision requires trade approval again. To trade automatically within your caps later: balchemy runner rules ${proposal.input.agentId} ${proposal.input.chain} approval off\n`);
     }
-    await options.write(`Type exactly ${phrase} to store this revision; any other answer cancels.\n`);
-    if (!await prompt.confirm(phrase, alternates) || prompt.closed) return { kind: "cancelled", proposalId };
+    // F16: only the operation phrase (CONFIRM and its code) forgives surrounding spaces; APPROVAL OFF/ON stays exact.
+    const operationPhrase = phrase === operation.phrase;
+    await options.write(`${operationPhrase ? operationConfirmationText(phrase, "to store this revision") : `Type exactly ${phrase} to store this revision; any other answer cancels.`}\n`
+      + (options.ownerText ? `${options.ownerText.line("type", phrase)}\n` : ""));
+    if (!await prompt.confirm(phrase, alternates, { trimEdges: operationPhrase }) || prompt.closed) return { kind: "cancelled", proposalId };
     const operationId = randomUUID();
     if (!options.review) await options.write(`Confirmation operation: ${operationId}\nRead its historical receipt: balchemy runner rules ${command.agentId} ${command.chain} receipt ${operationId}\n`);
     if (prompt.closed) return { kind: "cancelled", proposalId };
@@ -451,7 +538,11 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
     }
     catch (error: unknown) {
       if (error instanceof PrivateRuleRequestError) throw new TerminalError({ code: "RUNTIME_ERROR", title: "Rules not confirmed",
-        cause: `Local rule state: ${error.code}.`, fix: `Read the current rules and the operation receipt before another review; do not repeat an unknown confirmation. ${PRIVATE_CHANGE_UNSAVED_TEXT}`,
+        cause: privateRuleStateCause(error.code), fix: error.code === "positions_open" ? `${PRIVATE_RULE_JUDGMENT_POSITIONS_OPEN_TEXT} ${PRIVATE_CHANGE_UNSAVED_TEXT}`
+          : error.code === "judgment_stop_required" ? `${PRIVATE_RULE_JUDGMENT_STOP_REQUIRED_TEXT} ${PRIVATE_CHANGE_UNSAVED_TEXT}`
+          : error.code === "judgment_disarm_required" ? PRIVATE_RULE_JUDGMENT_DISARM_TEXT
+          : error.code === "judgment_guardrails_open" ? `${PRIVATE_RULE_JUDGMENT_GUARDRAILS_OPEN_TEXT} ${PRIVATE_CHANGE_UNSAVED_TEXT}`
+          : `Read the current rules and the operation receipt before another review; do not repeat an unknown confirmation. ${PRIVATE_CHANGE_UNSAVED_TEXT}`,
         commandSuggestion: `balchemy runner rules ${command.agentId} ${command.chain} receipt ${operationId}`, operationId, exitCode: 1 });
       if (!(error instanceof PrivateRuleTransportError)) throw error;
       // Read only. A transport failure never authorizes resending confirmation.
@@ -470,7 +561,7 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
   } catch (error: unknown) {
     if (error instanceof TerminalError) throw error;
     throw new TerminalError({ code: "RUNTIME_ERROR", title: "Private rules unavailable",
-      cause: error instanceof PrivateRuleRequestError ? `Local rule state: ${error.code}.` : "The bound local rule response could not be verified.",
+      cause: error instanceof PrivateRuleRequestError ? privateRuleStateCause(error.code) : "The bound local rule response could not be verified.",
       fix: "Keep existing proposal and operation IDs. Inspect runner status; do not reset private state or repeat an unknown confirmation.", exitCode: 1 });
   } finally { prompt?.close(); }
 }

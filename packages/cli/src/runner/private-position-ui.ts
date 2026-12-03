@@ -24,6 +24,30 @@ import { parsePrivatePositionRequest, privatePositionBinding, requestPrivatePosi
 import { createWalletPrompt, guardTerminalSignals, type WalletPrompt } from "./private-trading-keystore-ui.js";
 import { exchangeWithSocketProof, socketProofFailure, socketProofUnlock, type SocketProofOutcome, type SocketProofSecret } from "./private-socket-proof-client.js";
 import type { PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
+import { PRIVATE_MODEL_EXIT_TEXT, type PrivateModelExitCode } from "./private-exit-triggers.js";
+import { PRIVATE_REVIEW_OUTCOMES, type PrivateAiReview, type PrivateReviewOutcome } from "./private-position-review.js";
+
+/** Delivery 3b T10: the owner text of each review outcome (exhaustive; process-local, shown on the position's AI review line). The exit
+ * worker's AI sell codes keep their own text (PRIVATE_MODEL_EXIT_TEXT, T9). */
+export const PRIVATE_REVIEW_OUTCOME_TEXT: Readonly<Record<PrivateReviewOutcome, string>> = Object.freeze({
+  proposed: "The AI check proposed a sell on your own sell rule; it sells only if the price still holds at the next check and your stop-loss and take-profit do not apply first.",
+  hold: "The AI check found no reason to sell under your sell rules.",
+  review_invalid_output: "The AI check's answer was not in the allowed form (it must cite one of your confirmed sell rules), so nothing was sold.",
+  review_model_unavailable: "The AI check could not reach your AI model, so nothing was sold. Your stop-loss and take-profit still act.",
+  review_budget_exhausted: "Today's AI budget could not pay for the AI check, so nothing was sold. Your stop-loss and take-profit still act.",
+  review_valuation_stale: "The AI check waits for a fresh price of this position (at most 60 seconds old).",
+} satisfies Record<PrivateReviewOutcome, string>);
+const AI_REVIEW_SHARE: Readonly<Record<number, string>> = Object.freeze({ 2500: "a quarter of what is left", 5000: "half of what is left", 10000: "all of it" });
+/** The position's AI review line (Delivery 3b T10), or none. */
+export function privatePositionReviewLine(review: PrivateAiReview | undefined): string[] {
+  if (!review) return [];
+  const text = (PRIVATE_REVIEW_OUTCOMES as readonly string[]).includes(review.outcome)
+    ? PRIVATE_REVIEW_OUTCOME_TEXT[review.outcome as PrivateReviewOutcome] : PRIVATE_MODEL_EXIT_TEXT[review.outcome as PrivateModelExitCode];
+  const share = review.sellBps === null ? "" : ` (sell ${AI_REVIEW_SHARE[review.sellBps] ?? "a share"})`;
+  return [`  AI check ${new Date(review.at).toISOString()}${share}: ${text}`];
+}
+/** A recorded exit's trigger in owner words. Delivery 3a-1 reader: `model_exit` (an AI sell a later version records) reads "AI sell". */
+export function privatePositionTriggerText(trigger: string): string { return trigger === "model_exit" ? "AI sell" : trigger.replace(/_/g, " "); }
 
 export const RESOLVE_POSITION_ACTION = "resolve";
 export const UNMANAGE_POSITION_ACTION = "unmanage";
@@ -158,7 +182,7 @@ export async function runPrivatePositionResolve(options: PrivatePositionResolveO
   try {
     const phrase = `RESOLVE ${positionId}`;
     await options.write([`Held position ${positionId} (${position.holdReason ?? "held"}) of ${position.tokenMint}.`,
-      `Pending ${pending.trigger.replace(/_/g, " ")} exit ${pending.reservationId}: ${pending.units} of ${position.remainingUnits} remaining base units.`,
+      `Pending ${privatePositionTriggerText(pending.trigger)} exit ${pending.reservationId}: ${pending.units} of ${position.remainingUnits} remaining base units.`,
       formatPrivatePositionProof(proof),
       proof.result === "sold"
         ? "Resolving records this exit as completed with the proven proceeds; the position closes if nothing remains."
@@ -348,7 +372,7 @@ function positionLines(agentId: string, item: PrivatePositionView, shown: readon
     : `proceeds ${lamports(item.proceedsLamports)} known plus UNKNOWN proceeds of an exit settled from the wallet balance (no PnL for it)`;
   return [`- ${item.positionId}  ${STATE_TEXT[item.state]}${item.holdReason ? ` (${item.holdReason})` : ""}`,
     `  Mint ${item.tokenMint}: ${item.remainingUnits} of ${item.originalUnits} base units remain; cost ${lamports(item.costLamports)}, ${proceeds}, ${item.exits} exit${item.exits === 1 ? "" : "s"}`,
-    ...(pending ? [`  Pending ${pending.trigger.replace(/_/g, " ")}${pending.level === null ? "" : ` level ${pending.level + 1}`} exit ${pending.reservationId}: ${pending.units} units since ${new Date(pending.createdAt).toISOString()}`] : []),
+    ...(pending ? [`  Pending ${privatePositionTriggerText(pending.trigger)}${pending.level === null ? "" : ` level ${pending.level + 1}`} exit ${pending.reservationId}: ${pending.units} units since ${new Date(pending.createdAt).toISOString()}`] : []),
     ...(settled ? [`  Settled from the wallet balance ${new Date(settled.at).toISOString()} (${settled.reason}, was ${settled.heldFor}): ${settled.result === "sold"
       ? "the exit sold; its proceeds are unknown" : "the exit did not sell; the position was opened again"}`] : []),
     ...(balance ? [balance.reason === "unmanaged_mint"
@@ -364,6 +388,7 @@ function positionLines(agentId: string, item: PrivatePositionView, shown: readon
     ...(item.resolvable && !manualOnly(item.holdReason) && !privateRunnerHoldRechecked(item.holdReason) ? [`  Review, then resolve from a proven chain readback: balchemy runner positions ${agentId} ${RESOLVE_POSITION_ACTION} ${item.positionId}`] : []),
     ...(item.state === "held" && !item.resolvable ? ["  The runner retries this hold automatically from its own chain readback."] : []),
     ...sameMintBlock(item, shown),
+    ...privatePositionReviewLine(item.aiReview),
     `  Created ${new Date(item.createdAt).toISOString()}, updated ${new Date(item.updatedAt).toISOString()}`];
 }
 /** F-M36-D15-SF11: a build without automatic exits (for example after a downgrade from one with them). The positions are the last
@@ -384,7 +409,7 @@ function exitsOffText(agentId: string, ledger: PrivatePositionExitsOffLedger | u
     const pending = item.pendingExit;
     return [`- ${item.positionId}  ${STATE_TEXT[item.state]}${item.holdReason ? ` (${item.holdReason})` : ""}: NO stop-loss or take-profit in this version`,
       `  Mint ${item.tokenMint}: ${item.remainingUnits} of ${item.originalUnits} base units remain; cost ${lamports(item.costLamports)}`,
-      ...(pending ? [`  Pending sell (${pending.trigger.replace(/_/g, " ")}${pending.level === null ? "" : ` level ${pending.level + 1}`} exit ${pending.reservationId}): ${pending.units} units since ${new Date(pending.createdAt).toISOString()}.`,
+      ...(pending ? [`  Pending sell (${privatePositionTriggerText(pending.trigger)}${pending.level === null ? "" : ` level ${pending.level + 1}`} exit ${pending.reservationId}): ${pending.units} units since ${new Date(pending.createdAt).toISOString()}.`,
         `  Waiting: this version never settles or retries it. If it was sent it may already have landed (balchemy runner trades ${agentId}); its result is applied to this position after you upgrade to a version with automatic exits.`] : [])];
   });
   return [`Local positions for ${agentId}: automatic exits are off in this version. ${count} recorded by a version with automatic exits ${ledger.total === 1 ? "is" : "are"} still open, with NO stop-loss or take-profit while this version runs.`,

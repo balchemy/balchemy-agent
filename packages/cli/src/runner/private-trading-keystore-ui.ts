@@ -11,8 +11,9 @@ import { isId } from "./protocol.js";
 import { knownRunnerAgents, runnerNotRunningError } from "./not-running.js";
 import { readPrivateBrainTarget, type PrivateBrainTarget } from "./private-brain-client.js";
 import { readPairingWallet } from "./pairing-identity.js";
-import { encodeTradingWalletSecret, generateTradingWalletSecret, parseTradingWalletSecret, sealTradingWallet,
-  tradingWalletAddress } from "./private-trading-keystore.js";
+import { encodeTradingWalletSecret, generateTradingWalletSecret, parseTradingWalletSecret, PrivateTradingKeystoreError, revealTradingWalletSecret,
+  sealTradingWallet, tradingWalletAddress } from "./private-trading-keystore.js";
+import type { OwnerTextRole, OwnerTextStyle } from "./owner-text.js";
 import { privateTradingWalletBinding, requestPrivateTradingWallet, PrivateTradingWalletTransportError,
   type PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
 import { privateTradingBindingFrame, requestPrivateTradingBinding, type PrivateTradingBindingTransport } from "./private-trading-binding-client.js";
@@ -22,7 +23,7 @@ import { isTradingWalletPassphrase, normalizeTradingWalletPassphrase, parsePriva
   type PrivateTradingWalletError, type PrivateTradingWalletRequest, type PrivateTradingWalletResponse,
   type TradingWalletEnvelope, type TradingWalletStatus } from "./private-trading-keystore-protocol.js";
 
-export const TRADING_WALLET_ACTIONS = ["create", "import", "unlock", "lock", "status", "recover", "bind"] as const;
+export const TRADING_WALLET_ACTIONS = ["create", "import", "unlock", "lock", "status", "recover", "bind", "reveal"] as const;
 export type TradingWalletAction = typeof TRADING_WALLET_ACTIONS[number];
 export interface WalletPrompt {
   readonly closed: boolean;
@@ -48,13 +49,19 @@ export interface PrivateTradingWalletCommandOptions {
   guardSignals?(cleanup: () => void): () => void;
   /** Phase 2 one passphrase (owner decision of 19 Nov 2026), cockpit only: the passphrase the owner chose for the model key in this
    * cockpit run (typed twice) or that just unlocked it. create/import use it instead of asking for a new one; unlock tries it instead
-   * of asking, and a wrong one returns `shared_passphrase_rejected` (nothing changed) so the caller asks for the wallet's own. */
+   * of asking, and a wrong one returns `shared_passphrase_rejected` (nothing changed) so the caller asks for the wallet's own. `reveal`
+   * never uses it: showing the key always needs the passphrase typed fresh at its own hidden prompt. */
   passphrase?: string;
+  /** Cockpit only (finding 31): marks the lines to type or copy, the warnings and the results for the card (owner-text.ts); absent on
+   * the plain terminal, whose text is unchanged. */
+  ownerText?: OwnerTextStyle;
 }
 export type PrivateTradingWalletCancel = "input_closed" | "backup_not_confirmed" | "import_not_confirmed" | "recovery_not_confirmed"
   | "passphrase_policy" | "passphrase_mismatch" | "shared_passphrase_rejected"
   /** A2a: the keystore refused the unlock after too many wrong passphrases in a row (proof_throttled); nothing was tried. */
-  | "unlock_throttled";
+  | "unlock_throttled"
+  /** K6 reveal: the typed passphrase did not open the sealed key; nothing was shown. */
+  | "reveal_passphrase_rejected";
 /** `unavailable`: the binding could not be read; never shown as unbound. */
 export type TradingWalletBindingStatus = TradingWalletBindingView | { state: "unavailable" };
 export type PrivateTradingWalletCommandResult = { kind: "dry_run"; agentId: string; action: TradingWalletAction }
@@ -62,6 +69,8 @@ export type PrivateTradingWalletCommandResult = { kind: "dry_run"; agentId: stri
   | { kind: "locked" | "unlocked" | "recovered"; agentId: string; wallet: TradingWalletStatus }
   | { kind: "bound"; agentId: string; wallet: TradingWalletStatus; binding: Extract<TradingWalletBindingView, { state: "bound" }> }
   | { kind: "created"; agentId: string; origin: "generated" | "imported"; wallet: TradingWalletStatus }
+  /** K6: the secret key was shown again (after a fresh passphrase) and cleared from the screen; nothing was changed. */
+  | { kind: "revealed"; agentId: string; wallet: TradingWalletStatus }
   | { kind: "cancelled"; agentId: string; action: TradingWalletAction; reason: PrivateTradingWalletCancel }
   /** For create/import, `address` is the key that may or may not have been saved: never fund it until status confirms. */
   | { kind: "outcome_unknown"; agentId: string; action: TradingWalletAction; address?: string };
@@ -128,7 +137,7 @@ function bindingRefused(code: PrivateTradingBindingError): never {
 }
 function invalid(): never {
   throw new TerminalError({ code: "RUNTIME_ERROR", title: "Invalid trading wallet command",
-    cause: "Use runner wallet <agent> create | import | unlock | lock | status | recover | bind.",
+    cause: "Use runner wallet <agent> create | import | unlock | lock | status | recover | bind | reveal.",
     fix: "Secrets and passphrases are accepted only at the hidden terminal prompt. --yes, --force and --quiet are not supported.", exitCode: 2 });
 }
 function unavailable(): never {
@@ -208,9 +217,9 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
   const { agentId, action } = command;
   if (options.flags.yes || options.flags.force || options.flags.quiet) invalid();
   if (options.flags.dryRun) return { kind: "dry_run", agentId, action };
-  if (["create", "import", "unlock", "recover", "bind"].includes(action) && (!options.interactive || options.flags.json || options.flags.ci)) {
+  if (["create", "import", "unlock", "recover", "bind", "reveal"].includes(action) && (!options.interactive || options.flags.json || options.flags.ci)) {
     throw new TerminalError({ code: "TERMINAL_UNSUPPORTED_TUI", title: "Interactive wallet terminal required",
-      cause: "Creating, importing, unlocking, recovering and binding a trading wallet require a real terminal (hidden input and typed confirmations; bind shows what it links).",
+      cause: "Creating, importing, unlocking, recovering, binding and showing the key of a trading wallet require a real terminal (hidden input and typed confirmations; bind shows what it links).",
       fix: "Run without --json or --ci in a terminal. Wallet status and lock support JSON and non-interactive use.", exitCode: 2 });
   }
   let target: PrivateBrainTarget;
@@ -286,6 +295,10 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
       if (current.state === "held") refused("state_unavailable");
       if (current.state === "unlocked") return { kind: "unlocked", agentId, wallet: current };
     }
+    if (action === "reveal") {
+      if (current.state === "absent") refused("wallet_missing");
+      if (current.state === "held") refused("state_unavailable");
+    }
   }
 
   if (action === "bind") {
@@ -324,6 +337,10 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
     prompt.close();
   });
   const cancelled = (reason: PrivateTradingWalletCancel): PrivateTradingWalletCommandResult => ({ kind: "cancelled", agentId, action, reason });
+  /** Finding 31: a line marked for the cockpit card; the plain terminal keeps the text exactly as it is. */
+  const marked = (role: OwnerTextRole, text: string): string => (options.ownerText ? options.ownerText.line(role, text) : text);
+  /** K6: Esc in the cockpit card; the plain terminal's raw prompt ends with Ctrl+C. */
+  const cancelKey = options.ownerText ? "Esc" : "Ctrl+C";
   let passphrase: string | undefined;
   /** A new passphrase, typed twice: up to PASSPHRASE_ATTEMPTS tries with a plain reason after each failed one. */
   const choosePassphrase = async (): Promise<string | { reason: PrivateTradingWalletCancel }> => {
@@ -354,12 +371,35 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
       await options.write([`Recover an interrupted trading wallet create for ${agentId}`,
         "This removes only an initialization marker that has no encrypted wallet record. It never deletes an encrypted wallet.",
         "If any encrypted record or in-flight file exists, recovery is refused and nothing changes.",
-        `Type exactly ${phrase} to continue; any other answer cancels.`, ""].join("\n"));
+        `Type exactly ${phrase} to continue; any other answer cancels.`, ...(options.ownerText ? [marked("type", phrase)] : []), ""].join("\n"));
       const answer = await prompt.line("recover> ");
       if (answer === null || prompt.closed) return cancelled("input_closed");
       if (answer !== phrase) return cancelled("recovery_not_confirmed");
       const wallet = mutationResult(await exchange(request({ action: "recover" })));
       return wallet === "unknown" ? { kind: "outcome_unknown", agentId, action } : { kind: "recovered", agentId, wallet };
+    }
+    if (action === "reveal") {
+      // K6: the key is shown again only after the passphrase typed here and now (never a passphrase this run already holds), then only
+      // after Enter; the screen is cleared once it is saved. The key is decrypted in this process; nothing is sent or written.
+      await options.write([`Show the secret key of ${agentId}'s trading wallet`, `Address: ${"address" in current ? current.address : ""}`,
+        marked("warn", "Anyone who has the secret key can take the funds. Make sure nobody else can see this screen."),
+        "Type your passphrase to open the key on this computer (it is not stored).", ""].join("\n"));
+      const typed = await prompt.secret("Passphrase (hidden): ");
+      if (typed === null || prompt.closed) return cancelled("input_closed");
+      let key: string;
+      try { key = await revealTradingWalletSecret(path.dirname(target.socketPath), { localProfileId: target.localProfileId, agentId }, typed); }
+      catch (error: unknown) {
+        if (error instanceof PrivateTradingKeystoreError && (error.code === "unlock_failed" || error.code === "invalid_request")) return cancelled("reveal_passphrase_rejected");
+        if (error instanceof PrivateTradingKeystoreError && error.code === "wallet_missing") return refused("wallet_missing");
+        return refused("state_unavailable");
+      }
+      const show = await prompt.line("Press Enter to show the secret key: ");
+      if (show === null || prompt.closed) return cancelled("input_closed");
+      shown = true;
+      await options.write(["Secret key:", marked("type", key), "", `Press Enter when you are done. ${cancelKey} also clears it.`, ""].join("\n"));
+      await prompt.line("Press Enter when done: ");
+      await options.write(CLEAR_SCREEN); shown = false;
+      return { kind: "revealed", agentId, wallet: current };
     }
     if (action === "unlock" && options.passphrase !== undefined) {
       // The cockpit's one passphrase: tried once, never stored; a wrong one changes nothing and the caller asks for this wallet's own.
@@ -399,19 +439,26 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
       }
       secret = (options.generateSecret ?? generateTradingWalletSecret)();
       address = tradingWalletAddress(secret);
-      const phrase = `BACKED UP ${agentId}`;
+      // Cockpit UX T5: the key appears only after the owner presses Enter; Esc (or EOF) before that discards it unseen.
+      // K6 (owner decision of 27 Nov 2026): one key confirms the backup (no typed phrase); the key can be shown again later with the passphrase.
+      await options.write([`New trading wallet for ${agentId}`, `Address: ${address}`, "",
+        "This step asks for: nothing to type. Press Enter to show the key, then Enter again once you saved it.",
+        "Next you will see this wallet's secret key (not shown yet).",
+        marked("warn", "Anyone who has it can take the funds. Save it in a password manager or write it down before you continue."),
+        "It also imports into Phantom or Solflare if you ever need the funds without Balchemy. This is a new trading wallet, separate from "
+          + "your main wallet and your Hub wallet. You can show it again later with your passphrase "
+          + `(/backup in the cockpit, or balchemy runner wallet ${agentId} reveal).`,
+        "Do not fund this address yet: it is saved only when this step finishes.",
+        "Make sure nobody else can see this screen.", ""].join("\n"));
+      const reveal = await prompt.line("Press Enter to show the secret key: ");
+      if (reveal === null || prompt.closed) return cancelled("input_closed");
       shown = true;
-      await options.write([`New Solana trading wallet for ${agentId}`, `Address: ${address}`, "",
-        "Secret key (base58, shown once; the Phantom/Solflare import format):", encodeTradingWalletSecret(secret), "",
-        "Anyone with this secret key can move every asset in this wallet. Write it down offline now.",
-        "Balchemy never stores it unencrypted and cannot recover it. This is a new hot wallet, not your main or pairing wallet.",
-        "Do not fund this address yet: it is saved only when this command finishes, and verified only by a later unlock.",
-        `Type exactly ${phrase} after storing it; any other answer discards this key.`, ""].join("\n"));
-      const answer = await prompt.line("backup> ");
+      await options.write(["Secret key:", marked("type", encodeTradingWalletSecret(secret)), "",
+        `Press Enter after you have saved the key. ${cancelKey} cancels (nothing is kept).`, ""].join("\n"));
+      const answer = await prompt.line("Press Enter when saved: ");
       await options.write(CLEAR_SCREEN); shown = false;
       if (answer === null || prompt.closed) return cancelled("input_closed");
-      if (answer !== phrase) return cancelled("backup_not_confirmed");
-      await options.write(`Backup confirmed for ${agentId}. Address: ${address} (not saved yet)\n`);
+      await options.write(`${marked("ok", `Backup confirmed for ${agentId}.`)} Address: ${address} (not saved yet)\n`);
     } else {
       await options.write([`Import an existing Solana key as the trading wallet for ${agentId}`,
         "Warning: an imported key may also exist in other wallets, apps or backups. Anyone holding a copy can move this wallet's funds; Balchemy cannot detect that.",
@@ -435,7 +482,8 @@ export async function runPrivateTradingWalletCommand(options: PrivateTradingWall
       // Every agent's pairing wallet and trading wallet, checked by the daemon before confirmation.
       await preflight(address);
       const phrase = `IMPORT ${agentId}`;
-      await options.write([`Derived address: ${address}`, `Type exactly ${phrase} to use this key as ${agentId}'s trading wallet; any other answer cancels.`, ""].join("\n"));
+      await options.write([`Derived address: ${address}`, `Type exactly ${phrase} to use this key as ${agentId}'s trading wallet; any other answer cancels.`,
+        ...(options.ownerText ? [marked("type", phrase)] : []), ""].join("\n"));
       const answer = await prompt.line("import> ");
       if (answer === null || prompt.closed) return cancelled("input_closed");
       if (answer !== phrase) return cancelled("import_not_confirmed");
@@ -479,6 +527,7 @@ const CANCEL_TEXT: Partial<Record<PrivateTradingWalletCancel, string>> = {
   shared_passphrase_rejected: "the model key's passphrase does not unlock this wallet",
   passphrase_mismatch: "the two passphrases did not match",
   unlock_throttled: "too many wrong passphrases in a row; wait a few minutes, then unlock again",
+  reveal_passphrase_rejected: "that passphrase did not open this wallet's key; nothing was shown. Check Caps Lock and keyboard layout",
 };
 export function formatPrivateTradingWalletResult(result: PrivateTradingWalletCommandResult): string {
   const boundary = "A trading wallet alone never trades; live trading needs a separate arm step.";
@@ -490,6 +539,7 @@ export function formatPrivateTradingWalletResult(result: PrivateTradingWalletCom
       `Do not fund ${result.address ? `address ${result.address}` : "this address"} until balchemy runner wallet ${result.agentId} status shows it locked or unlocked with this exact address, then unlock it to verify.`,
       "Keep the secret key backup. Do not run create or import again until status is confirmed."] : []),
     `Read the current state before anything else: balchemy runner wallet ${result.agentId} status`, ""].join("\n");
+  if (result.kind === "revealed") return [`The secret key of ${result.agentId}'s trading wallet was shown and cleared from the screen. Nothing was changed.`, ""].join("\n");
   if (result.kind === "cancelled") return [`Trading wallet ${result.action} cancelled (${CANCEL_TEXT[result.reason] ?? result.reason.replace(/_/g, " ")}). Nothing was saved or sent.`,
     ...(result.action === "create" ? ["Wallet not created. If a key was shown, it was NOT saved; do not fund it. Run create again for a new wallet."] : []), ""].join("\n");
   const heading = result.kind === "created" ? [`Trading wallet ${result.origin === "imported" ? "imported" : "created"} and saved encrypted on this device.`]

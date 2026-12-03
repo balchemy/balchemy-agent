@@ -15,7 +15,7 @@ export type RunnerCeilingTarget = RunnerRuntimeTarget;
 export interface RunnerCeilingReadRequest { version: 1; walletBindingId: string; tradingWalletAddress: string }
 export type RunnerCeilingReadExpectedTarget = RunnerCeilingTarget & { epoch: number; request: RunnerCeilingReadRequest };
 export type RunnerCeilingReadNonce = RunnerProofNonce<"balchemy.local-agent.approval.first-enable-ceiling-read.v1">;
-/** Lamport amounts as canonical decimal strings: 1 <= perTrade <= daily, perTrade <= 10 SOL, daily <= 100 SOL. */
+/** Lamport amounts as canonical decimal strings: 1 <= perTrade <= daily, perTrade <= 10 SOL, daily <= 10 SOL. */
 export interface RunnerCeilingProposal { proposalId: string; perTradeLamports: string; dailyLamports: string; createdAt: string; expiresAt: string }
 interface RunnerEnvelope { version: 1; requestDigest: string; agentId: string; bindingDigest: string; instanceId: string; epoch: number }
 export type RunnerCeilingReadResponse = RunnerEnvelope & ({ state: "none"; proposal: null } | { state: "proposed"; proposal: RunnerCeilingProposal });
@@ -25,9 +25,10 @@ export interface RunnerCeilingClientConfig extends RunnerCeilingTarget {
   apiBaseUrl: string; readSigner: RunnerCeilingReadSigner; timeoutMs?: number; fetchFn?: typeof fetch;
 }
 
-/** The backend's ceiling bounds (lamports); a runner may apply stricter ones of its own. */
+/** The backend's ceiling bounds (lamports); a runner may apply stricter ones of its own. The daily bound is the executable daily cap
+ * (10 SOL; D-20261129-18). */
 export const RUNNER_CEILING_PER_TRADE_MAX_LAMPORTS = 10_000_000_000n;
-export const RUNNER_CEILING_DAILY_MAX_LAMPORTS = 100_000_000_000n;
+export const RUNNER_CEILING_DAILY_MAX_LAMPORTS = 10_000_000_000n;
 export const RUNNER_CEILING_PROPOSAL_TTL_MS = 30 * 60_000;
 const PATH = "/nest/local-agents/first-enable-ceiling/runner";
 const READ_PURPOSE = "balchemy.local-agent.approval.first-enable-ceiling-read.v1" as const;

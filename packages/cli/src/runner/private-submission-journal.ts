@@ -7,20 +7,20 @@
  * An attempt whose message Balchemy saw land under another signature (observedSignature: the wallet key signed outside
  * this runner, which never re-signs) holds its wallet: admit refuses copy_unacknowledged, and the attempt is never evicted,
  * until the owner acknowledges it (copyAcknowledgedAt, the only change a terminal attempt accepts).
- * F2 release (owner decision 13 of 11 Nov 2026, docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md): a relay-closed `runner:`
+ * F2 release (owner decision 13 of 11 Nov 2026, 7d86a880:docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md): a relay-closed `runner:`
  * dispute whose bytes the runner proved can no longer land after a finalized slot F carries landingClosed (write-once, set only
  * by closeLanding, called only by S4 after two proofs). Its state stays `disputed`; it no longer holds its wallet
  * (privateSubmissionHoldsWallet), is immutable like a terminal attempt (only acknowledgeCopies may still change it) and is never
  * evicted. The key is omitted while null, so a journal without a release is written exactly as before; an older runner, whose
  * closed key set lacks it, fails closed (state_unavailable) only on a journal that holds a release.
- * SF R10 (owner decision 27 of 11 Nov 2026, docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md): closeLanding also
+ * SF R10 (owner decision 27 of 11 Nov 2026, 7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md): closeLanding also
  * accepts a buy Balchemy leaves unresolved (privateSubmissionStalledBuy; never one Balchemy saw finalized). Its release only frees
  * the wallet; unlike a released dispute it stays open to server truth: status may still move it (to a negative state the runner
  * then proves, to facts_pending or `completed`, or to a dispute), while landingClosed itself never changes. A released buy that became a `runner:` dispute is immutable like an F2
  * release. A released attempt is never evicted while it is not terminal; once terminal (Balchemy's `completed` committed, R4's proven
  * negative, or the owner's close-out) its outcome is settled by evidence and it may be evicted like any terminal attempt, subject to
  * the caller's `retain` (S4 keeps a completed released buy until its mint is durably off the balance settlement).
- * Owner close-out (owner decision 26 of 11 Nov 2026, docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md section 8): closeByOwner moves
+ * Owner close-out (owner decision 26 of 11 Nov 2026, 7d86a880:docs/product/drafts/M3-F2-VALUATION-FREEZE-DESIGN.md section 8): closeByOwner moves
  * a relay-closed `runner:` dispute, a released attempt or (owner decision 44 of 12 Nov 2026) a buy Balchemy left unresolved for at least
  * 30 minutes that the runner has not released to the terminal state closed_by_owner, with ownerClosed (the proven F and
  * when; omitted while null). It is evidence of nothing about the outcome. An older runner, whose closed state and key sets lack both,
@@ -89,6 +89,10 @@ export interface PrivateSubmissionBuySwap {
 export interface PrivateSubmissionSellSwap {
   direction: "sell"; positionId: string; inputMint: string; outputMint: string; grossInUnits: string; quotedOut: string; minOut: string;
   platformFeeBps: number; priorityFeeLamports: string; wsolAccount: string;
+  /** Delivery 3b T9 (F4): present only on an AI sell, so a late landing is recorded as `model_exit` and never re-derived; absent on every
+   * code exit, whose journal bytes are exactly as before. Read by every build from the reader release on, whatever its switches
+   * (D-20261202-06); an older runner, whose closed key set lacks it, fails closed (state_unavailable) on a journal that holds one. */
+  exitTrigger?: "model_exit";
 }
 /** Buy snapshots written before exits existed parse exactly as before (the buy key set and rules are unchanged). */
 export type PrivateSubmissionSwap = PrivateSubmissionBuySwap | PrivateSubmissionSellSwap;
@@ -130,7 +134,15 @@ export interface PrivateSubmissionLandingClosed { finalizedSlot: string; at: num
  * without error). `landed` supersedes `present`. */
 export const PRIVATE_SUBMISSION_SIGHTING_KINDS = ["present", "landed"] as const;
 export type PrivateSubmissionSightingKind = typeof PRIVATE_SUBMISSION_SIGHTING_KINDS[number];
-export interface PrivateSubmissionSighting { kind: PrivateSubmissionSightingKind; at: number }
+/** A4a N4: `source: "gateway"` (only on `present`) marks a sighting that only Balchemy's RPC gateway ever showed (a version 2 proof whose
+ * witness run did not see the buy). It still holds the buy's spend like any sighting; only the wallet-lock release on the witness's proof
+ * (private-submission.ts) ignores it. Absent (every older record, version 1, a probe stamp): the sighting of any source, as before. */
+export interface PrivateSubmissionSighting { kind: PrivateSubmissionSightingKind; at: number; source?: "gateway" }
+/** A4a N4: a sighting's strength: none < gateway-only present < present < landed (only ever moves up). */
+export function privateSubmissionSightingRank(sighting: Pick<PrivateSubmissionSighting, "kind" | "source"> | undefined): number {
+  if (sighting === undefined) return 0;
+  return sighting.kind === "landed" ? 3 : sighting.source === "gateway" ? 1 : 2;
+}
 export type PrivateSubmissionRecordInput = Pick<PrivateSubmissionAttempt, "attemptKey" | "reservationId" | "buildDigest" | "walletBindingId"
   | "walletAddress" | "messageSha256" | "signature" | "wireB64" | "blockhash" | "lastValidBlockHeight" | "swap">;
 export type PrivateSubmissionChange = Partial<Pick<PrivateSubmissionAttempt, "state" | "engineState" | "submits" | "lastSubmitAt" | "relay" | "reason"
@@ -332,6 +344,16 @@ export function privateSubmissionStalledBuy(attempt: Pick<PrivateSubmissionAttem
   return attempt.swap.direction === "buy" && !isPrivateSubmissionTerminal(attempt.state) && attempt.state !== "disputed" && attempt.state !== "facts_pending"
     && attempt.observedSignature === null && (attempt.engineState === null || !PRIVATE_STALL_EXCLUDED_ENGINE_STATES.includes(attempt.engineState));
 }
+/** A4a C1 (owner decision of 23 Nov 2026, "Tanık satış kilidini açsın"): a buy Balchemy reports failed_onchain or expired_not_landed that
+ * the runner has not settled yet (relay closed, no observed copy, neither disputed nor facts_pending): S4's buy settlement may free its
+ * wallet lock (closeLanding, only with its explicit `witnessReleasedBuy` opt-in, N1) once the witness run alone proved it did not land,
+ * while its reservation waits for both runs. The stored
+ * form is unchanged (parseLandingClosed already accepts any buy); the released buy keeps following server truth like an SF R10 release. */
+function witnessReleasableBuy(attempt: PrivateSubmissionAttempt): boolean {
+  return attempt.swap.direction === "buy" && !isPrivateSubmissionTerminal(attempt.state) && attempt.state !== "disputed" && attempt.state !== "facts_pending"
+    && attempt.observedSignature === null && attempt.relay === "closed"
+    && (attempt.engineState === "failed_onchain" || attempt.engineState === "expired_not_landed");
+}
 /** A released attempt accepts no journal change (only acknowledge-copy): every F2 release, and a released buy once it became a
  * `runner:` dispute. A released buy Balchemy left unresolved (R10) still follows server truth. */
 function releaseFrozen(attempt: PrivateSubmissionAttempt): boolean {
@@ -379,18 +401,20 @@ function exact(value: unknown, keys: readonly string[], optional: readonly strin
 const isTxSignature = (value: unknown): value is string => typeof value === "string" && TX_SIGNATURE.test(value) && decodeBase58(value, 64) !== undefined;
 const POSITION_ID = /^pos:[0-9a-f]{32}$/;
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
-/** S5c exit sell facts: closed keys, canonical integers, the position mint -> WSOL, minOut <= quotedOut, a u8 fee rate. */
+/** S5c exit sell facts: closed keys, canonical integers, the position mint -> WSOL, minOut <= quotedOut, a u8 fee rate; T9: the optional
+ * `exitTrigger` is exactly "model_exit". */
 function parseSellSwap(value: unknown): PrivateSubmissionSellSwap {
   exact(value, ["direction", "positionId", "inputMint", "outputMint", "grossInUnits", "quotedOut", "minOut", "platformFeeBps", "priorityFeeLamports",
-    "wsolAccount"]);
+    "wsolAccount"], ["exitTrigger"]);
   u64(value.grossInUnits, 1n); const quoted = u64(value.quotedOut, 1n), minimum = u64(value.minOut, 1n); u64(value.priorityFeeLamports);
   const rate = value.platformFeeBps;
   if (value.direction !== "sell" || typeof value.positionId !== "string" || !POSITION_ID.test(value.positionId) || !isSolanaAddress(value.inputMint)
     || value.inputMint === WSOL_MINT || value.outputMint !== WSOL_MINT || !isSolanaAddress(value.wsolAccount) || value.wsolAccount === value.inputMint
-    || typeof rate !== "number" || !Number.isInteger(rate) || rate < 0 || rate > 255 || minimum > quoted) fail();
+    || typeof rate !== "number" || !Number.isInteger(rate) || rate < 0 || rate > 255 || minimum > quoted
+    || (value.exitTrigger !== undefined && value.exitTrigger !== "model_exit")) fail();
   return { direction: "sell", positionId: value.positionId, inputMint: value.inputMint, outputMint: WSOL_MINT, grossInUnits: value.grossInUnits as string,
     quotedOut: value.quotedOut as string, minOut: value.minOut as string, platformFeeBps: rate, priorityFeeLamports: value.priorityFeeLamports as string,
-    wsolAccount: value.wsolAccount };
+    wsolAccount: value.wsolAccount, ...(value.exitTrigger === "model_exit" ? { exitTrigger: "model_exit" as const } : {}) };
 }
 /** The swap facts' own `direction` data field selects the closed key set; anything but a sell keeps the exact buy rules. */
 function parseSwap(value: unknown): PrivateSubmissionSwap {
@@ -452,13 +476,15 @@ function parseProbePending(value: unknown, attempt: Record<string, unknown>, sig
     || value.at < attempt.createdAt) fail();
   return { at: value.at };
 }
-/** Sighting invariants: present only as a closed {kind, at} (never null or empty), only on a buy, createdAt <= at <= updatedAt. */
+/** Sighting invariants: present only as a closed {kind, at} (A4a N4: plus `source: "gateway"`, only on `present`) (never null or
+ * empty), only on a buy, createdAt <= at <= updatedAt. A record without `source` reads exactly as before. */
 function parseSighting(value: unknown, attempt: Record<string, unknown>): PrivateSubmissionSighting {
-  exact(value, ["kind", "at"]);
+  exact(value, ["kind", "at"], ["source"]);
+  const gateway = Object.hasOwn(value, "source");
   if (!PRIVATE_SUBMISSION_SIGHTING_KINDS.includes(value.kind as PrivateSubmissionSightingKind) || !isRecord(attempt.swap) || attempt.swap.direction !== "buy"
     || !isTimestamp(value.at) || !isTimestamp(attempt.createdAt) || !isTimestamp(attempt.updatedAt) || value.at < attempt.createdAt
-    || value.at > attempt.updatedAt) fail();
-  return { kind: value.kind as PrivateSubmissionSightingKind, at: value.at };
+    || value.at > attempt.updatedAt || (gateway && (value.source !== "gateway" || value.kind !== "present"))) fail();
+  return { kind: value.kind as PrivateSubmissionSightingKind, at: value.at, ...(gateway ? { source: "gateway" as const } : {}) };
 }
 const SIGHTING_RANK: Readonly<Record<PrivateSubmissionSightingKind, number>> = Object.freeze({ present: 1, landed: 2 });
 /** The stronger of two sightings (`landed` over `present` over none). */
@@ -649,17 +675,22 @@ export class PrivateSubmissionJournal {
    * bytes can no longer land after finalized slot `finalizedSlot`. Compare-and-set on `expected`, the whole attempt S4 proved
    * against, compared as exact JSON (every field, the bytes, signature and swap included), so its safety never depends on what the
    * caller chose to compare: refuses an unknown key (attempt_missing), a terminal attempt, anything but a relay-closed `runner:`
-   * dispute or a buy Balchemy leaves unresolved (SF R10, privateSubmissionStalledBuy), an attempt already released (write-once: never
+   * dispute, a buy Balchemy leaves unresolved (SF R10, privateSubmissionStalledBuy) or, only with the opt-in `witnessReleasedBuy` (A4a
+   * C1/N1: the version 2 witness release of private-submission.ts #settleBuys), a relay-closed buy Balchemy reports failed or expired
+   * (witnessReleasableBuy), an attempt already released (write-once: never
    * overwritten) (transition_invalid), and an attempt that differs in any way from `expected` (attempt_conflict). No other field
    * changes except updatedAt, which moves to the release time when that is later. */
-  closeLanding(agentId: string, attemptKey: string, expected: PrivateSubmissionAttempt, finalizedSlot: string, nowMs: number): PrivateSubmissionAttempt {
-    if (!isRecord(expected) || !isTimestamp(nowMs)) fail();
+  closeLanding(agentId: string, attemptKey: string, expected: PrivateSubmissionAttempt, finalizedSlot: string, nowMs: number,
+    options: { readonly witnessReleasedBuy?: boolean } = {}): PrivateSubmissionAttempt {
+    if (!isRecord(expected) || !isTimestamp(nowMs) || !isRecord(options) || (options.witnessReleasedBuy !== undefined && typeof options.witnessReleasedBuy !== "boolean")) fail();
+    const witnessBuy = options.witnessReleasedBuy === true;
     u64(finalizedSlot);
     return this.#mutate(agentId, false, (snapshot) => {
       const index = snapshot.attempts.findIndex((item) => item.attemptKey === attemptKey);
       const current = snapshot.attempts[index]; if (!current) fail("attempt_missing");
       const dispute = runnerDispute(current) && current.relay === "closed";
-      if (isPrivateSubmissionTerminal(current.state) || (!dispute && !privateSubmissionStalledBuy(current)) || privateSubmissionReleased(current)) {
+      if (isPrivateSubmissionTerminal(current.state) || (!dispute && !privateSubmissionStalledBuy(current) && !(witnessBuy && witnessReleasableBuy(current)))
+        || privateSubmissionReleased(current)) {
         fail("transition_invalid");
       }
       if (JSON.stringify(current) !== JSON.stringify(expected)) fail("attempt_conflict");
@@ -701,18 +732,24 @@ export class PrivateSubmissionJournal {
    * C1: the same write removes a probe stamp (the probe's outcome is now persisted). Like every write here, a failed commit holds the agent's journal for the rest of the process
    * (state_unavailable): the sighting is then not on disk, but the stamp recordProbe wrote before the reads is, and the restart that
    * clears the hold reads it as a `present` sighting. */
-  recordSighting(agentId: string, attemptKey: string, signature: string, kind: PrivateSubmissionSightingKind, nowMs: number): PrivateSubmissionAttempt {
-    if (typeof signature !== "string" || !PRIVATE_SUBMISSION_SIGHTING_KINDS.includes(kind) || !isTimestamp(nowMs)) fail();
+  /** A4a N4: `source` "gateway" (only with `present`) records a gateway-only sighting; it ranks below a `present` of any source, which
+   * replaces it (privateSubmissionSightingRank), and is never written over one. */
+  recordSighting(agentId: string, attemptKey: string, signature: string, kind: PrivateSubmissionSightingKind, nowMs: number,
+    source?: "gateway"): PrivateSubmissionAttempt {
+    if (typeof signature !== "string" || !PRIVATE_SUBMISSION_SIGHTING_KINDS.includes(kind) || !isTimestamp(nowMs)
+      || (source !== undefined && (source !== "gateway" || kind !== "present"))) fail();
     return this.#mutate(agentId, false, (snapshot) => {
       const index = snapshot.attempts.findIndex((item) => item.attemptKey === attemptKey);
       const current = snapshot.attempts[index]; if (!current) fail("attempt_missing");
       if (current.signature !== signature) fail("attempt_conflict");
       if (current.swap.direction !== "buy" || isPrivateSubmissionTerminal(current.state) || runnerDispute(current)) fail("transition_invalid");
       // A stamp is never next to a sighting (parseProbePending), so a kept sighting has none to remove.
-      if (privateSubmissionStrongerSighting(current.sighting?.kind, kind) === current.sighting?.kind) return { next: undefined, result: { ...current } };
+      if (privateSubmissionSightingRank(current.sighting) >= privateSubmissionSightingRank({ kind, ...(source ? { source } : {}) })) {
+        return { next: undefined, result: { ...current } };
+      }
       const at = Math.max(nowMs, current.updatedAt);
       const { probePending: _stamp, ...rest } = current;
-      const next = parseAttempt({ ...rest, swap: { ...current.swap }, updatedAt: at, sighting: { kind, at } });
+      const next = parseAttempt({ ...rest, swap: { ...current.swap }, updatedAt: at, sighting: { kind, at, ...(source ? { source } : {}) } });
       const attempts = [...snapshot.attempts]; attempts[index] = next;
       return { next: { ...snapshot, attempts }, result: { ...next } };
     });

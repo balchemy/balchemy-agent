@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { isSolanaAddress } from "./solana-base58.js";
 
 export const GATE_FILE = "launcher.lock";
 export const WRITER_FILE = "control.lock";
@@ -13,7 +14,7 @@ type LockName = typeof GATE_FILE | typeof WRITER_FILE | WalletLockFile;
 /** A wallet lock file name (walletLockFile); also the recovery inventory's pattern for it (lifecycle.ts). */
 export const WALLET_LOCK = /^wallet-[0-9a-f]{64}\.lock$/;
 export function walletLockFile(walletAddress: string): WalletLockFile {
-  if (typeof walletAddress !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(walletAddress)) throw new RunnerLockError("unsafe_lock");
+  if (!isSolanaAddress(walletAddress)) throw new RunnerLockError("unsafe_lock");
   return `wallet-${createHash("sha256").update(JSON.stringify(["balchemy.runner-wallet-lock.v1", walletAddress]), "utf8").digest("hex")}.lock`;
 }
 type NativeLocks = Pick<typeof import("fs-native-extensions"), "tryLock">;

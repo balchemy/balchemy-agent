@@ -5,6 +5,7 @@
  * is); after it, what was applied. The runner re-binds only to its current confirmed head, bound by the preview digest
  * (private-exit-rebind.ts). Silent when no open position would change. Every line is built by code from the runner's readback. */
 import { randomUUID } from "node:crypto";
+import { ownerTextLine } from "../runner/owner-text.js";
 import type { PrivateExitSnapshot } from "../runner/private-exit-triggers.js";
 import { privateExitSnapshotKey, type PrivateExitRebindSkip } from "../runner/private-positions.js";
 import type { PrivateExitRebindPreview, PrivateExitRebindResult } from "../runner/private-exit-rebind.js";
@@ -31,7 +32,9 @@ export function cockpitExitRulesText(exit: PrivateExitSnapshot): string {
   const ladder = exit.takeProfitLevels.length ? exit.takeProfitLevels.map((level) => `+${percent(level.triggerBps)} (sell ${percent(level.sellBps)})`).join(", ") : "none";
   const trailing = exit.trailingActivateBps !== undefined && exit.trailingStopBps !== undefined
     ? `from +${percent(exit.trailingActivateBps)}, ${percent(exit.trailingStopBps)} below the peak` : "off";
-  return `stop-loss -${percent(exit.stopLossBps)}; take-profit ${ladder}; trailing stop ${trailing}`;
+  // Delivery 3a-1: a position read with no automatic stop-loss (null) is shown as such, never as a number.
+  const stop = exit.stopLossBps === null ? "no automatic stop" : `stop-loss -${percent(exit.stopLossBps)}`;
+  return `${stop}; take-profit ${ladder}; trailing stop ${trailing}`;
 }
 const SKIP_TEXT: Readonly<Record<PrivateExitRebindSkip, string>> = Object.freeze({
   position_closed: "it is closed",
@@ -49,6 +52,10 @@ const REFUSAL_TEXT: Readonly<Partial<Record<PrivateExitRebindChannelError, strin
   preview_changed: "an open position changed since this card (an exit or a buy ran)",
   buy_preparing: "a buy is being prepared right now",
   clock_rollback: "the system clock moved backwards",
+  // Delivery 3a-1 (M9) and 3a-2 (T5b): one code for both directions (an AI-mode head onto positions opened under other rules, or a rules-only
+  // head onto a position AI mode opened, or an AI-mode head with no position read at all), so one neutral sentence that claims nothing
+  // about the positions.
+  rules_mode_mismatch: "exits are not moved between AI mode and rules only in this version",
   // A2a socket proof (applying new exits to open positions needs the trading wallet passphrase).
   proof_required: "it needs your trading wallet passphrase, and it was not entered",
   passphrase_rejected: "the trading wallet passphrase was wrong",
@@ -94,7 +101,7 @@ export async function offerCockpitExitRebind(deps: CockpitExitRebindDeps, baseli
   const phrase = cockpitExitRebindPhrase(agentId);
   await io.write(`${lines.join("\n")}\nType exactly ${phrase} to apply the new exits to the ${eligible.length} position${eligible.length === 1 ? "" : "s"} `
     + `marked "would become"; any other answer keeps every position as it is. A position that is already past its new stop-loss or a new `
-    + "take-profit level then sells at its next check.\n");
+    + `take-profit level then sells at its next check.\n${ownerTextLine("type", phrase)}\n`);
   const answer = await io.ask("> ");
   if (answer?.trim() !== phrase) { await io.write(`Not applied. ${keep}\n`); return; }
   const outcome = await deps.apply({ operationId: (deps.operationId ?? randomUUID)(), revisionId: preview.revisionId, rulesDigest: preview.rulesDigest,

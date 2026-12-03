@@ -79,6 +79,11 @@ function failureText(reason: string, action: string, directory: string, runningD
     case "recovery_required":
       if (action === "recover" && runningDaemon) return { cause: "A Balchemy runner is running now. Recovery is only for a runner that did not exit cleanly.",
         fix: "To stop it: balchemy runner shutdown. Your data is kept." };
+      // Canary finding 14: the kernel proved a live holder (a runner starting or still running, or another balchemy command), so this
+      // is not a runner that died. Said plainly instead of the ownership refusal; the refusal itself is unchanged.
+      if (action === "recover" && reason === "lock_busy") return { cause: "Another Balchemy process is using the runner folder right now "
+        + "(a runner that is starting or still running, or another balchemy command), so there is nothing to recover.",
+        fix: "Nothing was changed and your data is kept. Check it with: balchemy runner status." };
       if (action === "recover") return { cause: "Recovery could not prove exclusive ownership of the runner folder.",
         fix: "Keep all local files intact; no lock deletion or PID-based termination is safe. If a runner is running, stop it with: balchemy runner shutdown." };
       return { cause: "The runner's state could not be confirmed.",
@@ -155,7 +160,12 @@ export async function runRunnerCommand(action: string, args: string[], dryRun: b
         await confirmShutdownExposure(directory, options);
         return publicStatus(await shutdownLocalRunner(directory), directory);
       }
-      case "recover": return publicStatus(await recoverLocalRunner(directory), directory);
+      case "recover": {
+        // Canary finding 14: a folder with no leftover of a dead runner (a clean exit, or an earlier recovery) reads "not_needed".
+        const report = { removed: [] as string[] };
+        const recovered = record(publicStatus(await recoverLocalRunner(directory, report), directory)) ?? {};
+        return { ...recovered, recovery: report.removed.length > 0 ? "recovered" : "not_needed" };
+      }
     }
   } catch (error: unknown) {
     if (error instanceof TerminalError) throw error;
@@ -244,7 +254,9 @@ export async function formatRunnerStatus(action: string, data: JsonValue, option
     const known = Array.isArray(status.knownAgents) ? status.knownAgents.map(String) : [];
     if (action === "shutdown") lines.push("Runner stopped. Trading wallet keys were cleared from memory and Hub will show your agents offline.",
       "Nothing trades or sells while it is stopped.");
-    else if (action === "recover") lines.push("Recovery finished. The runner stays stopped; your data is kept.");
+    else if (action === "recover" && status.recovery === "not_needed") {
+      lines.push("Nothing needed recovery: the runner exited cleanly, or an earlier recovery already finished. Nothing was changed; your data is kept.");
+    } else if (action === "recover") lines.push("Recovery finished. The runner stays stopped; your data is kept.");
     else lines.push(RUNNER_NOT_RUNNING_TEXT);
     if (known.length) lines.push(`Known agents: ${known.join(", ")}.`, `${runnerStartHint(known)} (or just: balchemy runner start)`);
     else lines.push(runnerStartHint());

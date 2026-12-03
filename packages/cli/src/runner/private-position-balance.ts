@@ -48,7 +48,9 @@
  * Latency: the reads that do not depend on each other run concurrently (the mint with the sell; the Token with the Token-2022
  * balance), so one proof is 4 sequential round trips with the sell present and 6 with it absent. The first rejection of such a
  * pair aborts the other read, and both have settled before the proof returns: no read of a proof outlives it. The caller's stop
- * (`halted`, the exit gate) is checked after every read, so after a halt no further read starts. */
+ * (`halted`, the exit gate) is checked after every read, so after a halt no further read starts. One stated exception (A4a M1/M2, a
+ * gateway+witness reader): a sell's gateway run is only reported and is waited for at most PRIVATE_EXIT_GATEWAY_GRACE_MS after the
+ * witness run; a late one starts no further read, but its one read in flight may end after the proof (a read, at the gateway's timeout). */
 import type { PrivateSellFactsRefusal } from "./private-position-facts.js";
 import type { PrivatePosition } from "./private-positions.js";
 import type { PrivateSolanaRpc } from "./private-solana-rpc.js";
@@ -57,7 +59,23 @@ import { isPrivateSubmissionTerminal, privateSubmissionCopyHeld, privateSubmissi
   privateSubmissionReleased, type PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import { isRecord, type RunnerBuyCheckReason } from "./protocol.js";
 import { encodeBase58 } from "./solana-base58.js";
-import { isPrivateDualSolanaRpc } from "./private-solana-rpc-sources.js";
+import { isPrivateDualSolanaRpc, type PrivateDualSolanaRpc, type PrivateProofDirection, type PrivateProofMethod } from "./private-solana-rpc-sources.js";
+
+/** A4a M3: what each proof reads, so a witness host that serves exactly those qualifies for its pinned run (PrivateSolanaWitnessRpc
+ * .pinnedReaders): the expiry proofs read no indexed token method, so the fast host W1 qualifies for them. */
+export const PRIVATE_BLOCKHASH_PROOF_METHODS: readonly PrivateProofMethod[] = Object.freeze<PrivateProofMethod[]>(["getEpochInfo", "isBlockhashValid"]);
+export const PRIVATE_EXPIRY_PROOF_METHODS: readonly PrivateProofMethod[] = Object.freeze<PrivateProofMethod[]>(["getEpochInfo", "isBlockhashValid",
+  "getSignatureStatuses", "getTransaction"]);
+export const PRIVATE_BALANCE_PROOF_METHODS: readonly PrivateProofMethod[] = Object.freeze<PrivateProofMethod[]>([...PRIVATE_EXPIRY_PROOF_METHODS,
+  "getAccountInfo", "getTokenAccountsByOwner"]);
+/** Final review M2: reasons a run did not conclude that say "this source is behind or could not read", never a contradicting fact. */
+const EXPIRY_LAG_REASONS: readonly PrivateExitExpiryUnproven[] = ["rpc_unavailable", "rpc_lagging", "expiry_unproven", "witness_unproven"];
+const BALANCE_LAG_REASONS: readonly string[] = ["rpc_unavailable", "rpc_lagging", "expiry_unproven"];
+/** Fresh review C2: a buy negative proof run that read fully but is behind (its status or balance below F, the blockhash not yet past on
+ * that host) or whose history does not reach the witness: the next pinned host may conclude. Never a run that SAW the buy (a sighting is
+ * evidence, kept: the next host is never asked), never a fact (transaction_appeared, transaction_malformed, balance_unexplained), never
+ * no_witness (the same on every host). */
+const BUY_LAG_REASONS: readonly RunnerBuyCheckReason[] = ["rpc_lagging", "expiry_unproven", "witness_unproven"];
 
 /** Blocks past Balchemy's lastValidBlockHeight before the runner's finalized chain may prove an expiry (see private-submission.ts). */
 export const PRIVATE_EXIT_EXPIRY_MARGIN_BLOCKS = 150n;
@@ -72,7 +90,18 @@ type Stop = () => boolean;
 /** Checks 1-2 of the expiry proof: one finalized bank (its slot F) more than PRIVATE_EXIT_EXPIRY_MARGIN_BLOCKS past the
  * attempt's lastValidBlockHeight, and isBlockhashValid(processed) false on a backend at or past F. F, or null. May throw.
  * Exported for the F2 release proof (private-submission.ts #closeLandings), which runs it twice from fresh reads. */
-export async function privateBlockhashExpired(rpc: PrivateExitExpiryRpc, attempt: PrivateSubmissionAttempt, stop: Stop, signal?: AbortSignal): Promise<bigint | null> {
+export async function privateBlockhashExpired(rpc: PrivateExitExpiryRpc, attempt: PrivateSubmissionAttempt, stop: Stop, signal?: AbortSignal,
+  direction: PrivateProofDirection = "buy"): Promise<bigint | null> {
+  // A4a F2/F5 (gateway+witness reader): whole on the gateway and on one pinned witness host; `direction` is given by each call site (a
+  // sell's proof is decided by the witness run, M2; so is a buy's `release`, C1, which frees only its wallet lock; a buy's always needs
+  // both). A height or blockhash split between the two is lag-shaped, so it is never reported as a contradiction.
+  if (isPrivateDualSolanaRpc(rpc) && rpc.gatewayMode) {
+    const { runs, complete } = await rpc.proofRuns(direction, (reader) => blockhashExpiredOne(reader, attempt, stop, signal), () => false,
+      (first) => first !== null && !stop(), { methods: PRIVATE_BLOCKHASH_PROOF_METHODS, inconclusive: (slot) => slot === null && !stop() });
+    let highest: bigint | null = null;
+    for (const slot of runs) { if (slot === null) return null; if (highest === null || slot > highest) highest = slot; }
+    return complete ? highest : null;
+  }
   // Owner decision of 17 Nov 2026 (two Balchemy-provided sources): a negative proof holds only when it holds WHOLE on each source.
   // F is then the higher of the two (the bytes cannot land after either, so not after the later one; every later read must reach it).
   if (isPrivateDualSolanaRpc(rpc)) {
@@ -118,6 +147,19 @@ export type PrivateExitExpiryCheck = { readonly outcome: "proven"; readonly slot
 export async function privateExitExpiryCheck(rpc: PrivateExitExpiryRpc, attempt: PrivateSubmissionAttempt, witness: string | readonly string[], signal?: AbortSignal,
   stop: Stop = () => signal?.aborted === true): Promise<PrivateExitExpiryCheck> {
   if (!isPrivateDualSolanaRpc(rpc)) return exitExpiryCheckOne(rpc, attempt, witness, signal, stop);
+  if (rpc.gatewayMode) {
+    // A4a F2/F5 and M2: a sell's expiry (the attempt's direction) is decided by one pinned witness host's run (the gateway's run only
+    // reports a contradicting fact: proven on one, the sell appeared on the other); a buy's needs both runs, as below.
+    const unread = (check: PrivateExitExpiryCheck): boolean => check.outcome === "unproven" && check.reason === "rpc_unavailable";
+    const fact = (check: PrivateExitExpiryCheck): boolean => check.outcome === "proven" || !EXPIRY_LAG_REASONS.includes(check.reason);
+    const { runs, complete } = await rpc.proofRuns(attempt.swap?.direction === "sell" ? "sell" : "buy",
+      (reader) => exitExpiryCheckOne(reader, attempt, witness, signal, stop), unread, () => !stop(),
+      { methods: PRIVATE_EXPIRY_PROOF_METHODS, contradicts: (gateway, decided) => fact(gateway) && fact(decided) && gateway.outcome !== decided.outcome,
+        // Re-check N1: a host that read fully but is behind, or whose history does not reach the witness, hands the run to the next host.
+        inconclusive: (check) => !fact(check) && !stop() });
+    if (!complete || stop()) return Object.freeze({ outcome: "unproven" as const, reason: "rpc_unavailable" as const, deadSlot: null });
+    return runs.length === 1 ? runs[0]! : privateCombineExpiryChecks(runs[0]!, runs[1]!);
+  }
   // Two Balchemy-provided sources: the whole four-check proof runs on each; it holds only when both hold (combineExpiryChecks).
   const [a, b] = rpc.readers;
   const first = await exitExpiryCheckOne(a, attempt, witness, signal, stop);
@@ -409,11 +451,35 @@ export async function provePrivateBalanceSettlement(candidate: Extract<PrivateBa
   if (!isPrivateDualSolanaRpc(rpc)) return balanceSettlementOne(candidate, rpc, signal, halted);
   // Two Balchemy-provided sources: either outcome ("sold" or "not sold") settles a held position, so the whole proof must hold on
   // BOTH with the same result and balance; anything else stays held (the first refusal's reason; a contradiction is evidence_conflict).
+  if (rpc.gatewayMode) return balanceSettlementTrusted(candidate, rpc, signal, halted);
   const [a, b] = rpc.readers;
   const first = await balanceSettlementOne(candidate, a, signal, halted);
   if (first.outcome !== "proven") return first;
   if (signal?.aborted || halted?.() === true) return refused("rpc_unavailable");
   const second = await balanceSettlementOne(candidate, b, signal, halted);
+  if (second.outcome !== "proven") return second;
+  if (first.result !== second.result || first.balance !== second.balance) { rpc.disagree(); return refused("evidence_conflict"); }
+  return BigInt(second.finalizedSlot) > BigInt(first.finalizedSlot) ? second : first;
+}
+/** A4a F2/F5 (gateway+witness reader): the same rule with the witness run pinned to one host; a sell's settlement (the candidate
+ * attempt's direction) is decided by the witness run (M2: the gateway's run only reports a contradicting fact, never vetoes). A late
+ * gateway run (M1) reads nothing further once the proof returned; its read in flight ends at the gateway's own timeout. */
+async function balanceSettlementTrusted(candidate: Extract<PrivateBalanceCandidate, { ok: true }>, rpc: PrivateDualSolanaRpc, signal?: AbortSignal,
+  halted?: Stop): Promise<PrivateBalanceProof> {
+  const unread = (proof: PrivateBalanceProof): boolean => proof.outcome === "refused" && proof.reason === "rpc_unavailable";
+  const fact = (proof: PrivateBalanceProof): boolean => proof.outcome === "proven" || !BALANCE_LAG_REASONS.includes(proof.reason);
+  const differs = (gateway: PrivateBalanceProof, decided: PrivateBalanceProof): boolean => (gateway.outcome === "proven" && decided.outcome === "proven"
+    ? gateway.result !== decided.result || gateway.balance !== decided.balance : gateway.outcome !== decided.outcome);
+  const { runs, complete } = await rpc.proofRuns(candidate.attempt.swap?.direction === "sell" ? "sell" : "buy",
+    (reader) => balanceSettlementOne(candidate, reader, signal, halted), unread,
+    (proof) => proof.outcome === "proven" && !(signal?.aborted || halted?.() === true),
+    { methods: PRIVATE_BALANCE_PROOF_METHODS, contradicts: (gateway, decided) => fact(gateway) && fact(decided) && differs(gateway, decided),
+      inconclusive: (proof) => !fact(proof) && !(signal?.aborted || halted?.() === true) });
+  const first = runs[0]!;
+  if (first.outcome !== "proven") return first;
+  if (!complete || signal?.aborted || halted?.() === true) return refused("rpc_unavailable");
+  const second = runs[1];
+  if (second === undefined) return first;
   if (second.outcome !== "proven") return second;
   if (first.result !== second.result || first.balance !== second.balance) { rpc.disagree(); return refused("evidence_conflict"); }
   return BigInt(second.finalizedSlot) > BigInt(first.finalizedSlot) ? second : first;
@@ -513,7 +579,7 @@ async function balanceSettlementOne(candidate: Extract<PrivateBalanceCandidate, 
   } catch { return refused("rpc_unavailable"); } finally { signal?.removeEventListener("abort", forward); reads.abort(); }
 }
 
-/** SF2 (docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R2): what the runner's own RPC proves about a buy Balchemy
+/** SF2 (7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R2): what the runner's own RPC proves about a buy Balchemy
  * reports `failed_onchain` or `expired_not_landed`. Only `not_landed` may release its spend reservation and its wallet.
  * - `not_landed`: it landed and failed (moved no input), or it can no longer land and did not land before F. `outsideUnits` is the
  *   outside credit of the mint (dust) the proof found and accounted for, or null. `finalizedSlot` is null exactly when the proof is
@@ -545,7 +611,9 @@ export function privateBuyBalanceUnits(context: PrivateBuyNegativeContext): bigi
   if (swap.direction !== "buy" || positions === null || unmanagedMints === null) return null;
   const wallet = attempt.walletAddress; const mint = swap.outputMint;
   // 2. Nothing else on the wallet can have moved the mint: no other wallet-holding attempt, no unacknowledged copy, no other released
-  // attempt (F2: cannot land after its F, outcome unknown) of the mint.
+  // attempt (F2: cannot land after its F, outcome unknown) of the mint. A4a C1: once the witness alone freed this buy's wallet lock (it
+  // is released while its reservation still waits for both runs), a sell of the wallet may run meanwhile; while one holds the wallet the
+  // balance path is not run (null: only the history witness decides), and this buy's own release is never "another" released attempt.
   if (attempts.some((item) => item.walletAddress === wallet && privateSubmissionCopyHeld(item))) return null;
   if (attempts.some((item) => item.attemptKey !== attempt.attemptKey && item.walletAddress === wallet && privateSubmissionHoldsWallet(item))) return null;
   if (attempts.some((item) => item.attemptKey !== attempt.attemptKey && item.walletAddress === wallet && settledUnknown(item)
@@ -622,16 +690,49 @@ async function buyWalletBalance(rpc: Required<PrivateBuyProofRpc>, wallet: strin
  * 4. getTransaction(finalized) is still absent after all of that (otherwise transaction_appeared, uncounted). */
 export async function privateBuyNegativeProof(rpc: PrivateBuyProofRpc, context: PrivateBuyNegativeContext, signal?: AbortSignal,
   stop: Stop = () => signal?.aborted === true): Promise<PrivateBuyNegativeProof> {
-  if (!isPrivateDualSolanaRpc(rpc)) return buyNegativeProofOne(rpc, context, signal, stop);
-  // Two Balchemy-provided sources: the whole proof runs on each (the buy outcome is entry-deciding: both must agree).
-  const [a, b] = rpc.readers;
-  const first = await buyNegativeProofOne(a, context, signal, stop);
-  if (stop()) return Object.freeze({ outcome: "unproven" as const, reason: "rpc_unavailable" as const, counted: false, finalizedSlot: null, balance: null,
-    sighted: first.outcome === "landed" || first.sighted });
-  const second = await buyNegativeProofOne(b, context, signal, stop);
+  return (await privateBuyNegativeProofRuns(rpc, context, signal, stop)).proof;
+}
+/** A4a, owner decision of 23 Nov 2026 on the fresh review's C1 ("Tanık satış kilidini açsın"): privateBuyNegativeProof (`proof`, exactly
+ * its result: both runs, which alone may release the buy's spend reservation, settle it terminal or be persisted as its sighting) and,
+ * for a gateway+witness reader whose witness decides exits (D5: the exit-class version 2 release reader), the witness run's own result
+ * (`witness`). That run may only free the buy's wallet lock, the sell hold (private-submission.ts); it never releases the reservation, a
+ * spend-ledger unit or an entry. `witness` is null for every other reader, with D5 off, and when the witness run did not run. A run that
+ * shows the buy (a sighting) is never "not landed" from absence, so a gateway's sighting reaches only `proof`. */
+export async function privateBuyNegativeProofRuns(rpc: PrivateBuyProofRpc, context: PrivateBuyNegativeContext, signal?: AbortSignal,
+  stop: Stop = () => signal?.aborted === true): Promise<{ readonly proof: PrivateBuyNegativeProof; readonly witness: PrivateBuyNegativeProof | null }> {
+  const only = (proof: PrivateBuyNegativeProof, witness: PrivateBuyNegativeProof | null = null) => Object.freeze({ proof, witness });
+  if (!isPrivateDualSolanaRpc(rpc)) return only(await buyNegativeProofOne(rpc, context, signal, stop));
+  // Two Balchemy-provided sources: the whole proof runs on each (the buy outcome is entry-deciding: both must agree). A4a F5
+  // (gateway+witness reader): the witness run is pinned to one host (proofRuns); a buy always needs both runs.
+  let first: PrivateBuyNegativeProof; let second: PrivateBuyNegativeProof | undefined;
+  if (rpc.gatewayMode) {
+    // A run that could not read moves to the next pinned host, except one that already SAW the buy (its sighting is kept).
+    const unread = (proof: PrivateBuyNegativeProof): boolean => proof.outcome === "unproven" && proof.reason === "rpc_unavailable" && !proof.sighted;
+    // M3: the balance path's token reads only when it runs (otherwise the fast host qualifies too).
+    let methods: readonly PrivateProofMethod[];
+    try { methods = privateBuyBalanceUnits(context) !== null ? PRIVATE_BALANCE_PROOF_METHODS : PRIVATE_EXPIRY_PROOF_METHODS; }
+    catch { methods = PRIVATE_BALANCE_PROOF_METHODS; }
+    // Fresh review C2: a witness host that read fully but is behind hands the run to the next pinned host (both runs must still prove).
+    const inconclusive = (proof: PrivateBuyNegativeProof): boolean => proof.outcome === "unproven" && !proof.sighted
+      && BUY_LAG_REASONS.includes(proof.reason) && !stop();
+    const { runs, complete } = await rpc.proofRuns("buy", (reader) => buyNegativeProofOne(reader, context, signal, stop), unread, () => !stop(),
+      { methods, inconclusive });
+    first = runs[0]!; second = complete && !stop() ? runs[1] : undefined;
+    if (!second) return only(Object.freeze({ outcome: "unproven" as const, reason: "rpc_unavailable" as const, counted: false, finalizedSlot: null, balance: null,
+      sighted: first.outcome === "landed" || first.sighted }));
+    const combined = privateCombineBuyNegativeProofs(first, second);
+    if ((first.outcome === "landed" && second.outcome === "not_landed") || (first.outcome === "not_landed" && second.outcome === "landed")) rpc.disagree();
+    return only(combined, rpc.witnessDecides ? second : null);
+  } else {
+    const [a, b] = rpc.readers;
+    first = await buyNegativeProofOne(a, context, signal, stop);
+    if (stop()) return only(Object.freeze({ outcome: "unproven" as const, reason: "rpc_unavailable" as const, counted: false, finalizedSlot: null, balance: null,
+      sighted: first.outcome === "landed" || first.sighted }));
+    second = await buyNegativeProofOne(b, context, signal, stop);
+  }
   const combined = privateCombineBuyNegativeProofs(first, second);
   if ((first.outcome === "landed" && second.outcome === "not_landed") || (first.outcome === "not_landed" && second.outcome === "landed")) rpc.disagree();
-  return combined;
+  return only(combined);
 }
 /** Two sources' runs of the dropped-buy proof. `landed` and `not_landed` only when both say so (the same F kind and outside units);
  * otherwise unproven, counted only when both runs were counted, with the uncounted (least advanced) run's reason, F only when both

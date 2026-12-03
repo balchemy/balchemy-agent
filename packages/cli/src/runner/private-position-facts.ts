@@ -22,7 +22,7 @@
  * token_account_not_fresh, decides as before. No upper bound is added: the swap's output may legitimately exceed the quote (positive
  * slippage), and the only lower bound, minOut, is the caller's (private-exit-worker.ts); the per-(agent, wallet, mint) engine guard caps
  * the sells. */
-import { decodeBase58 } from "./solana-base58.js";
+import { decodeBase58, isSolanaAddress } from "./solana-base58.js";
 import { TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "./private-solana-tx-validator.js";
 
 export const PRIVATE_BUY_FACTS_REFUSALS = ["transaction_missing", "transaction_malformed", "transaction_failed", "signature_mismatch",
@@ -109,7 +109,6 @@ export interface PrivateSellProceedsExpected { signature: string; walletAddress:
 
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 const MAX_KEYS = 256;
-const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 class SellRefused extends Error { constructor(readonly reason: PrivateSellFactsRefusal) { super(reason); } }
 function sellRefuse(reason: PrivateSellFactsRefusal): never { throw new SellRefused(reason); }
 function object(value: unknown): Record<string, unknown> {
@@ -118,7 +117,7 @@ function object(value: unknown): Record<string, unknown> {
 }
 function addresses(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > MAX_KEYS) sellRefuse("transaction_malformed");
-  return (value as unknown[]).map((item) => { if (typeof item !== "string" || !BASE58.test(item)) sellRefuse("transaction_malformed"); return item; });
+  return (value as unknown[]).map((item) => { if (!isSolanaAddress(item)) sellRefuse("transaction_malformed"); return item; });
 }
 function lamportList(value: unknown, length: number): bigint[] {
   if (!Array.isArray(value) || value.length !== length) sellRefuse("balances_missing");
@@ -146,9 +145,9 @@ function sellRows(value: unknown, keys: readonly string[]): SellRow[] {
   const rows = (value as unknown[]).map((item): SellRow => {
     const entry = object(item); const index = entry.accountIndex;
     if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index >= keys.length) sellRefuse("transaction_malformed");
-    if (typeof entry.owner !== "string" || !BASE58.test(entry.owner)) sellRefuse("balances_missing");
+    if (!isSolanaAddress(entry.owner)) sellRefuse("balances_missing");
     const amount = object(entry.uiTokenAmount).amount;
-    if (typeof entry.mint !== "string" || !BASE58.test(entry.mint) || typeof amount !== "string" || !U64.test(amount) || BigInt(amount) > U64_MAX) {
+    if (!isSolanaAddress(entry.mint) || typeof amount !== "string" || !U64.test(amount) || BigInt(amount) > U64_MAX) {
       sellRefuse("transaction_malformed");
     }
     return { account: keys[index]!, mint: entry.mint, owner: entry.owner, amount: BigInt(amount) };

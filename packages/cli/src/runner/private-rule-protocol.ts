@@ -1,7 +1,8 @@
 /** Owner-local authoring. This channel never grants execution authority. */
 import { exactKeys, isId, isRecord, MAX_FRAME_BYTES } from "./protocol.js";
 import type { ExpectedRuleHead, PrivateRuleErrorCode, RuleHead, RuleCommitReceipt, RuleRevisionSummary } from "./private-rule-store.js";
-import { MAX_PRIVATE_RULE_DOCUMENT_BYTES } from "./private-rule-store.js";
+import { MAX_PRIVATE_RULE_DOCUMENT_BYTES, privateRuleCanonicalReadings } from "./private-rule-store.js";
+import type { BehaviorRuleReadingOverride } from "@balchemyai/agent-rules";
 import { parsePrivateChangeEntries, type PrivateChangeEntries } from "./private-change-entries.js";
 import { isTradingWalletPassphrase } from "./private-trading-keystore-protocol.js";
 
@@ -15,7 +16,11 @@ export interface PrivateRuleBinding {
 }
 export type PrivateRuleRequest = PrivateRuleBinding & (
   { action: "head" }
-  | ({ action: "propose"; proposalId: string; exactSource: string } & ExpectedRuleHead)
+  /** Delivery 3a-1: `mode` "judgment" (optional, closed) asks for the AI judgment tier; the daemon refuses it while the judgment entries
+   * switch is off. Absent: the legacy request bytes. */
+  /** Agent language layer L4 (design 2.4, D-20261129-27): `readings` (optional, with `mode` "judgment" only) are the owner's confirmed
+   * setup readings in canonical form (compiler 1.7.0); the daemon refuses them while its readings switch is off. Absent: the bytes as before. */
+  | ({ action: "propose"; proposalId: string; exactSource: string; mode?: "judgment"; readings?: BehaviorRuleReadingOverride[] } & ExpectedRuleHead)
   | ({ action: "rollback"; proposalId: string; targetRevisionId: RuleRevisionId } & ExpectedRuleHead)
   /** The owner's explicit approval setting, proposed against the current confirmed head (never revision 0). */
   | ({ action: "approval"; proposalId: string; setting: "off" | "on" } & ExpectedRuleHead)
@@ -38,11 +43,18 @@ export type PrivateRuleData = { kind: "head"; head: RuleHead }
   | { kind: "history"; history: RuleRevisionSummary[] };
 /** A2a socket proof refusals (private-socket-proof.ts) on a raising confirm. */
 export type RuleProofError = "proof_required" | "passphrase_rejected" | "wallet_locked" | "proof_throttled" | "busy" | "cancelled";
-export type RuleChannelError = PrivateRuleErrorCode | "instance_conflict" | "closing" | RuleProofError;
+/** Delivery 3a-1 (M9): `positions_open` refuses the first AI-mode revision after a legacy head while the agent is armed or has an open
+ * position or unfinished trade (the daemon's confirm handler decides it). `judgment_disarm_required` (D-20261129-30,
+ * review A F-2): with the judgment execution switch on, an AI-mode strategy change (an edit or a rollback onto a judgment head, never an
+ * approval setting) of an armed agent; refused before anything is held or saved. `judgment_guardrails_open` (D-20261129-29, N1): the same
+ * change in guardrails mode while a position, trade, reservation or DCA add is open (such a head never buys there and arms for exits only). */
+export type RuleChannelError = PrivateRuleErrorCode | "instance_conflict" | "closing" | RuleProofError | "positions_open" | "judgment_stop_required"
+  | "judgment_disarm_required" | "judgment_guardrails_open";
 const ERRORS: readonly RuleChannelError[] = ["invalid_request", "unknown_agent", "profile_conflict", "invalid_chain",
   "proposal_not_found", "revision_not_found", "proposal_conflict", "operation_conflict", "revision_conflict",
   "context_conflict", "compiler_conflict", "rules_invalid", "proposal_consumed", "proposal_too_large", "journal_full", "state_unavailable", "instance_conflict", "closing",
-  "proof_required", "passphrase_rejected", "wallet_locked", "proof_throttled", "busy", "cancelled"];
+  "proof_required", "passphrase_rejected", "wallet_locked", "proof_throttled", "busy", "cancelled", "positions_open", "judgment_stop_required",
+  "judgment_disarm_required", "judgment_guardrails_open"];
 export type PrivateRuleResponse = PrivateRuleBinding & ({ ok: true; data: PrivateRuleData } | { ok: false; error: RuleChannelError });
 export class PrivateRuleProtocolError extends Error {
   constructor() { super("Invalid private rule message"); this.name = "PrivateRuleProtocolError"; }
@@ -76,6 +88,10 @@ export function parsePrivateRuleRequest(value: unknown): PrivateRuleRequest {
       keys.push("proposalId", "expectedRevision", "expectedRevisionId", value.action === "propose" ? "exactSource" : "targetRevisionId");
       expected(value);
       if (!isId(value.proposalId) || (value.action === "propose" ? !isRuleSource(value.exactSource) : !isRuleRevisionId(value.targetRevisionId))) invalid();
+      if (value.action === "propose" && Object.hasOwn(value, "mode")) { keys.push("mode"); if (value.mode !== "judgment") invalid(); }
+      if (value.action === "propose" && Object.hasOwn(value, "readings")) {
+        keys.push("readings"); if (value.mode !== "judgment" || privateRuleCanonicalReadings(value.readings) === undefined) invalid();
+      }
       break;
     case "approval":
       keys.push("proposalId", "expectedRevision", "expectedRevisionId", "setting"); expected(value);

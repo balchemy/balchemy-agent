@@ -18,7 +18,7 @@ import type { RunnerAgentState, RunnerDcaStatus } from "./protocol.js";
 import { parsePrivateSolAmount } from "./private-sizing.js";
 import { privateAvoidOutcome, privateTokenBuyCount, type PrivateAvoidFacts } from "./private-typed-rules.js";
 import type { PrivateExitSnapshot } from "./private-exit-triggers.js";
-import type { PrivateResearchMarketFacts, ResearchScope } from "./private-research-evidence.js";
+import type { PrivateResearchMarketFacts, PrivateResearchTokenFacts, ResearchScope } from "./private-research-evidence.js";
 import { validateWorkingSetRecord, type WorkingSetSelection } from "./private-working-set.js";
 
 /** Adds per campaign (per mint). The engine's own bound (448 records, dca_record_headroom) is far above it. */
@@ -120,8 +120,10 @@ export function privateDcaJobId(planDigest: string): string { return `dca:${plan
 export interface PrivateDcaEvidence { kind: "candidate_report" | "risk_report"; serverEvidenceId: string; snapshotDigest: string; staleAt: string }
 /** What one bound report says that the add's own entry rules read (the signal path's facts, private-outer-decision.ts): its reported
  * market numbers (the typed entry filters), its symbol (the never-buy list) and its reported risk verdict (trimmed, lower case; the
- * legacy risk-verdict conditions). Local only: never part of the build request. */
-export interface PrivateDcaReportFacts { market: PrivateResearchMarketFacts | undefined; symbol: string | null; verdict: string }
+ * legacy risk-verdict conditions); data phase 0c: its token facts (holder count, launch time and signer, earliest pair), only when the
+ * report carried them. Local only: never part of the build request. */
+export interface PrivateDcaReportFacts { market: PrivateResearchMarketFacts | undefined; symbol: string | null; verdict: string;
+  tokenFacts?: PrivateResearchTokenFacts }
 export type PrivateDcaEvidenceResult = { ok: true; evidence: PrivateDcaEvidence[]; reports: PrivateDcaReportFacts[] }
   | { ok: false; reason: "evidence_missing" | "evidence_stale" | "evidence_mismatch" };
 /** The usable research of exactly `mint` in a working-set selection (the signal path's rule, private-outer-decision.ts): every report
@@ -148,14 +150,16 @@ export function privateDcaEvidence(selection: WorkingSetSelection, scope: Resear
     evidence.push({ kind: report.kind, serverEvidenceId: report.serverEvidenceId, snapshotDigest: record.evidence.snapshot.snapshotDigest,
       staleAt: assessment.staleAt });
     reports.push({ market: report.market === undefined ? undefined : { ...report.market }, symbol: report.symbol,
-      verdict: report.risk.reportedVerdict.trim().toLowerCase() });
+      verdict: report.risk.reportedVerdict.trim().toLowerCase(), ...(report.tokenFacts ? { tokenFacts: report.tokenFacts } : {}) });
   }
   return evidence.length ? { ok: true, evidence, reports } : { ok: false, reason: "evidence_missing" };
 }
 
 /** Plain words for the DCA worker's closed reasons (the status line); any other code is shown as its words. */
 const DCA_REASON_TEXT: Readonly<Record<string, string>> = Object.freeze({
-  "rule_fact_unknown:symbol": "symbol facts unknown", "rule_fact_unknown:creator": "creator facts unknown (a creator never-buy entry holds every add)",
+  "rule_fact_unknown:symbol": "symbol facts unknown", "rule_fact_unknown:creator": "creator unknown (known only for pump.fun tokens whose curve names a wallet; a creator never-buy entry holds the add)",
+  "rule_fact_unknown:bonding_curve": "bonding curve progress unknown (known only for pump.fun tokens; a curve rule holds the add)",
+  "rule_entry_failed:bonding_curve": "the bonding curve progress no longer meets your rule",
   rule_fact_unknown: "a fact your rules need is unknown", rule_avoid_listed: "the token is on your never-buy list", avoid_listed: "the token is on your never-buy list",
   entry_facts_missing: "facts your entry rules need are missing", entry_rule_failed: "an entry rule failed",
   max_positions_unknown: "positions could not be counted", not_due: "next add not due yet", dca_cap_reached: "the DCA total is reached",
@@ -170,6 +174,9 @@ const DCA_REASON_TEXT: Readonly<Record<string, string>> = Object.freeze({
 });
 function dcaReasonText(reason: string): string {
   if (Object.hasOwn(DCA_REASON_TEXT, reason)) return DCA_REASON_TEXT[reason]!;
+  // A curve refusal of the add's last-moment check (audit F1 of phase 0b) is recorded `submit:<code>`: the same words.
+  const signed = /^submit:(rule_[a-z_]+:bonding_curve)$/.exec(reason);
+  if (signed && Object.hasOwn(DCA_REASON_TEXT, signed[1]!)) return DCA_REASON_TEXT[signed[1]!]!;
   const limit = /^max_positions:([1-9][0-9]{0,3})$/.exec(reason);
   if (limit) return `max ${limit[1]} positions reached`;
   return reason.replace(/[_:]+/g, " ");

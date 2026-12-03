@@ -5,8 +5,9 @@ import { privateSecretKind, privateSecretRefusal } from "./private-secret-guard.
 import type { PrivateBrainProvider } from "./private-brain-providers.js";
 import { exchangeWithSocketProof, socketProofText, socketProofUnlock, type SocketProofSecret } from "./private-socket-proof-client.js";
 import type { PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
-import { isPrivateBrainText, type PrivateBrainBinding, type PrivateBrainChatCreateRequest, type PrivateBrainErrorCode,
+import { isPrivateBrainText, parsePrivateBrainRequest, type PrivateBrainBinding, type PrivateBrainChatCreateRequest, type PrivateBrainErrorCode,
   type PrivateBrainJob, type PrivateBrainModelState, type PrivateBrainVaultState, type PrivateBrainRequest, type PrivateBrainResponse } from "./private-brain-protocol.js";
+import { PRIVATE_CHAT_PLAN_REFUSAL_TEXT, privateChatPlanView, type PrivateChatPlanView } from "./private-chat-plans.js";
 
 export type PrivateBrainTransport = (socketPath: string, input: PrivateBrainRequest) => Promise<PrivateBrainResponse>;
 export const PRIVATE_CHAT_POLL_MS = 1000;
@@ -108,6 +109,43 @@ export async function runPrivateModelOperation(target: PrivateBrainTarget, opera
   if (response.error === "vault_locked") return { kind: "wrong_passphrase" };
   return failed(privateBrainErrorMessage(response.error));
 }
+/** Agent language layer L5: one chat plan as the cockpit card shows it (the view re-derived from the record the runner sent), a plan refusal
+ * (its fixed text; nothing was done), or no usable answer: `failed` (the runner answered with an error, so nothing was started) or `lost`
+ * (review R2 finding 7: no answer, or one that could not be matched to the plan, so a RUN may or may not have started; the card reads the
+ * plan back). */
+export type PrivateChatPlanClientResult = { kind: "plan"; view: PrivateChatPlanView } | { kind: "refused"; text: string } | { kind: "failed"; text: string }
+  | { kind: "lost"; text: string };
+async function chatPlanExchange(target: PrivateBrainTarget, request: PrivateBrainRequest, transport: PrivateBrainTransport, nowMs: () => number,
+  lost: string, unmatched: string): Promise<PrivateChatPlanClientResult> {
+  let response: PrivateBrainResponse;
+  try { response = await transport(target.socketPath, request); } catch { return { kind: "lost", text: lost }; }
+  if (!response.ok) return { kind: "failed", text: privateBrainErrorMessage(response.error) };
+  if (!response.plan) return { kind: "lost", text: unmatched };
+  if (response.plan.state === "refused") return { kind: "refused", text: PRIVATE_CHAT_PLAN_REFUSAL_TEXT[response.plan.code] };
+  const view = privateChatPlanView(response.plan.record, nowMs());
+  return view && view.record.planId === (request.action === "plan_read" || request.action === "plan_confirm" ? request.planId : "")
+    ? { kind: "plan", view } : { kind: "lost", text: unmatched };
+}
+/** L5: reads one stored chat plan (read only). */
+export function readPrivateChatPlan(target: PrivateBrainTarget, planId: string, transport: PrivateBrainTransport = requestPrivateBrain,
+  nowMs: () => number = Date.now): Promise<PrivateChatPlanClientResult> {
+  let request: PrivateBrainRequest;
+  try { request = parsePrivateBrainRequest({ ...privateBrainBinding(target), action: "plan_read", planId }); }
+  catch { return Promise.resolve({ kind: "failed", text: "This plan cannot be read. Nothing was done." }); }
+  return chatPlanExchange(target, request, transport, nowMs, "The local runner did not answer, so the plan could not be read. Nothing was done.",
+    "The runner's answer could not be matched to this plan. Nothing was done.");
+}
+/** L5: the owner's typed RUN of a plan's read-only steps, bound to the plan digest the card showed. A lost answer is never resent: the card
+ * reads the plan back. */
+export function confirmPrivateChatPlan(target: PrivateBrainTarget, planId: string, planDigest: string, transport: PrivateBrainTransport = requestPrivateBrain,
+  nowMs: () => number = Date.now): Promise<PrivateChatPlanClientResult> {
+  let request: PrivateBrainRequest;
+  try { request = parsePrivateBrainRequest({ ...privateBrainBinding(target), action: "plan_confirm", planId, planDigest }); }
+  catch { return Promise.resolve({ kind: "failed", text: "This plan cannot be run. Nothing was done." }); }
+  return chatPlanExchange(target, request, transport, nowMs,
+    "No answer from the local runner: the plan may or may not have started. It was not sent again; the card reads it back.",
+    "The runner's answer could not be matched to this plan: it may or may not have started. It was not sent again; the card reads it back.");
+}
 export function privateResultLines(job: PrivateBrainJob): string[] {
   return [`Job ${job.jobId}`, `State: ${job.state}`, ...(job.state === "completed" ? [job.reply!]
     : job.state === "failed" ? [privateBrainErrorMessage(job.error!)]
@@ -131,7 +169,12 @@ interface ChatDependencies {
   transport?: PrivateBrainTransport;
   schedule?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   unschedule?: (timer: ReturnType<typeof setTimeout>) => void;
+  /** F15 (the cockpit only): a job that FAILED with invalid_result is sent once more as a new job with the same text (the runner meters it
+   * against the same daily AI budget), saying so; a second failure is shown. Never on an unknown outcome or any other failure. */
+  retryInvalidOnce?: boolean;
 }
+export const PRIVATE_CHAT_RETRYING_TEXT = "Your agent's reply was not valid; trying once more…";
+export const PRIVATE_CHAT_RETRY_FAILED_TEXT = "Your agent could not produce a valid reply, also after one more try. Nothing was changed. Send the message again, or say it differently.";
 /** Ephemeral attachment only: no files, model keys, cancellation or new-job recovery. */
 export class PrivateChatSession {
   private readonly target: PrivateBrainTarget;
@@ -145,9 +188,13 @@ export class PrivateChatSession {
   private disposed = false;
   private busy = false;
   private reads = 0;
+  private readonly retryInvalidOnce: boolean;
+  /** F15: the owner's message of the current job and whether its one automatic retry was already used. */
+  private asked?: { text: string; retried: boolean };
   constructor(target: PrivateBrainTarget, deps: ChatDependencies = {}) {
     this.target = Object.freeze({ ...target }); this.transport = deps.transport ?? requestPrivateBrain;
     this.schedule = deps.schedule ?? setTimeout; this.unschedule = deps.unschedule ?? clearTimeout;
+    this.retryInvalidOnce = deps.retryInvalidOnce === true;
   }
   snapshot = (): PrivateChatView => this.view;
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
@@ -172,10 +219,19 @@ export class PrivateChatSession {
     // Checked here first (the runner refuses it too): a secret never leaves this process, and the chat stays ready.
     const secret = privateSecretKind(text);
     if (secret) { this.update({ notice: privateSecretRefusal(secret) }); return; }
+    this.asked = { text, retried: false };
     this.intent = Object.freeze({ ...privateBrainBinding(this.target), action: "chat_create", jobId: randomUUID(), text });
     this.reads = 0;
     this.update({ phase: "pending", job: undefined, jobId: this.intent.jobId, notice: "Submitting this job…", retryAllowed: false });
     await this.sendIntent();
+  }
+  /** F15: one more job (a new job ID) for the same message after a terminal invalid_result. Scheduled, because it starts from inside a read. */
+  private retryInvalid(text: string): void {
+    this.intent = Object.freeze({ ...privateBrainBinding(this.target), action: "chat_create", jobId: randomUUID(), text });
+    this.reads = 0;
+    this.update({ phase: "pending", job: undefined, jobId: this.intent.jobId, notice: PRIVATE_CHAT_RETRYING_TEXT, retryAllowed: false });
+    if (this.timer) this.unschedule(this.timer);
+    this.timer = this.schedule(() => { this.timer = undefined; void this.sendIntent(); }, 0);
   }
   private async sendIntent(): Promise<void> {
     if (this.disposed || this.busy || !this.intent) return;
@@ -208,11 +264,20 @@ export class PrivateChatSession {
       return;
     }
     this.intent = undefined;
+    const asked = this.asked;
+    const invalid = job.state === "failed" && job.error === "invalid_result" && this.retryInvalidOnce && asked !== undefined;
+    if (invalid && !asked.retried) {
+      // F15: the first invalid reply is not shown as a failure; the same message goes once more (the daily AI budget meters it).
+      asked.retried = true;
+      this.retryInvalid(asked.text);
+      return;
+    }
     const reply = { jobId: job.jobId, text: privateResultLines(job).slice(1).join("\n") };
     const replies = this.view.replies.some((item) => item.jobId === job.jobId)
       ? this.view.replies.map((item) => item.jobId === job.jobId ? reply : item) : [...this.view.replies, reply];
     this.update({ phase: "ready", job, retryAllowed: false,
-      notice: job.state === "completed" ? "Reply complete. Enter another message or /exit to detach." : privateBrainErrorMessage(job.state === "failed" ? job.error! : job.state),
+      notice: job.state === "completed" ? "Reply complete. Enter another message or /exit to detach." : invalid ? PRIVATE_CHAT_RETRY_FAILED_TEXT
+        : privateBrainErrorMessage(job.state === "failed" ? job.error! : job.state),
       replies });
   }
   async check(automatic = false): Promise<void> {

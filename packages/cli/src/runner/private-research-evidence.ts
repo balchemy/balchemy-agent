@@ -4,6 +4,19 @@ import { createHash } from "node:crypto";
 import { runnerResearchRequestDigest, validateRunnerResearchResponse, type RunnerResearchChain,
   type RunnerResearchRequest, type RunnerResearchExpectedTarget, type RunnerResearchResponse } from "@balchemyai/agent-sdk";
 import type { PrivateResearchReceipt } from "./private-research.js";
+import { isOnEd25519Curve } from "./private-solana-tx-validator.js";
+import { decodeBase58 } from "./solana-base58.js";
+
+/** Data phase 0c (PLAN-VERI-FAZ0 §5, T10): whether this runner asks the candidate report for token facts (`includeTokenFacts: true`).
+ * Shipped false: a backend without phase 0c rejects the key and the research call fails, so it stays off until that backend is live
+ * (release order backend -> SDK -> CLI; the A4a constant pattern). While it is off no request carries the key, so every request digest
+ * and every report is byte-identical to before. Only the brain service's test-only seam can switch it on besides this constant. */
+export const PRIVATE_RESEARCH_TOKEN_FACTS_ENABLED: boolean = false;
+/** The runner's one candidate report request (signal job and DCA refresh): onchain data, no X. `includeTokenFacts` is written only when
+ * true (a `false` key would change the pinned request bytes). */
+export function privateCandidateReportRequest(chain: RunnerResearchChain, assetId: string, includeTokenFacts: boolean): RunnerResearchRequest {
+  return { kind: "candidate_report", chain, assetId, includeX: false, includeOnchain: true, ...(includeTokenFacts ? { includeTokenFacts: true } : {}) };
+}
 
 export const RESEARCH_OBSERVATION_POLICY = "observed-30m-v1" as const;
 export const RESEARCH_OBSERVATION_TTL_MS = 30 * 60_000;
@@ -44,10 +57,33 @@ export interface ExactAssetEvidence extends CommonReport {
   /** K1 entry facts: the market numbers (USD) the exact report's discovery-shaped candidate carried, each only when reported. Absent
    * when none was reported. Facts for the entry filters only; never execution authority. */
   readonly market?: PrivateResearchMarketFacts;
+  /** Data phase 0c token facts (Balchemy data, not independently verified): present exactly on a candidate report whose request carried
+   * `includeTokenFacts: true` (required there); on any other report the key is rejected. */
+  readonly tokenFacts?: PrivateResearchTokenFacts;
 }
 export interface PrivateResearchMarketFacts {
   readonly liquidityUsd?: number; readonly marketCapUsd?: number; readonly volumeUsd1h?: number; readonly volumeUsd24h?: number;
 }
+export const PRIVATE_RESEARCH_TOKEN_FACT_METHODS = Object.freeze({
+  launch: "balchemy-launch-event-v1", pairCreated: "dexscreener-min-pair-created-v1", holderCount: "jupiter-tokens-v2-holder-count-v1",
+} as const);
+/** The facts a token-facts block may name as unknown, always in this order (facts, not reasons). */
+export const PRIVATE_RESEARCH_TOKEN_FACT_UNKNOWN_KEYS = Object.freeze(["launch", "creator", "pair_created", "holder_count"] as const);
+export type PrivateResearchTokenFactUnknown = typeof PRIVATE_RESEARCH_TOKEN_FACT_UNKNOWN_KEYS[number];
+/** The closed `structured.tokenFacts` of a flagged candidate report (backend core/tools/token-facts.ts). Times are canonical ISO strings;
+ * `launch.creator` is a wallet key on the ed25519 curve (the launch's signer), never a PDA. */
+export interface PrivateResearchTokenFacts {
+  readonly launch?: { readonly launchedAt: string; readonly method: typeof PRIVATE_RESEARCH_TOKEN_FACT_METHODS.launch; readonly decoderVersion: string;
+    readonly fixtureHash: string; readonly creator?: string };
+  readonly pairCreated?: { readonly earliestAt: string; readonly method: typeof PRIVATE_RESEARCH_TOKEN_FACT_METHODS.pairCreated };
+  readonly holderCount?: { readonly value: number; readonly observedAt: string; readonly method: typeof PRIVATE_RESEARCH_TOKEN_FACT_METHODS.holderCount };
+  readonly unknown: readonly PrivateResearchTokenFactUnknown[];
+  /** The backend's age conflict marker (§2.5: the earliest pair is more than 120 s older than the launch, which the backend then dropped
+   * with its creator and the pair time). The creator is then unknown, exactly as when the runner detects the conflict itself. */
+  readonly conflicts?: readonly [typeof PRIVATE_RESEARCH_TOKEN_FACT_CONFLICT];
+}
+/** The one conflict a token-facts block may carry. */
+export const PRIVATE_RESEARCH_TOKEN_FACT_CONFLICT = "launch_age" as const;
 export interface MarketBriefEvidence extends CommonReport {
   readonly kind: "market_brief"; readonly chain: RunnerResearchChain; readonly signals: readonly string[];
   readonly timeWindowMinutes: number; readonly candidates: readonly DiscoveryObservation[]; readonly caveats: readonly string[];
@@ -172,6 +208,68 @@ function discovery(value: unknown, chain: RunnerResearchChain): DiscoveryObserva
   return { ...facts, asset: id.asset, symbol: id.symbol, name: id.name, source: String(value.source), provenance: String(value.provenance),
     observedAt: value.observedAt === undefined ? null : iso(value.observedAt), riskCaveats: strings(value.riskCaveats, 30) } as DiscoveryObservation;
 }
+/** A canonical ISO time (exactly Date#toISOString of itself). */
+function isoExact(value: unknown): string {
+  const result = text(value, 64); const time = Date.parse(result);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== result) fail();
+  return result;
+}
+const ZERO_PUBKEY = "11111111111111111111111111111111";
+/** Data phase 0c: the closed token facts of a flagged candidate report. Exact keys, the pinned methods, canonical times, a safe integer
+ * holder count, and `unknown` an ordered, duplicate-free subset that names exactly the facts left out. The launch creator is checked again
+ * here (T0-3): a canonical 32-byte key on the ed25519 curve, never the zero key or a PDA. Launch and holder count exist only on Solana. */
+function tokenFactsOf(value: unknown, chain: RunnerResearchChain): PrivateResearchTokenFacts {
+  exact(value, ["unknown"], ["launch", "pairCreated", "holderCount", "conflicts"]);
+  const unknown = strings(value.unknown, PRIVATE_RESEARCH_TOKEN_FACT_UNKNOWN_KEYS.length);
+  let last = -1;
+  for (const item of unknown) {
+    const index = (PRIVATE_RESEARCH_TOKEN_FACT_UNKNOWN_KEYS as readonly string[]).indexOf(item);
+    if (index <= last) fail(); last = index;
+  }
+  const methods = PRIVATE_RESEARCH_TOKEN_FACT_METHODS;
+  let launch: PrivateResearchTokenFacts["launch"];
+  if (value.launch !== undefined) {
+    exact(value.launch, ["launchedAt", "method", "decoderVersion", "fixtureHash"], ["creator"]);
+    const item = value.launch;
+    if (item.method !== methods.launch || typeof item.decoderVersion !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(item.decoderVersion)
+      || typeof item.fixtureHash !== "string" || !/^[0-9a-f]{64}$/.test(item.fixtureHash)) fail();
+    let creator: string | undefined;
+    if (item.creator !== undefined) {
+      const bytes = decodeBase58(item.creator, 32);
+      if (typeof item.creator !== "string" || !bytes || item.creator === ZERO_PUBKEY || !isOnEd25519Curve(bytes)) fail();
+      creator = item.creator;
+    }
+    launch = { launchedAt: isoExact(item.launchedAt), method: methods.launch, decoderVersion: item.decoderVersion, fixtureHash: item.fixtureHash,
+      ...(creator === undefined ? {} : { creator }) };
+  }
+  let pairCreated: PrivateResearchTokenFacts["pairCreated"];
+  if (value.pairCreated !== undefined) {
+    exact(value.pairCreated, ["earliestAt", "method"]);
+    if (value.pairCreated.method !== methods.pairCreated) fail();
+    pairCreated = { earliestAt: isoExact(value.pairCreated.earliestAt), method: methods.pairCreated };
+  }
+  let holderCount: PrivateResearchTokenFacts["holderCount"];
+  if (value.holderCount !== undefined) {
+    exact(value.holderCount, ["value", "observedAt", "method"]);
+    const count = value.holderCount.value;
+    if (value.holderCount.method !== methods.holderCount || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) fail();
+    holderCount = { value: count, observedAt: isoExact(value.holderCount.observedAt), method: methods.holderCount };
+  }
+  const named = (key: PrivateResearchTokenFactUnknown): boolean => unknown.includes(key);
+  if (named("launch") !== (launch === undefined) || named("creator") !== (launch?.creator === undefined)
+    || named("pair_created") !== (pairCreated === undefined) || named("holder_count") !== (holderCount === undefined)) fail();
+  if (chain !== "solana" && (launch !== undefined || holderCount !== undefined)) fail();
+  // The age conflict marker: exactly ["launch_age"], and only on a block whose launch (with its creator) and pair time were dropped.
+  let conflict = false;
+  if (value.conflicts !== undefined) {
+    const conflicts = value.conflicts;
+    if (!Array.isArray(conflicts) || conflicts.length !== 1 || conflicts[0] !== PRIVATE_RESEARCH_TOKEN_FACT_CONFLICT
+      || launch !== undefined || pairCreated !== undefined) fail();
+    conflict = true;
+  }
+  return { ...(launch ? { launch } : {}), ...(pairCreated ? { pairCreated } : {}), ...(holderCount ? { holderCount } : {}),
+    unknown: unknown as PrivateResearchTokenFactUnknown[], ...(conflict ? { conflicts: [PRIVATE_RESEARCH_TOKEN_FACT_CONFLICT] as const } : {}) };
+}
 function report(value: unknown, request: RunnerResearchRequest): ResearchReport {
   exact(value, ["reply", "structured", "trace_id", "session_cursor", "capabilities_hash", "metadata"]);
   text(value.reply, 4000); text(value.trace_id, 256); text(value.session_cursor, 256); text(value.capabilities_hash, 256);
@@ -194,7 +292,10 @@ function report(value: unknown, request: RunnerResearchRequest): ResearchReport 
   }
   const required = ["candidate", "risk", "sourceHealth", "missingEvidence", "executionAuthority", "evidenceStatus", "referenceResolution"];
   if (request.kind === "candidate_report") required.push("query", "chain");
-  exact(s, required, ["evidenceId", ...(request.kind === "candidate_report" ? ["sanitizedSummary", "evidenceStaleAt", "evidenceShared"] : [])]);
+  // Data phase 0c: tokenFacts is accepted only when the request asked for it; otherwise the closed shape rejects the key (P5).
+  const flagged = request.kind === "candidate_report" && request.includeTokenFacts === true;
+  exact(s, required, ["evidenceId", ...(request.kind === "candidate_report" ? ["sanitizedSummary", "evidenceStaleAt", "evidenceShared"] : []),
+    ...(flagged ? ["tokenFacts"] : [])]);
   if (request.kind === "candidate_report" && (s.query !== request.assetId || s.chain !== request.chain)) fail("target_mismatch");
   if (s.executionAuthority !== "not_authorized_by_report") fail();
   const serverEvidenceStatus = member(s.evidenceStatus, ["usable", "hold"] as const);
@@ -228,11 +329,15 @@ function report(value: unknown, request: RunnerResearchRequest): ResearchReport 
   }
   if (s.evidenceId !== undefined && (typeof s.evidenceId !== "string" || !/^asset:[0-9a-f]{16}$/.test(s.evidenceId))) fail();
   if (s.evidenceShared !== undefined && typeof s.evidenceShared !== "boolean") fail();
+  // A phase 0c backend attaches the block to every flagged report (its fallback included); a flagged report without it is malformed,
+  // so "carries tokenFacts" and "was asked for them" never differ (the DCA refresh relies on it).
+  if (flagged && s.tokenFacts === undefined) fail();
+  const tokenFacts = flagged ? tokenFactsOf(s.tokenFacts, request.chain) : undefined;
   return { kind: request.kind, ...identity, risk, sources: sources(s.sourceHealth), missingEvidence: strings(s.missingEvidence), serverEvidenceStatus,
     executionAuthority: "not_authorized_by_report", ...(s.evidenceId !== undefined ? { serverEvidenceId: s.evidenceId as string } : {}),
     ...(s.evidenceStaleAt !== undefined ? { serverEvidenceStaleAt: iso(s.evidenceStaleAt) } : {}),
     ...(s.evidenceShared !== undefined ? { evidenceShared: s.evidenceShared as boolean } : {}), ...(context ? { context } : {}),
-    ...(market ? { market } : {}) };
+    ...(market ? { market } : {}), ...(tokenFacts ? { tokenFacts } : {}) };
 }
 
 /** Hash every accepted receipt byte (including report text), scope and acquisition target. */

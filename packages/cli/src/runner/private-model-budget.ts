@@ -15,6 +15,7 @@ import { isId, isRecord, isTimestamp } from "./protocol.js";
 import { nextPrivateAutonomyUtcDay, privateAutonomyUtcDay } from "./private-autonomy.js";
 import { formatPrivateModelUsd, PRIVATE_MODEL_PRICES_DATE, type PrivateModelPrice } from "./private-model-prices.js";
 import { isPrivateBrainModelId, type PrivateBrainProvider } from "./private-brain-providers.js";
+import { MAX_CATALOG_PRICE_MICRO_USD_PER_MILLION } from "./private-model-catalog.js";
 import { addRunnerAgent } from "./agent-roster.js";
 
 /** $5.00 per UTC day until the owner sets a limit. */
@@ -30,7 +31,9 @@ const MAX_RECORD_BYTES = 8 * 1024;
 const RESERVATION_ID = /^mbr-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export const PRIVATE_MODEL_BUDGET_ERRORS = ["invalid_request", "unknown_agent", "revision_conflict", "operation_conflict",
-  "clock_rollback", "model_budget_exhausted", "state_unavailable", "closing"] as const;
+  "clock_rollback", "model_budget_exhausted", "state_unavailable", "closing",
+  // Delivery 3b T10: a chat or entry call refused because the rest of today's budget is kept for position reviews (keepMicroUsd).
+  "review_budget_reserved"] as const;
 export type PrivateModelBudgetErrorCode = typeof PRIVATE_MODEL_BUDGET_ERRORS[number];
 export class PrivateModelBudgetError extends Error {
   /** With `model_budget_exhausted`: the daily limit that was reached, for the owner-facing reply. */
@@ -43,8 +46,6 @@ function fail(code: PrivateModelBudgetErrorCode, dailyLimitMicroUsd?: number): n
 export interface PrivateModelBudgetPolicy { revision: number; dailyLimitMicroUsd: number }
 /** Phase 2: the captured catalog price of one OpenRouter model (integer micro-USD per one million tokens). */
 export interface PrivateModelCapturedPrice { provider: "openrouter"; model: string; inputMicroUsdPerMillion: number; outputMicroUsdPerMillion: number }
-/** $10,000 per million tokens, the same bound the catalog applies. */
-export const MAX_CAPTURED_PRICE_MICRO_USD_PER_MILLION = 10_000_000_000;
 export interface PrivateModelBudgetPolicyInput { operationId: string; expectedRevision: number; dailyLimitMicroUsd: number }
 export interface PrivateModelBudgetStatus {
   agentId: string; policy: PrivateModelBudgetPolicy; state: "ready" | "held";
@@ -57,7 +58,7 @@ export interface PrivateModelBudgetStatus {
   modelPrice?: PrivateModelCapturedPrice;
 }
 export type PrivateModelBudgetCheck = { allowed: true }
-  | { allowed: false; reason: "model_budget_exhausted" | "clock_rollback"; dailyLimitMicroUsd: number };
+  | { allowed: false; reason: "model_budget_exhausted" | "clock_rollback" | "review_budget_reserved"; dailyLimitMicroUsd: number };
 
 interface Reservation { reservationId: string; reservedAt: number; utcDay: string; estimateMicroUsd: number }
 interface BudgetRecord {
@@ -93,8 +94,8 @@ export function parsePrivateModelBudgetPolicyInput(value: unknown): PrivateModel
 /** Closed validation of one captured price (exact keys, an OpenRouter model ID, bounded integers). */
 export function parsePrivateModelCapturedPrice(value: unknown, code: PrivateModelBudgetErrorCode = "invalid_request"): PrivateModelCapturedPrice {
   exact(value, ["provider", "model", "inputMicroUsdPerMillion", "outputMicroUsdPerMillion"], code);
-  if (value.provider !== "openrouter" || !isPrivateBrainModelId(value.model) || !count(value.inputMicroUsdPerMillion, MAX_CAPTURED_PRICE_MICRO_USD_PER_MILLION)
-    || !count(value.outputMicroUsdPerMillion, MAX_CAPTURED_PRICE_MICRO_USD_PER_MILLION)) fail(code);
+  if (value.provider !== "openrouter" || !isPrivateBrainModelId(value.model) || !count(value.inputMicroUsdPerMillion, MAX_CATALOG_PRICE_MICRO_USD_PER_MILLION)
+    || !count(value.outputMicroUsdPerMillion, MAX_CATALOG_PRICE_MICRO_USD_PER_MILLION)) fail(code);
   return Object.freeze({ provider: "openrouter", model: value.model, inputMicroUsdPerMillion: value.inputMicroUsdPerMillion,
     outputMicroUsdPerMillion: value.outputMicroUsdPerMillion });
 }
@@ -217,21 +218,25 @@ export class PrivateModelBudget {
     return view(this.#read(agentId) ?? initialRecord(this.#options.localProfileId, agentId, now), now);
   }
 
-  /** Read-only admission check of one estimate, for a caller that wants to hold work before any other side effect. */
-  check(agentId: string, estimateMicroUsd: number): PrivateModelBudgetCheck {
+  /** Read-only admission check of one estimate, for a caller that wants to hold work before any other side effect. Delivery 3b T10:
+   * `keepMicroUsd` (default 0, exactly as before) is kept for position reviews: a call that fits the limit but not the limit minus the keep
+   * is refused `review_budget_reserved`; one above the limit itself is still `model_budget_exhausted`. */
+  check(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0): PrivateModelBudgetCheck {
     this.#available(agentId);
-    if (!count(estimateMicroUsd, MAX_CALL_MICRO_USD)) fail("invalid_request");
+    if (!count(estimateMicroUsd, MAX_CALL_MICRO_USD) || !count(keepMicroUsd, MAX_MODEL_BUDGET_DAILY_MICRO_USD)) fail("invalid_request");
     const now = this.#now();
     const record = this.#read(agentId) ?? initialRecord(this.#options.localProfileId, agentId, now);
     if (now < record.clockHighWaterMs) return { allowed: false, reason: "clock_rollback", dailyLimitMicroUsd: record.policy.dailyLimitMicroUsd };
     const current = rolled(record, now);
-    return current.spentMicroUsd + reserved(current) + estimateMicroUsd > current.policy.dailyLimitMicroUsd
-      ? { allowed: false, reason: "model_budget_exhausted", dailyLimitMicroUsd: current.policy.dailyLimitMicroUsd } : { allowed: true };
+    const used = current.spentMicroUsd + reserved(current) + estimateMicroUsd;
+    if (used > current.policy.dailyLimitMicroUsd) return { allowed: false, reason: "model_budget_exhausted", dailyLimitMicroUsd: current.policy.dailyLimitMicroUsd };
+    return keepMicroUsd > 0 && used > current.policy.dailyLimitMicroUsd - keepMicroUsd
+      ? { allowed: false, reason: "review_budget_reserved", dailyLimitMicroUsd: current.policy.dailyLimitMicroUsd } : { allowed: true };
   }
 
-  /** Durably reserves the estimate before the provider call, or refuses without any provider call. */
-  reserve(agentId: string, estimateMicroUsd: number): string {
-    const check = this.check(agentId, estimateMicroUsd);
+  /** Durably reserves the estimate before the provider call, or refuses without any provider call (`keepMicroUsd` as check). */
+  reserve(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0): string {
+    const check = this.check(agentId, estimateMicroUsd, keepMicroUsd);
     if (!check.allowed) fail(check.reason, check.dailyLimitMicroUsd);
     const now = this.#now();
     const record = rolled(this.#read(agentId) ?? initialRecord(this.#options.localProfileId, agentId, now), now);
@@ -385,6 +390,8 @@ export class PrivateModelBudget {
 
 /** The owner-facing chat answer when the budget refused a model call (no provider call was made). */
 export function privateModelBudgetReply(agentId: string, error: PrivateModelBudgetError): string {
+  if (error.code === "review_budget_reserved") return "Today's AI budget left is kept for checking your open AI positions, so this answer waits; "
+    + `it resets at 00:00 UTC. Raise it with balchemy runner budget ${agentId} --daily-usd N.`;
   if (error.code === "clock_rollback") return "The AI budget is paused because this computer's clock moved backwards. "
     + `It resumes once the clock passes the last saved time. Check it with balchemy runner budget ${agentId}.`;
   const limit = error.dailyLimitMicroUsd === undefined ? "" : ` of ${formatPrivateModelUsd(error.dailyLimitMicroUsd)}`;

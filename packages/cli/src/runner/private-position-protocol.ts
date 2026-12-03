@@ -13,7 +13,9 @@ import type { PrivateBrainTarget } from "./private-brain-client.js";
 import { isSolanaAddress } from "./solana-base58.js";
 import { isTradingWalletPassphrase } from "./private-trading-keystore-protocol.js";
 import { SOCKET_PROOF_CLIENT_TIMEOUT_MS } from "./private-socket-proof.js";
-import { PRIVATE_EXIT_MAX_TAKE_PROFIT_LEVELS, PRIVATE_EXIT_TRIGGERS, type PrivateExitTrigger } from "./private-exit-triggers.js";
+import { PRIVATE_EXIT_MAX_TAKE_PROFIT_LEVELS, PRIVATE_EXIT_TRIGGERS_READABLE, PRIVATE_MODEL_EXIT_DROPS, PRIVATE_MODEL_EXIT_REFUSALS, PRIVATE_MODEL_EXIT_SELL_BPS,
+  PRIVATE_MODEL_EXIT_STARTED, type PrivateExitTriggerReadable } from "./private-exit-triggers.js";
+import { PRIVATE_REVIEW_OUTCOMES, type PrivateAiReview } from "./private-position-review.js";
 import { PRIVATE_POSITION_STATES, PRIVATE_POSITIONS_MAX_ACTIVE, PRIVATE_POSITIONS_MAX_OWNER_UNMANAGED, type PrivatePositionState } from "./private-positions.js";
 import { PRIVATE_POSITION_PROOF_CONFLICTING, PRIVATE_POSITION_PROOF_PROVEN, PRIVATE_POSITION_PROOF_UNKNOWN, PRIVATE_POSITION_READBACK_LIMIT,
   PRIVATE_POSITION_REFUSALS, PRIVATE_POSITION_UNMANAGE_REFUSALS, PRIVATE_POSITION_UNMANAGED_LIMIT, PRIVATE_POSITION_WORKER_LIMIT, type PrivatePositionCheck,
@@ -68,8 +70,18 @@ const u64 = (value: unknown): boolean => typeof value === "string" && U64.test(v
 const count = (value: unknown, maximum: number): boolean => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
 const reason = (value: unknown): boolean => typeof value === "string" && REASON.test(value);
 
+/** Delivery 3b T10: every code a position's AI review line may carry (the review outcomes and the exit worker's AI sell codes). */
+const AI_REVIEW_CODES: readonly string[] = [...PRIVATE_REVIEW_OUTCOMES, ...PRIVATE_MODEL_EXIT_REFUSALS, ...PRIVATE_MODEL_EXIT_DROPS, PRIVATE_MODEL_EXIT_STARTED];
+function aiReview(value: unknown): PrivateAiReview {
+  exact(value, ["at", "outcome", "sellBps"]);
+  if (!isTimestamp(value.at) || typeof value.outcome !== "string" || !AI_REVIEW_CODES.includes(value.outcome)
+    || (value.sellBps !== null && !(PRIVATE_MODEL_EXIT_SELL_BPS as readonly unknown[]).includes(value.sellBps))) invalid();
+  return { at: value.at, outcome: value.outcome as PrivateAiReview["outcome"], sellBps: value.sellBps as PrivateAiReview["sellBps"] };
+}
 function view(value: unknown): PrivatePositionView {
-  exact(value, VIEW);
+  // Delivery 3b T10: `aiReview` is optional (sent only when present) and read whatever this build's switches.
+  const reviewed = !!value && typeof value === "object" && Object.hasOwn(value, "aiReview");
+  exact(value, reviewed ? [...VIEW, "aiReview"] : VIEW);
   const v = value;
   if (typeof v.positionId !== "string" || !POSITION_ID.test(v.positionId) || !isSolanaAddress(v.tokenMint)
     || !PRIVATE_POSITION_STATES.includes(v.state as PrivatePositionState) || (v.holdReason !== null && !reason(v.holdReason))
@@ -81,7 +93,7 @@ function view(value: unknown): PrivatePositionView {
   let pending: PrivatePositionView["pendingExit"] = null;
   if (v.pendingExit !== null) {
     const p = v.pendingExit; exact(p, ["reservationId", "trigger", "level", "units", "createdAt"]);
-    if (typeof p.reservationId !== "string" || !UUID4.test(p.reservationId) || !PRIVATE_EXIT_TRIGGERS.includes(p.trigger as PrivateExitTrigger)
+    if (typeof p.reservationId !== "string" || !UUID4.test(p.reservationId) || !PRIVATE_EXIT_TRIGGERS_READABLE.includes(p.trigger as PrivateExitTriggerReadable)
       || (p.level !== null && !count(p.level, PRIVATE_EXIT_MAX_TAKE_PROFIT_LEVELS - 1)) || (p.trigger === "take_profit") !== (p.level !== null) || !u64(p.units) || p.units === "0"
       || BigInt(p.units as string) > BigInt(v.remainingUnits as string) || !isTimestamp(p.createdAt)) invalid();
     pending = { reservationId: p.reservationId, trigger: p.trigger as string, level: p.level as number | null, units: p.units as string, createdAt: p.createdAt };
@@ -105,7 +117,7 @@ function view(value: unknown): PrivatePositionView {
   return { positionId: v.positionId, tokenMint: v.tokenMint as string, state: v.state as PrivatePositionState, holdReason: v.holdReason as string | null,
     resolvable: v.resolvable, originalUnits: v.originalUnits as string, remainingUnits: v.remainingUnits as string, costLamports: v.costLamports as string,
     proceedsLamports: v.proceedsLamports as string, proceedsComplete: v.proceedsComplete, pendingExit: pending, exits: v.exits as number, createdAt: v.createdAt,
-    updatedAt: v.updatedAt as number, settlement, balance };
+    updatedAt: v.updatedAt as number, settlement, balance, ...(reviewed ? { aiReview: aiReview(v.aiReview) } : {}) };
 }
 function proof(value: unknown): PrivatePositionProof {
   exact(value, ["outcome", "result", "reason", "proceedsLamports"]);

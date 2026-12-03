@@ -21,7 +21,9 @@ export const PRIVATE_CHANGE_ENTRIES_REASONS = ["owner_paused", "other_change", "
   "rules_shadow_mode", "owner_approval_required", "limits_missing", "owner_wallet_approval_missing", "owner_approval_unverifiable",
   "wallet_missing", "wallet_unbound", "wallet_binding_inactive", "state_unavailable",
   // Phase 1 (17 Nov 2026): entries paused by an exits-only arm (private-arming.ts); they resume by themselves once no trade is unresolved.
-  "submission_unresolved"] as const;
+  "submission_unresolved",
+  // D-20261129-29 (review A F-1, N1): an AI judgment head in guardrails mode (not supported yet; it arms for exits only).
+  "judgment_guardrails_unsupported"] as const;
 export type PrivateChangeEntriesReason = typeof PRIVATE_CHANGE_ENTRIES_REASONS[number];
 /** Present on a saved change's reply only when the agent was armed when the change began. `resumed`: new entries are on again;
  * `paused`: they stay paused for `reason`; `disarmed`: a disarm or stop arrived while the change was saved. */
@@ -48,6 +50,7 @@ const PAUSED_WHY: Readonly<Record<Exclude<PrivateChangeEntriesReason, "owner_pau
   rules_missing: "no confirmed Solana rules exist",
   rules_not_executable: "the confirmed rules are not executable (held for review or unsupported)",
   stop_loss_missing: "the confirmed rules have no stop-loss",
+  judgment_guardrails_unsupported: "AI mode and guardrails cannot be combined yet",
   rules_shadow_mode: "the confirmed rules set shadow mode",
   owner_approval_required: "the confirmed rules require your approval before each trade",
   limits_missing: "your spend limits are not set",
@@ -57,7 +60,8 @@ const PAUSED_WHY: Readonly<Record<Exclude<PrivateChangeEntriesReason, "owner_pau
   wallet_unbound: "the trading wallet is not bound in Hub",
   wallet_binding_inactive: "the trading wallet's Hub binding is not active",
 });
-const RULE_REASONS: readonly PrivateChangeEntriesReason[] = ["rules_missing", "rules_not_executable", "stop_loss_missing", "rules_shadow_mode", "owner_approval_required"];
+const RULE_REASONS: readonly PrivateChangeEntriesReason[] = ["rules_missing", "rules_not_executable", "stop_loss_missing", "rules_shadow_mode", "owner_approval_required",
+  "judgment_guardrails_unsupported"];
 const APPROVAL_REASONS: readonly PrivateChangeEntriesReason[] = ["limits_missing", "owner_wallet_approval_missing", "owner_approval_unverifiable"];
 
 /** Owner text of a saved change's entries outcome; nothing when the agent was not armed (no outcome). */
@@ -73,6 +77,9 @@ export function privateChangeEntriesLines(entries: PrivateChangeEntries | undefi
   if (reason === "other_change") return ["New entries stay paused while another change to this agent is still being saved; they turn on again when it is saved. Exits keep running."];
   if (reason === "submission_unresolved") return [`New entries stay paused: this agent is armed for exits only while a trade from before is unresolved (see balchemy runner trades ${agentId}). Exits keep running. Entries turn on again by themselves once no unresolved trade remains; check: balchemy runner status ${agentId}`];
   if (reason === "state_unavailable") return [`New entries stay paused: the runner could not confirm the new setup. Exits keep running. Check balchemy runner status ${agentId}, then save the change again, ${rearm}`];
+  // D-20261129-29 (N1): re-arming never turns these buys on (it arms for exits only), so it is not offered as the way out.
+  if (reason === "judgment_guardrails_unsupported") return [`New entries stay paused: ${PAUSED_WHY[reason]}, so this agent never buys while both are on. `
+    + `Exits keep running. To buy again, replace the strategy with a rules-only one, or remove the guardrails; check: balchemy runner status ${agentId}`];
   const why = PAUSED_WHY[reason];
   const fix = RULE_REASONS.includes(reason) ? `Confirm rules that fix this and entries turn on again by themselves, ${rearm}`
     : APPROVAL_REASONS.includes(reason) ? `Set limits your wallet approval covers and entries turn on again by themselves, ${rearm} Arming shows the Hub approval link.`

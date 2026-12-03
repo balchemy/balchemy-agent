@@ -2,7 +2,7 @@ import type { RunnerBrainObservation, RunnerKeystoreObservation } from "@balchem
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as net from "node:net";
@@ -11,24 +11,7 @@ import { requestRunner, RunnerTransportError } from "./client.js";
 import { requireUnixPlatform, SOCKET_FILE } from "./daemon.js";
 import { LOCK_DIRECTORY, requirePrivateDirectory } from "./state.js";
 import { GATE_FILE, WALLET_LOCK, WRITER_FILE, RunnerKernelLock, RunnerLockError, inspectKernelFile, privateOwned, sameIdentity } from "./kernel-lock.js";
-import { decisionOutboxFiles } from "./private-decision-outbox.js";
-import { privateExecutionIntentFiles } from "./private-execution-intents.js";
-import { privateDcaStoreFiles } from "./private-dca-store.js";
-import { PRIVATE_BRAIN_INITIALIZED_FILE, PRIVATE_BRAIN_SNAPSHOT_FILE } from "./private-brain-store.js";
-import { PRIVATE_INTENT_FILE, PRIVATE_INTENT_MARKER } from "./private-intent-service.js";
-import { PRIVATE_MODEL_VAULT_FILE, PRIVATE_MODEL_VAULT_MARKER } from "./private-model-vault.js";
-import { privateOwnerApprovalFiles } from "./private-owner-approvals.js";
-import { privateOwnerPinFiles } from "./private-owner-pin.js";
-import { privateAuthoritySealFiles } from "./private-authority-seal.js";
-import { privatePositionFiles } from "./private-positions.js";
-import { PRIVATE_RULE_INITIALIZED_FILE, PRIVATE_RULE_SNAPSHOT_FILE } from "./private-rule-store.js";
-import { privateSolanaRpcFiles } from "./private-solana-rpc-settings.js";
-import { privateSpendFiles } from "./private-spend-ledger.js";
-import { privateSubmissionFiles } from "./private-submission-journal.js";
-import { tradingBindingFiles } from "./private-trading-binding.js";
-import { tradingWalletFiles } from "./private-trading-keystore.js";
-import { BRAIN_ARCHIVE_PREFIX, WORKING_ARCHIVE_PREFIX } from "./private-working-archive.js";
-import { PRIVATE_WORKING_SET_FILE, PRIVATE_WORKING_SET_MARKER } from "./private-working-set.js";
+import { recoveryDataNames } from "./store-registry.js";
 import { exactKeys, isId, isRecord, type RunnerAgentState, type RunnerResponse, type RunnerHubStatus, type RunnerSubmissionSecurity, type RunnerExecutionStatus } from "./protocol.js";
 import {
   acquireLauncherLock, DAEMON_FILE, exists, inspectDirectory, PROFILE_FILE, readDaemonMetadata,
@@ -348,48 +331,21 @@ export async function disarmLocalAgent(directory: string, agentId: string): Prom
 const TEMPORARY_COORDINATION = /^\.(?:metadata|control)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 const PAIRING_ARTIFACT = /^pairing-[0-9a-f]{64}(?:\.(?:approval|adoption))?\.(?:json|initialized)$/;
 
-/** SF7 (M3.6 D6, finding F-M36-D6-SF7): the runner's own data files, so `runner recover` accepts a configured folder. Each name comes from
- * the code that creates it (the stores' own file-name functions and constants); no wildcard. Recovery only ACCEPTS these: it never opens,
- * reads, moves or deletes one (it removes only the stale socket, daemon metadata and coordination temporaries, as before). Any other
- * name, any directory (a legacy lock directory, a pairing identity lock left by a crash) or a non-private file still refuses.
- * - Per-agent stores named by sha256(agentId) (journal, spend ledger, positions, keystore, wallet binding, RPC, owner approvals, decision
- *   outbox, execution intents, DCA records, and A2a's owner pin and authority seal): snapshot, marker, and the temporary an interrupted commit leaves (owned-json-snapshot.ts,
- *   `.<snapshot>-<uuid>.tmp`). The agent hash is the only variable part, found by naming a probe agent with the store's own function.
- * - Fixed-name stores (rules, brain jobs, research working set, intent previews; the model vault and its `.private-model-<uuid>.tmp`).
- * - Archive segments (private-working-archive.ts: `<prefix><endSequence>-<sha256>.json|.mark`, and their commit temporaries).
- * - Wallet locks (kernel-lock.ts walletLockFile), empty private files like the gate and writer locks. */
-const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-const HEX64_PATTERN = "[0-9a-f]{64}";
-const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
+/** SF7 (M3.6 D6, finding F-M36-D6-SF7): the runner's own data files, so `runner recover` accepts a configured folder. Recovery only
+ * ACCEPTS these: it never opens, reads, moves or deletes one (it removes only the stale socket, daemon metadata and coordination
+ * temporaries, as before). Any other name, any directory (a legacy lock directory, a pairing identity lock left by a crash) or a
+ * non-private file still refuses.
+ * - JSON snapshot stores (every per-agent store, the fixed-name stores, the archive segments, the model vault) and the temporary an
+ *   interrupted commit leaves: names come from ONE registry (store-registry.ts), which OwnedJsonSnapshot also enforces, so a store missing
+ *   there cannot run. No wildcard.
+ * - Wallet locks (kernel-lock.ts walletLockFile), empty private files like the gate and writer locks, the control state and its marker, the
+ *   local profile, daemon metadata, the socket and the pairing artifacts are listed in recoveryInventory below; the end-to-end recovery spec
+ *   (runner-recovery.spec.ts, real stores) fails when a real runner folder holds a name that is not accepted. */
 let runnerDataNames: readonly RegExp[] | undefined;
 function runnerData(): readonly RegExp[] {
   if (runnerDataNames) return runnerDataNames;
-  const probe = "recovery-inventory-probe";
-  const hash = createHash("sha256").update(probe, "utf8").digest("hex");
-  const exact = (name: string): RegExp => new RegExp(`^${literal(name)}$`);
-  const temporary = (snapshot: string): RegExp => new RegExp(`^\\.${snapshot}-${UUID_PATTERN}\\.tmp$`);
-  const names: RegExp[] = [];
-  for (const files of [privateSubmissionFiles, privateSpendFiles, privatePositionFiles, tradingWalletFiles, tradingBindingFiles, privateSolanaRpcFiles,
-    privateOwnerApprovalFiles, decisionOutboxFiles, privateExecutionIntentFiles, privateDcaStoreFiles, privateOwnerPinFiles, privateAuthoritySealFiles]) {
-    const { snapshotFile, markerFile } = files(probe);
-    // The agent hash must appear exactly once in each name; anything else is a naming change this inventory does not know (fail closed).
-    const agent = (name: string): string => {
-      if (name.split(hash).length !== 2) throw new RunnerLifecycleError("recovery_required");
-      return literal(name).replace(hash, HEX64_PATTERN);
-    };
-    names.push(new RegExp(`^${agent(snapshotFile)}$`), new RegExp(`^${agent(markerFile)}$`), temporary(agent(snapshotFile)));
-  }
-  for (const [snapshot, marker] of [[PRIVATE_RULE_SNAPSHOT_FILE, PRIVATE_RULE_INITIALIZED_FILE], [PRIVATE_BRAIN_SNAPSHOT_FILE, PRIVATE_BRAIN_INITIALIZED_FILE],
-    [PRIVATE_WORKING_SET_FILE, PRIVATE_WORKING_SET_MARKER], [PRIVATE_INTENT_FILE, PRIVATE_INTENT_MARKER]] as const) {
-    names.push(exact(snapshot), exact(marker), temporary(literal(snapshot)));
-  }
-  names.push(exact(PRIVATE_MODEL_VAULT_FILE), exact(PRIVATE_MODEL_VAULT_MARKER), new RegExp(`^\\.private-model-${UUID_PATTERN}\\.tmp$`));
-  for (const prefix of [WORKING_ARCHIVE_PREFIX, BRAIN_ARCHIVE_PREFIX]) {
-    const segment = `${literal(prefix)}[1-9][0-9]{0,15}-${HEX64_PATTERN}`;
-    names.push(new RegExp(`^${segment}\\.(?:json|mark)$`), temporary(`${segment}\\.json`));
-  }
-  names.push(WALLET_LOCK);
-  runnerDataNames = Object.freeze(names);
+  try { runnerDataNames = Object.freeze([...recoveryDataNames(), WALLET_LOCK]); }
+  catch { throw new RunnerLifecycleError("recovery_required"); }
   return runnerDataNames;
 }
 
@@ -433,9 +389,32 @@ async function requireRefusedSocket(socketPath: string): Promise<void> {
   });
 }
 
+/** Cockpit UX T13 R1 (review F-02, 27 Nov 2026): whether no runner can be running or starting in this folder, read without changing
+ * anything. "quiet" only when the start gate and the writer lock are both free (each is tried only when its file exists, so no lock file is
+ * created) and the control socket is absent or refuses a connection. A held lock, a socket that accepts or does not answer, a legacy lock
+ * directory or anything unreadable is "maybe_running": the repair screen then may not say that nothing is trading. `recoverLocalRunner`
+ * keeps all of its own checks; this probe only decides what the screen may say. */
+export async function probeRunnerQuiet(input: string): Promise<"quiet" | "maybe_running"> {
+  try {
+    requireUnixPlatform();
+    const directory = inspectDirectory(input);
+    if (!directory) return "quiet";
+    for (const name of [GATE_FILE, WRITER_FILE] as const) {
+      if (!inspectKernelFile(directory, name)) continue;
+      let lock: RunnerKernelLock | undefined;
+      try { lock = RunnerKernelLock.acquire(directory, name); }
+      catch { return "maybe_running"; }
+      finally { lock?.close(); }
+    }
+    if (exists(path.join(directory, SOCKET_FILE))) await requireRefusedSocket(path.join(directory, SOCKET_FILE));
+    return "quiet";
+  } catch { return "maybe_running"; }
+}
+
 /** Proves exclusive ownership in the kernel, then removes only coordination.
- * Does not load private identities, open the state store, resume or spawn. */
-export async function recoverLocalRunner(input: string): Promise<RunnerStatus> {
+ * Does not load private identities, open the state store, resume or spawn. `report.removed` (canary finding 14, 26 Nov 2026) receives
+ * the name of each leftover it removed, so the CLI can say when nothing needed recovery; it changes no check. */
+export async function recoverLocalRunner(input: string, report?: { removed: string[] }): Promise<RunnerStatus> {
   requireUnixPlatform();
   const directory = inspectDirectory(input);
   if (!directory) return status("stopped");
@@ -466,6 +445,7 @@ export async function recoverLocalRunner(input: string): Promise<RunnerStatus> {
       unchangedInventory(directory, artifacts);
       fs.unlinkSync(path.join(directory, name));
       artifacts.delete(name);
+      report?.removed.push(name);
       writer.syncDirectory();
     }
     writer.syncDirectory();
@@ -541,7 +521,10 @@ export async function shutdownLocalRunner(directory: string): Promise<RunnerStat
     const result = await requestRunner(path.join(context.directory, SOCKET_FILE), {
       version: 1, id: operationId, action: "shutdown", instanceId: context.metadata.instanceId,
     });
-    if (result.error === "state_unavailable" || (result.ok && result.daemon?.process !== "stopping")) throw new RunnerTransportError("outcome_unknown", operationId);
+    // Review F2: a runner already closing (`closing`) has not rejected the shutdown, so it is never reported as still running.
+    if (result.error === "state_unavailable" || result.error === "closing" || (result.ok && result.daemon?.process !== "stopping")) {
+      throw new RunnerTransportError("outcome_unknown", operationId);
+    }
     if (!result.ok) throw new RunnerLifecycleError("control_rejected");
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {

@@ -6,7 +6,7 @@
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { Box, Text, render, useInput, useStdout } from "ink";
 import { CardHost, type CardIo } from "./card-host.js";
-import { CardFrame, cardFrameRows } from "./card-view.js";
+import { CardFrame, cardFrameRows, cardLook } from "./card-view.js";
 import { CockpitScreen, type CockpitScreenProps } from "./CockpitScreen.js";
 import { enterInteractiveScreen, leaveInteractiveScreen, openInteractiveTerminal, type InteractiveTerminal } from "../terminal-session.js";
 import { gutterRows } from "./conversation.js";
@@ -55,11 +55,11 @@ export function SetupFrame({ host, onQuit }: { host: CardHost; onQuit?: () => vo
   // With no card open (the runner starting, the version check), Ctrl+C or Ctrl+Q stops balchemy as an interrupt would.
   useInput((value, key) => { if (!host.key(value, key) && key.ctrl && (value === "c" || value === "q")) onQuit?.(); });
   const width = Math.max(40, Math.min(160, size.width)), height = Math.max(12, size.height);
-  const card = snap.card ? cardFrameRows(snap.card, width, Math.max(7, height - 6)) : [];
+  const theme = processCockpitTheme();
+  const card = snap.card ? cardFrameRows(snap.card, width, Math.max(7, height - 6), (view) => host.viewport(snap.card!.id, view), cardLook(theme)) : [];
   const footer = card.length ? [] : [" Working on the setup. A card opens here when a step needs you."];
   const room = Math.max(1, height - 2 - card.length - footer.length);
   const lines = snap.rows.flatMap((row) => [...gutterRows("Balchemy", row.text, width), ""]).slice(-room);
-  const theme = processCockpitTheme();
   return <Box flexDirection="column" width={width} height={height}>
     <Text>{" "}<Text {...theme.style("control")}>Balchemy</Text></Text>
     <Text {...theme.style("muted")}>{theme.glyphs.rule.repeat(width)}</Text>
@@ -123,6 +123,7 @@ export function createCockpitTerminal(options: CockpitTerminalOptions = {}): Coc
     ask: (question) => { mount(); return host.io.ask(question); },
     secret: (question) => { mount(); return host.io.secret(question); },
     edit: (question, initial) => { mount(); return host.io.edit(question, initial); },
+    review: (text, question) => { mount(); return host.io.review(text, question); },
     agent: (agentId) => { host.io.agent(agentId); },
     card: (meta) => { mount(); return host.io.card(meta); },
   };

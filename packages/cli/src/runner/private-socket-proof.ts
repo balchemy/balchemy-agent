@@ -19,6 +19,7 @@
  * no separate exit slippage, so a LOWER slippage narrows the stop-loss and take-profit sells of every later position (an exit that
  * may no longer fill). Only a lower buy amount with the same slippage is tightening; the watermark compares slippage by equality. */
 import type { LocalRunnerRequest } from "./protocol.js";
+import type { PrivateKernelCap, PrivateKernelLimits } from "./private-kernel-limits.js";
 import type { PrivateArmingRequest } from "./private-arming-protocol.js";
 import type { PrivateAutonomyRequest } from "./private-autonomy-protocol.js";
 import type { PrivateBrainRequest } from "./private-brain-protocol.js";
@@ -37,6 +38,8 @@ import type { PrivateSubmissionRequest } from "./private-submission-protocol.js"
 import type { PrivateTradingBindingRequest } from "./private-trading-binding-protocol.js";
 import type { PrivateTradingWalletRequest } from "./private-trading-keystore-protocol.js";
 import type { PrivateCapSetting } from "./private-spend-cap.js";
+import type { PrivateGuardrailsRequest } from "./private-guardrails-protocol.js";
+import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
 import { parsePrivateSolAmount } from "./private-sizing.js";
 
 /** The gate landed switched off (amendments, "Classification amendments"); A2a T4 switched it on: every raising frame needs the proof. */
@@ -50,17 +53,26 @@ export type PrivateSocketProofError = typeof PRIVATE_SOCKET_PROOF_ERRORS[number]
 /** Closed refusals of the owner pin and the authority watermark (arm, approval request/poll, entries resume, the seal step). */
 export const PRIVATE_AUTHORITY_ERRORS = ["owner_pin_missing", "owner_pin_invalid", "owner_pin_mismatch", "authority_unsealed"] as const;
 export type PrivateAuthorityError = typeof PRIVATE_AUTHORITY_ERRORS[number];
+/** A2 guardrails (plan A2 sections 2.2 and 2.7): the latch holds new entries (`guardrails_unsealed`: a verified guardrails record was
+ * sealed once and the record, or the usage block, is now missing, broken or unverifiable), the recovery read did not answer
+ * (`guardrails_check_unavailable`), and a legacy first_enable channel refuses while the agent is in guardrails mode (`guardrails_active`). */
+export const PRIVATE_GUARDRAILS_ERRORS = ["guardrails_unsealed", "guardrails_check_unavailable", "guardrails_active"] as const;
+export type PrivateGuardrailsError = typeof PRIVATE_GUARDRAILS_ERRORS[number];
 
 /** The authority-watermark fields (private-authority-seal.ts seals exactly these; its record's `values` keys equal this list). */
 export const PRIVATE_AUTHORITY_FIELDS = ["caps", "sizing", "rules", "rpc", "model", "budget", "modelPrice", "autonomy", "launchpads"] as const;
 export type PrivateAuthorityField = typeof PRIVATE_AUTHORITY_FIELDS[number];
+/** Seal schema v2 (plan A2 section 2.7, H2): the nine v1 fields plus `guardrails`, present only once a verified guardrails record was
+ * sealed (the latch). A v1 record, view and digest never carry it. */
+export const PRIVATE_AUTHORITY_SEAL_FIELDS = [...PRIVATE_AUTHORITY_FIELDS, "guardrails"] as const;
+export type PrivateAuthoritySealField = typeof PRIVATE_AUTHORITY_SEAL_FIELDS[number];
 
 export type SocketFrameClass = "read" | "neutral" | "tightening" | "self_proving" | "raising";
 export type SocketProofExemption = "one_shot" | "seal";
 export type SocketProofEntry =
   | { readonly kind: "read" | "neutral" | "tightening" | "self_proving" }
   /** `compare`: tightening or raising, decided against the stored value by a comparator (absent comparator: raising). */
-  | { readonly kind: "raising" | "compare"; readonly authority: readonly PrivateAuthorityField[] | SocketProofExemption };
+  | { readonly kind: "raising" | "compare"; readonly authority: readonly PrivateAuthoritySealField[] | SocketProofExemption };
 
 /** Channel names as the daemon dispatches them. `runner` is the generic control frame (no `channel` key, daemon.ts:1297);
  * `private_keep_awake` has no action and is looked up as `status`. */
@@ -84,6 +96,7 @@ export interface SocketProofChannelActions {
   private_rules: PrivateRuleRequest["action"];
   private_brain: PrivateBrainRequest["action"];
   private_owner_pin: PrivateOwnerPinRequest["action"];
+  private_guardrails: PrivateGuardrailsRequest["action"];
 }
 export type SocketProofChannel = keyof SocketProofChannelActions;
 type SocketProofTable = { readonly [C in SocketProofChannel]: { readonly [A in SocketProofChannelActions[C]]: SocketProofEntry } };
@@ -130,8 +143,24 @@ const TABLE: SocketProofTable = {
   // chat_create: the brain's only writes are proposals (daemon.ts:761-764); model_unlock proves the vault passphrase itself.
   private_brain: { model_status: READ, chat_read: READ, chat_create: NEUTRAL, chat_cancel: NEUTRAL, model_lock: TIGHTENING,
     model_unlock: SELF_PROVING, model_configure: { kind: "raising", authority: ["model"] }, model_save: { kind: "raising", authority: ["model"] },
-    model_reselect: { kind: "raising", authority: ["model"] } },
+    model_reselect: { kind: "raising", authority: ["model"] },
+    // L3: setup_interpret reads the owner's own text with the model and stores nothing (the owner confirms on the setup card).
+    setup_interpret: NEUTRAL,
+    // L5: plan_read reads one stored chat plan and may write it (review R2 finding 5: items left open by a stopped runner become
+    // `interrupted`); plan_confirm records the owner's typed RUN of its read-only steps (reports and one summary): no setting, limit, buy,
+    // sell or reservation changes.
+    plan_read: NEUTRAL, plan_confirm: NEUTRAL },
   private_owner_pin: { status: READ, seal: { kind: "raising", authority: "seal" } },
+  // A2 guardrails (plan A2 section 2.7). request: neutral when every requested limit is equal to or tighter than the SEALED signed one,
+  // raising when any is looser or nothing signed is sealed yet (the first request). poll: the owner's wallet signature is the proof (the
+  // store verifies it against the pinned owner wallet). tighten: tightening, but raising for any stop-loss tightening while a position or
+  // trade is open (it can start a sell) or for any value looser than the current one. relax_within_signed: always raising.
+  // settle_unaccounted and rebuild_usage rewrite the usage counter (never sealed): one-shot, so never exempt without a wallet.
+  private_guardrails: { status: READ, request: { kind: "compare", authority: ["guardrails"] }, poll: SELF_PROVING,
+    tighten: { kind: "compare", authority: ["guardrails"] }, relax_within_signed: { kind: "raising", authority: ["guardrails"] },
+    settle_unaccounted: ONE_SHOT, rebuild_usage: ONE_SHOT,
+    // A2 T7: what a candidate stop-loss guardrail does to the open positions at the last valuation (read only; it changes nothing).
+    stop_preview: READ },
 };
 export const SOCKET_PROOF_TABLE: SocketProofTable = Object.freeze(TABLE);
 
@@ -164,10 +193,19 @@ export function capRaise(stored: PrivateCapSetting, next: PrivateCapSetting): bo
   if (rank(next) !== rank(stored)) return rank(next) > rank(stored);
   return next.kind === "lamports" && stored.kind === "lamports" && BigInt(next.lamports) > BigInt(stored.lamports);
 }
-/** limits_set: raising when either cap is higher, `none` over an amount, or anything over `unset`. */
-export function capsRaise(stored: { perTrade: PrivateCapSetting; daily: PrivateCapSetting },
-  next: { perTrade: PrivateCapSetting; daily: PrivateCapSetting }): boolean {
-  return capRaise(stored.perTrade, next.perTrade) || capRaise(stored.daily, next.daily);
+/** Stage K kernel limit (D-20261129-05, D-20261202-02): looser than `stored` when removed (set to absent) or higher; absent to set and lower
+ * are tightening. */
+export function kernelCapRaise(stored: PrivateKernelCap | undefined, next: PrivateKernelCap | undefined): boolean {
+  if (stored === undefined) return false;
+  if (next === undefined) return true;
+  return BigInt(next.lamports) > BigInt(stored.lamports);
+}
+/** limits_set: raising when either cap is higher, `none` over an amount, or anything over `unset`; stage K: or when `openTotal` or
+ * `dailyLoss` is removed or higher (`next` is the merged value the save would store, privateSpendKernelNext). */
+export function capsRaise(stored: { perTrade: PrivateCapSetting; daily: PrivateCapSetting } & PrivateKernelLimits,
+  next: { perTrade: PrivateCapSetting; daily: PrivateCapSetting } & PrivateKernelLimits): boolean {
+  return capRaise(stored.perTrade, next.perTrade) || capRaise(stored.daily, next.daily)
+    || kernelCapRaise(stored.openTotal, next.openTotal) || kernelCapRaise(stored.dailyLoss, next.dailyLoss);
 }
 export interface SocketProofSizing { amountSol: string; slippageBps: number }
 /** Sizing update: the first set is raising, a higher amount is raising, and ANY slippage change is raising (see the module comment:
@@ -197,3 +235,20 @@ export function launchpadRaise(stored: readonly string[], next: readonly string[
  * tightening; an edit, a rollback or "approval off" is raising. */
 export type SocketProofRuleProposal = { kind: "edit" | "rollback" } | { kind: "approval"; setting: "off" | "on" };
 export function ruleConfirmRaise(proposal: SocketProofRuleProposal): boolean { return !(proposal.kind === "approval" && proposal.setting === "on"); }
+
+export type PrivateGuardrailsLimitField = keyof RunnerGuardrailsLimits;
+/** A2 guardrails: the looser limits of `next` against `stored`, in the signed key order (empty: equal or tighter). Order per field: an
+ * amount (by lamports) < none; a count < none; a shallower stop-loss < a deeper one (more basis points is looser). */
+export function guardrailsLooserFields(stored: RunnerGuardrailsLimits, next: RunnerGuardrailsLimits): PrivateGuardrailsLimitField[] {
+  const amount = (a: RunnerGuardrailsLimits["bankroll"], b: RunnerGuardrailsLimits["bankroll"]): boolean => a.kind === "none" ? false
+    : b.kind === "none" || BigInt(b.lamports) > BigInt(a.lamports);
+  const looser: PrivateGuardrailsLimitField[] = [];
+  if (amount(stored.bankroll, next.bankroll)) looser.push("bankroll");
+  if (amount(stored.maxTrade, next.maxTrade)) looser.push("maxTrade");
+  if (amount(stored.maxOpenExposure, next.maxOpenExposure)) looser.push("maxOpenExposure");
+  const trades = stored.maxOpenTrades; const nextTrades = next.maxOpenTrades;
+  if (trades.kind !== "none" && (nextTrades.kind === "none" || nextTrades.count > trades.count)) looser.push("maxOpenTrades");
+  if (next.maxStopLossBps > stored.maxStopLossBps) looser.push("maxStopLossBps");
+  if (amount(stored.daily, next.daily)) looser.push("daily");
+  return looser;
+}

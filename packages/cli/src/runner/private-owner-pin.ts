@@ -4,8 +4,9 @@
  * The plaintext pairing records (pairing-identity.ts) are same-user files: a process that rewrites them could name another owner
  * wallet, and arming would then trust an approval signed by that wallet (a0-socket-pairing.spec.ts, substituteOwner). The pin seals
  * the owner wallet, chain id, Balchemy agent, binding digest, runner key and frontend origin of the adopted pairing, plus the trading
- * wallet address, once the owner compared the WHOLE owner address with the wallet signed in to Hub and typed its last six characters
- * (six characters alone are attention, not authentication). From then on `identity()` is the authority read: it answers the pinned
+ * wallet address, once the owner compared the WHOLE owner address with the wallet signed in to Hub and pressed Enter (finding 30 of
+ * 27 Nov 2026 stopped the typed last six; Delivery 2 C removed the echoed suffix: six characters were attention, never authentication;
+ * every shown field is still compared with the record the daemon re-reads). From then on `identity()` is the authority read: it answers the pinned
  * identity only while the pin verifies and the plaintext record still equals it.
  *
  * Fields are public; "sealed" means an HMAC tag. The pinned address stays readable while locked, marked unverified. Migration is
@@ -17,7 +18,7 @@ import { isId, isRecord, isTimestamp } from "./protocol.js";
 import { isSolanaAddress } from "./solana-base58.js";
 import type { PairingOwnerApprovalIdentity } from "./pairing-identity.js";
 import { PrivateAgentRecords, privateAuthorityKeystoreCode, type PrivateAuthorityKeystore } from "./private-authority-seal.js";
-import { isPrivateOwnerAddress, isPrivateOwnerChainId, isPrivateOwnerOrigin, privateOwnerSuffixMatches,
+import { isPrivateOwnerAddress, isPrivateOwnerChainId, isPrivateOwnerOrigin,
   type PrivateOwnerPairingView, type PrivateOwnerPinView, type PrivateOwnerWallet } from "./private-owner-pin-protocol.js";
 import type { TradingWalletStatus } from "./private-trading-keystore-protocol.js";
 import { runnerKeyFingerprint } from "./runner-key-fingerprint.js";
@@ -38,7 +39,7 @@ interface PinRecord {
   runnerPublicKey: string; pinnedAt: number; mac: string;
 }
 export type PrivateOwnerPinErrorCode = "owner_pin_missing" | "owner_pin_invalid" | "owner_pin_mismatch" | "wallet_locked" | "wallet_missing"
-  | "not_paired" | "shown_mismatch" | "suffix_mismatch" | "invalid_request" | "unknown_agent" | "closing" | "state_unavailable" | "write_outcome_unknown";
+  | "not_paired" | "shown_mismatch" | "invalid_request" | "unknown_agent" | "closing" | "state_unavailable" | "write_outcome_unknown";
 export class PrivateOwnerPinError extends Error {
   constructor(readonly code: PrivateOwnerPinErrorCode) { super(`Owner pin ${code}`); this.name = "PrivateOwnerPinError"; }
 }
@@ -83,9 +84,9 @@ function pinFields(record: Omit<PinRecord, "mac">): string[] {
     record.ownerWallet.address, record.chainId, record.bindingDigest, record.runnerPublicKey, String(record.pinnedAt)];
 }
 
-/** What the seal card showed (every pinned pairing field, the runner key as its fingerprint) plus the typed last six characters. */
+/** What the seal card showed: every pinned pairing field, the runner key as its fingerprint. */
 export interface PrivateOwnerPinShown {
-  ownerAddress: string; bindingDigest: string; frontendOrigin: string; serverAgentId: string; chainId: string; runnerFingerprint: string; suffix: string;
+  ownerAddress: string; bindingDigest: string; frontendOrigin: string; serverAgentId: string; chainId: string; runnerFingerprint: string;
 }
 export interface PrivateOwnerPinsOptions {
   directory: string; localProfileId: string; agentIds: readonly string[];
@@ -166,13 +167,12 @@ export class PrivateOwnerPins {
       runnerPublicKey: record.runnerPublicKey, pairedWallet: { ...record.ownerWallet }, chainId: record.chainId };
   }
 
-  /** The seal step (the daemon has verified the passphrase proof first): `shown` is what the card showed and the owner typed (every
-   * pairing field the pin seals). The plaintext record is re-read and any difference refuses `shown_mismatch`; the suffix must be the
-   * address's last six characters. Needs an unlocked wallet. Creates or replaces the pin; replacing a valid pin is this same explicit
-   * step, never a side effect. */
+  /** The seal step (the daemon has verified the passphrase proof first): `shown` is what the card showed (every pairing field the pin
+   * seals). The plaintext record is re-read and any difference refuses `shown_mismatch`. Needs an unlocked wallet. Creates or replaces
+   * the pin; replacing a valid pin is this same explicit step, never a side effect. */
   seal(agentId: string, shown: PrivateOwnerPinShown): PrivateOwnerPinView {
     try { this.#records.available(agentId); } catch (error: unknown) { return rethrow(error); }
-    if (!isRecord(shown) || typeof shown.suffix !== "string"
+    if (!isRecord(shown)
       || !(["ownerAddress", "bindingDigest", "frontendOrigin", "serverAgentId", "chainId", "runnerFingerprint"] as const).every((key) => typeof shown[key] === "string")) {
       fail("invalid_request");
     }
@@ -186,7 +186,6 @@ export class PrivateOwnerPins {
       || shown.serverAgentId !== current.serverAgentId || shown.chainId !== current.chainId || shown.runnerFingerprint !== current.runnerFingerprint) {
       fail("shown_mismatch");
     }
-    if (!privateOwnerSuffixMatches(identity.pairedWallet.address, shown.suffix)) fail("suffix_mismatch");
     const status = this.#wallet(agentId);
     if (status === undefined || status.state === "held") fail("state_unavailable");
     if (status.state === "absent") fail("wallet_missing");
