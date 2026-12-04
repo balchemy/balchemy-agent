@@ -81,6 +81,8 @@ interface Active { jobId: string; abort: AbortController; kind?: "signal"; start
 const SIGNAL_MAX_AGE_MS = 300_000;
 const ASSESSMENT_MAX_MS = 20_000;
 const ASSESSMENT_MARGIN_MS = 2_000;
+/** The time bound of one setup interpret (its model call and the corrective retry together); the client waits 70 s for the answer. */
+export const PRIVATE_BRAIN_INTERPRET_TIMEOUT_MS = 60_000;
 class SignalHold extends Error {
   constructor(readonly reason: PrivateSignalHoldReason) { super(`Private signal held: ${reason}`); }
 }
@@ -152,8 +154,8 @@ export interface PrivateBrainServiceOptions extends PrivateBrainStoreOptions {
    * PRIVATE_REVIEW_KEEP_BPS of the daily AI limit for position reviews (the head has a sell rule a review may cite, or a position needs
    * reviews). A throw keeps it. Absent: no keep (the budget behaves exactly as before). The review call itself never keeps anything. */
   reviewKeep?(agentId: string): boolean;
-  /** Delivery 3a-1 daemon test seam (private-judgment.ts). Absent: PRIVATE_JUDGMENT_CAPABILITIES (both off), so a judgment head is
-   * decided like any other revision this runner cannot execute (held rules_invalid before any model call). */
+  /** Delivery 3a-1 daemon test seam (private-judgment.ts). Absent: PRIVATE_JUDGMENT_CAPABILITIES (the production constants); with
+   * them off a judgment head is decided like any other revision this runner cannot execute (held rules_invalid before any model call). */
   judgment?: PrivateJudgmentCapabilities;
   /** Data phase 0c test-only seam: send `includeTokenFacts` when the rules want it (privateResearchTokenFactsWanted) even while
    * PRIVATE_RESEARCH_TOKEN_FACTS_ENABLED is off. It can only switch the flag on; the host never passes it, and nothing at runtime (no env
@@ -453,7 +455,7 @@ export class PrivateBrainService {
 
   /** Agent language layer L3 (design 2.1, 2.2, 2.6, 2.7 "Model budget", 2.9; D-20261129-23, D-20261129-24): one setup interpret call over
    * the owner's own strategy text, on the metered adapter (the daily AI budget; a refusal is a closed result, no provider call). The readings
-   * switch (off in production) is checked before any model, budget or store is touched. Nothing is stored: the owner confirms on the card. */
+   * switch is checked before any model, budget or store is touched. Nothing is stored: the owner confirms on the card. */
   handleInterpret(input: PrivateBrainRequest): Promise<PrivateBrainResponse> {
     const request = Object.freeze({ ...parsePrivateBrainRequest(input) });
     if (this.interpretWork.size >= 4) return Promise.resolve(privateBrainFailure(request, "busy"));
@@ -487,7 +489,7 @@ export class PrivateBrainService {
       let head: ReturnType<typeof privateReadingsHeadLines> = [];
       try { head = privateReadingsHeadLines(this.options.readConfirmedRules?.(request.agentId, "solana").revision); } catch { head = []; }
       const abort = new AbortController(); this.interpretAborts.set(abort, request.agentId);
-      const timer = setTimeout(() => abort.abort(), 60_000); timer.unref();
+      const timer = setTimeout(() => abort.abort(), PRIVATE_BRAIN_INTERPRET_TIMEOUT_MS); timer.unref();
       let result: Awaited<ReturnType<typeof requestPrivateReadings>>;
       try {
         result = await requestPrivateReadings({ adapter: model.adapter, signal: abort.signal, statements: setup.statements, judged: setup.judged,
@@ -1744,7 +1746,7 @@ export class PrivateBrainService {
       guard();
       const plan = buildPrivateSignalPlan({ receipt, start: started.start!, decision, admission: current.binding,
         jobId: active.jobId, runtime, rules, policy: sizingPolicy, nowMs: Date.now(),
-        // Delivery 3a-2: the plan records the execution seam (off in production), so it resolves only under it.
+        // Delivery 3a-2: the plan records the execution switch or seam, so it resolves only with it on.
         ...(judgedDecision && spend ? { spendCaps: privateJudgmentSpendCaps(spend.limits), judgmentEntries: true,
           judgmentExecution: capabilities.execution === true } : {}),
         ...(features ? { dataFeatures: features } : {}) });

@@ -9,6 +9,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-04
+
+### Added: AI mode is switched on
+
+- When your confirmed rules leave a buy or a sell to the model, your own model now decides, and only inside the hard limits the runner's code enforces: your spend limits and signed spend ceiling, the compiled stop-loss and take-profit, your signal sources and every check before signing. The model never sets or loosens a limit. It buys only up to the size your rules allow and sells part or all of an AI-mode position only as your own sell rule says. Stop-loss and take-profit always decide first.
+- Rules you confirmed as readings (rules compiler 1.7.0) can now run in AI mode.
+- When every buy sentence of your strategy has a condition and none of them holds for a coin, the model is instructed to skip it, and a missing entry filter is never a reason to buy. This is an instruction to the model, not a code check; your limits and stop-loss still bound every buy.
+- A sell sentence such as "sell all when momentum fades" is meant to read as your own sell of everything, at a time the model judges. Before you confirm, check the sell lines on the setup card: a line under "SELLS YOU LEFT TO THE AI", or one that says the AI may sell a quarter, half or all, means the model read your sentence as leaving the amount to it.
+- The model runs on your own API key and stays inside your daily AI budget ($5 by default). If the model cannot be reached or the budget is spent, no new AI buy starts; stop-loss and take-profit exits keep running.
+- You can now set the most SOL in open trades and a daily loss stop. Only you set them; a looser value asks your trading wallet passphrase, and the model never sets or loosens one.
+- Still switched off in this release: chat plans, one-off buys from chat, chat exits, the signed guardrails, token data facts for research and telemetry.
+- Going back: only to 0.11.0, never to an older version. 0.11.0 cannot run AI mode, so for an agent whose strategy is in AI mode it would run no stop-loss or take-profit: first sell every open position of such an agent, then run `balchemy runner shutdown`.
+
+### Changed: kernel limit changes
+
+- The most in open trades and the daily loss stop (both can be set from this release): the 0.11.0 note named only a new value looser than at your last seal. From this release a change that sets or removes one also asks your trading wallet passphrase whenever that seal cannot be checked (unreadable or changed on this computer), and is refused while your trading wallet is locked or unreadable, until you unlock it or it can be read again.
+
 ## [0.11.0] — 2026-12-03
 
 ### Changed: AI sells and the kernel limits (both ship switched off)
@@ -18,7 +35,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed: chat plan checks (chat plans ship switched off)
 
-- A chat plan made while your agent had no confirmed strategy no longer runs when it has a buy, sell or exit step; a plan of reports only still runs. A digit the program cannot read (not 0-9) now refuses the whole message wherever it stands. A step whose coin is named outside its own words says so on its row; SOL and USDC are never taken as the coin by name (paste the address). A share or multiple word beside a buy amount now asks on the buy's row instead of blocking the plan's reports. A plan saved by an earlier build whose rows change this way does not read and must be sent again.
+- A chat plan made while your agent had no confirmed strategy, or one that could not be read, no longer runs when it has a buy, sell or exit step; a plan of reports only still runs. A digit the program cannot read (not 0-9) now refuses the whole message wherever it stands. A step whose coin is named outside its own words says so on its row; SOL and USDC are never taken as the coin by name (paste the address). A share or multiple word beside a buy amount now asks on the buy's row instead of blocking the plan's reports. A plan saved by an earlier build whose rows change this way does not read and must be sent again.
 
 ### Added: your yes on one chat plan step (one-off buys ship switched off)
 

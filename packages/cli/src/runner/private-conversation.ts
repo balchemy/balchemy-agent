@@ -12,6 +12,7 @@ import { parsePrivateSolAmount, privateSizingSlippageUsable } from "./private-si
 import { setupCardLine, withoutSetupCardLines } from "./private-setup-card.js";
 import { SETUP_DEFAULTS } from "./setup-state.js";
 import { PrivateModelBudgetError } from "./private-model-budget.js";
+import { privateBrainBoundedChat } from "./private-brain-providers.js";
 import { PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED } from "./private-balchemy-gateway.js";
 import { PRIVATE_JUDGMENT_EXECUTION_ENABLED } from "./private-judgment.js";
 
@@ -194,12 +195,13 @@ function parse(text: string, interpret = false): Plan {
   throw new PrivateConversationError("invalid_result");
 }
 const CORRECTION = "Your previous reply was not one valid JSON object for this conversation. Return only that JSON object, exactly as the instructions describe, with no markdown fences and no other text.";
-/** One model call. The adapter is the metered one (daily AI budget), so every call, a corrective retry included, is reserved and settled. */
+/** One model call. The adapter is the metered one (daily AI budget), so every call, a corrective retry included, is reserved and settled.
+ * Each call is bounded by PRIVATE_BRAIN_CHAT_CALL_TIMEOUT_MS; a timeout is a provider failure. */
 async function complete(adapter: LlmAdapter, messages: LlmMessage[], signal: AbortSignal): Promise<string> {
   if (signal.aborted) throw new PrivateConversationError("provider_unavailable");
   let text: string;
   // JSON mode (the SDK's opt-in jsonObject) is deliberately not requested: it is unverified for every model the runner supports.
-  try { text = (await adapter.chat(messages, 2048, { signal })).text; }
+  try { text = (await privateBrainBoundedChat(adapter, messages, 2048, signal)).text; }
   catch (error: unknown) {
     // The daily AI budget refused before any provider call: the service answers the owner instead of failing the job.
     if (error instanceof PrivateModelBudgetError) throw error;

@@ -20,17 +20,17 @@
 
 | Package | Version | Purpose |
 | --- | --- | --- |
-| [`balchemy`](packages/cli) | `0.11.0` | Terminal chat cockpit and local runner for a Balchemy trading agent on Solana |
+| [`balchemy`](packages/cli) | `0.12.0` | Terminal chat cockpit and local runner for a Balchemy trading agent on Solana |
 | [`@balchemyai/agent-sdk`](packages/sdk) | `0.11.0` | Signed runner protocol clients and local LLM adapters used by the CLI runner |
 
-The CLI and SDK ship together at the same version. `balchemy@0.11.0` pairs with
+The CLI and SDK are released separately. `balchemy@0.12.0` pairs with
 `@balchemyai/agent-sdk@0.11.0` and `@balchemyai/agent-rules@2.1.0` (installed
 from npm). The CLI depends on both at exact versions.
 
 ## Quick start
 
 ```bash
-npm install -g balchemy@0.11.0
+npm install -g balchemy@0.12.0
 balchemy
 ```
 
@@ -44,10 +44,10 @@ Alpine/musl are not supported yet (`balchemy doctor` checks your setup). See
 safety model and the cockpit commands, and
 [`packages/sdk/README.md`](packages/sdk/README.md) for the SDK clients.
 
-## Changes in 0.11.0
+## Changes in 0.12.0
 
-See [`packages/cli/CHANGELOG.md`](packages/cli/CHANGELOG.md) and
-[`packages/sdk/CHANGELOG.md`](packages/sdk/CHANGELOG.md).
+See [`packages/cli/CHANGELOG.md`](packages/cli/CHANGELOG.md). The SDK stays at 0.11.0;
+its history is in [`packages/sdk/CHANGELOG.md`](packages/sdk/CHANGELOG.md).
 
 ## Repository layout
 

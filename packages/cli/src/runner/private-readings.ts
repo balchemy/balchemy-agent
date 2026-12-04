@@ -186,7 +186,9 @@ Return exactly one JSON object and nothing else: {"schema":"${BEHAVIOR_RULE_READ
 Each reading is {"id":"r1".."r24","sentence":the index of one item of sentences,"span":"the owner's exact words of that one sentence that state this rule","kind":one of kinds,"value":the closed value of that kind}.
 The span must be copied from that sentence exactly; never paraphrase, translate, join two sentences or add words. Every number you give must be written in the span, with its unit (SOL, %, minutes or hours) where the value has one; if the owner wrote the number in words, the span has no digit and the owner confirms it.
 Never give an address, a mint, a token name or a number the owner did not write. If a sentence is not clear, use kind unclear; if it is no code rule, use kind no_rule; if it needs data the program does not have, use kind needs_data.
-Values: size {"bps":2500|5000|7500|20000|30000,"when":"always"|"condition"} is a share of the owner's per-buy amount (a quarter, half, three quarters, twice, three times); limit {"limit":"per_buy_max"|"daily"|"open_total"|"max_positions"|"stop_loss_pct","number":"the owner's number as a plain decimal"}; filter {"field":one of filterFields,"operator":">="|"<="|">"|"<","value":a number} (with "topHolderCount" only for top_holders_pct); code_exit {"exit":"stop_loss","pct":"..."} or {"exit":"take_profit","pct":"..." or "atMultiple":"...","sellBps":2500|5000|10000 optional}; exit {"mode":"delegation"} or {"mode":"owner_sell","sellBps":2500|5000|10000}; needs_data {"topic":one of needsDataTopics}; no_rule {}; unclear {"ask":one of unclearAsks}.`;
+Values: size {"bps":2500|5000|7500|20000|30000,"when":"always"|"condition"} is a share of the owner's per-buy amount (a quarter, half, three quarters, twice, three times); limit {"limit":"per_buy_max"|"daily"|"open_total"|"max_positions"|"stop_loss_pct","number":"the owner's number as a plain decimal"}; filter {"field":one of filterFields,"operator":">="|"<="|">"|"<","value":a number} (with "topHolderCount" only for top_holders_pct); code_exit {"exit":"stop_loss","pct":"..."} or {"exit":"take_profit","pct":"..." or "atMultiple":"...","sellBps":2500|5000|10000 optional}; exit {"mode":"delegation"} or {"mode":"owner_sell","sellBps":2500|5000|10000}; needs_data {"topic":one of needsDataTopics}; no_rule {}; unclear {"ask":one of unclearAsks}.
+Exit modes: owner_sell is a sell where the owner names the share (all when the owner says all, sell everything or "hepsini sat"; half; a quarter) under a condition the AI judges later. delegation is only for a sentence where the owner hands the sell decision itself to the AI in words ("manage the sell yourself", "satışı sen belirle"); a sentence that names the share to sell is never a delegation.
+A condition about momentum, volume, buyers or trading activity is judged by the AI from the research and facts: it is not needs_data.`;
 
 /** The exact provider messages of one setup interpret call (design 2.9): the owner's judged statements, the closed kinds and fields, and the
  * confirmed head's readings as code lines. Never the working set, research reports, token names or descriptions, earlier model replies or
@@ -329,6 +331,10 @@ export const PRIVATE_TRIPWIRE_SELL_REST_TEXT = "Selling: this sentence has a num
  * confirms a digit share (the T4b reader reads a lone "50%" as the share too), so the owner says which it is. */
 export const PRIVATE_TRIPWIRE_SELL_DIGIT_TEXT = "Selling: the AI read the share to sell from a number in this sentence. That number may be a condition, "
   + "such as a price move, and not your share to sell, which may not match the share the AI read.";
+/** Owner decision of 4 Dec 2026 (flip1 canary): the reader line of the exit question asked for an exit delegation reading on a sentence the
+ * word check reads neither as a delegation nor as an owner sell (another language, typos): the owner says whether the sell is handed over. */
+export const PRIVATE_TRIPWIRE_DELEGATION_UNSEEN_TEXT = "Selling: the program's word check does not find you handing the sell decision to the AI in this "
+  + "sentence. If you name a share to sell here (such as all or half), it is an owner sell, not a delegation.";
 /** A number as written (digits with a decimal point or comma), for the language-free count of D3 below. */
 const WRITTEN_NUMBER = /\p{N}+(?:[.,]\p{N}+)*/gu;
 /** D-20261202-12, D3 of gate item (9) of D-20261130-02 (review R2 D3, setup): true when a take-profit's sell share was read from words
@@ -403,6 +409,7 @@ export function privateReadingsTripwire(judged: readonly PrivateReadingStatement
   // Exits: exit delegations and owner sell sentences (T4b).
   const delegations = privateJudgmentDelegations(revision);
   const delegating = new Set(delegations.exits.map((span) => span.statementIndex));
+  const refusedDelegating = new Set(delegations.refused.map((span) => span.statementIndex));
   const sells = new Set(privateJudgmentSellStatements(revision).map((statement) => statement.statementIndex));
   for (const { statementIndex, exact } of statements) {
     const exits = on(statementIndex).filter((reading) => reading.kind === "exit");
@@ -416,6 +423,10 @@ export function privateReadingsTripwire(judged: readonly PrivateReadingStatement
         continue;
       }
       ask(statementIndex, "exit", SELL_LINE(bps), exits.length ? exits : on(statementIndex));
+    } else if (!refusedDelegating.has(statementIndex)) {
+      // A delegation the word check does not see (owner decision of 4 Dec 2026): never left as confirmation only, the owner is asked.
+      const handed = exits.filter((reading) => reading.kind === "exit" && reading.value.mode === "delegation");
+      if (handed.length) ask(statementIndex, "exit", PRIVATE_TRIPWIRE_DELEGATION_UNSEEN_TEXT, handed);
     }
   }
   // Review R1 R-d: an owner sell whose share was read from words, in a sentence that writes a number ("Verkaufe 30% …" read as selling all):

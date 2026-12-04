@@ -277,7 +277,7 @@ export interface PrivateExitWorkerOptions {
    * so the guardrails store never stops or delays an exit. */
   readGuardrailStop?(agentId: string, ruleRevisionId: string | null): PrivateGuardrailStop | null;
   /** Delivery 3b T9 test-only seam (precedent: the daemon's judgment and kernelLimits seams): turns PRIVATE_MODEL_EXITS_ENABLED on for this
-   * worker, so propose() accepts a review's proposal. Absent: PRIVATE_JUDGMENT_CAPABILITIES (off), and propose() refuses every proposal.
+   * worker, so propose() accepts a review's proposal. Absent: PRIVATE_JUDGMENT_CAPABILITIES (the production constant); off, propose() refuses every proposal.
    * Nothing else here reads it: a recorded or pending `model_exit` is finished (built, submitted, settled, held) whatever it says. */
   modelExits?: boolean;
   /** Review B RB-1 (D-20261202-08): whether AI sells of this agent may go on now, the daemon's review allowance (privateReviewAllowance:

@@ -27,9 +27,9 @@ export const PRIVATE_KERNEL_LIMIT_KEYS = ["openTotal", "dailyLoss"] as const;
 export type PrivateKernelLimitKey = typeof PRIVATE_KERNEL_LIMIT_KEYS[number];
 
 /** D-20261202-04 (reader release first): whether this build may write a kernel limit amount. Off, a frame or argument that sets one is
- * refused before anything is read or written; clearing a stored one (`none`) and every reader and check stay on. Specs turn it on through
- * their own seams; nothing at runtime (no env var, file or IPC) can. */
-export const PRIVATE_KERNEL_LIMITS_ENABLED = false;
+ * refused before anything is read or written; clearing a stored one (`none`) and every reader and check stay on. The production value is
+ * this constant; besides it only specs set it, through their own seams; nothing at runtime (no env var, file or IPC) can. */
+export const PRIVATE_KERNEL_LIMITS_ENABLED = true;
 /** The owner text of a kernel limit amount refused while PRIVATE_KERNEL_LIMITS_ENABLED is off. */
 export const PRIVATE_KERNEL_LIMITS_OFF_TEXT = "The most in open trades and the daily loss stop cannot be set in this version yet. Nothing was changed.";
 /** Stage K note (handoff block 8h): while the switch is off the cockpit asks no kernel question, so a limit still stored (a rollback from a

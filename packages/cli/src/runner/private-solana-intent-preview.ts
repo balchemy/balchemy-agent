@@ -1,7 +1,7 @@
 /** Owner-local descriptive intent only. No quote, signature, approval or submission authority. */
 import { createHash } from "node:crypto";
 import { deriveBehaviorRuleExecutionPolicy, toBehaviorRuleExecutionBinding, validateBehaviorRules,
-  type BehaviorRuleExecutionBinding, type BehaviorRuleRevision } from "@balchemyai/agent-rules";
+  type BehaviorRuleExecutionBinding, type BehaviorRuleExecutionOptions, type BehaviorRuleRevision } from "@balchemyai/agent-rules";
 import { PRIVATE_RULE_EXECUTION_OPTIONS } from "./private-typed-rules.js";
 import { isId, parseAgentState, runnerAgentStateKeys, type RunnerAgentState } from "./protocol.js";
 import type { RuleHead } from "./private-rule-store.js";
@@ -24,6 +24,9 @@ export interface PrivateSolanaPreviewInput {
   rules: { head: RuleHead; revision: BehaviorRuleRevision | null };
   /** Must come from the daemon's current main-conversation selector, never an IPC/model body. */
   selection: WorkingSetSelection; nowMs: number;
+  /** Test-only seam: the rule options the preview derives the head's policy with. Absent: PRIVATE_RULE_EXECUTION_OPTIONS, the production
+   * value (production never sets it). */
+  executionOptions?: BehaviorRuleExecutionOptions;
 }
 export const PRIVATE_SOLANA_PREVIEW_GATES = ["runtime", "rules", "amount", "native_cap", "research", "entry_rules",
   "usd_cap", "position_limits", "trade_rate", "approval", "price", "balance", "spending_ceiling", "global_fee",
@@ -152,7 +155,7 @@ export function buildPrivateSolanaIntentPreview(input: PrivateSolanaPreviewInput
     || (head.revisionId === null) !== (revision === null) || (revision && (revision.revisionId !== head.revisionId
       || revision.revision !== head.revision || revision.chain !== "solana"))) fail();
   const policy = revision && head.state === "compiled" && validateBehaviorRules(revision.rules).valid
-    ? deriveBehaviorRuleExecutionPolicy(revision, PRIVATE_RULE_EXECUTION_OPTIONS) : null;
+    ? deriveBehaviorRuleExecutionPolicy(revision, input.executionOptions ?? PRIVATE_RULE_EXECUTION_OPTIONS) : null;
   const binding = policy ? toBehaviorRuleExecutionBinding(policy) : null;
   const cap = policy ? nativeCap(policy.sizing.maxTradeNative) : null;
   const amount = solAmount(request.amountSol); const asset = requestedAsset(request.refId);

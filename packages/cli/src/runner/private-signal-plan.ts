@@ -11,7 +11,7 @@
  * setup per-buy amount (the sizing policy's amountSol); a quoted share or multiple (PRIVATE_JUDGMENT_SIZE_BPS_V2) is floor(base x size /
  * 10000). A stored 3a-1 plan has no `amountBase`; its base is the recorded per-trade cap, recomputed exactly as 3a-1 did. A buy above the
  * recorded per-trade cap (the most per buy) holds `native_cap_exceeded` and is never lowered. `judgment.executing` is the execution switch
- * passed at build (PrivateJudgmentCapabilities.execution, off in production), so with every switch off every v2 plan still ends held
+ * passed at build (PrivateJudgmentCapabilities.execution; production: PRIVATE_JUDGMENT_EXECUTION_ENABLED), so with every switch off every v2 plan still ends held
  * (`judgment_not_executing` at best).
  *
  * Agent language layer L3 plan v3 (design 2.5; D-20261129-24, D-20261129-27, D-20261128-01, D-20261128-02): a compiler 1.7.0 head with the
@@ -65,7 +65,7 @@ export interface PrivateSignalPlanInput extends PrivateSignalPlanContext {
   judgmentEntries?: boolean;
   /** Data track DW test seam (PrivateBrainService `dataFeatures`): extra execution features for the execution policy. Absent in production. */
   dataFeatures?: readonly BehaviorRuleExecutionFeature[];
-  /** Delivery 3a-2 test seam (PrivateJudgmentCapabilities.execution, off in production): recorded as `judgment.executing` of a plan v2.
+  /** Delivery 3a-2 seam (PrivateJudgmentCapabilities.execution; production: PRIVATE_JUDGMENT_EXECUTION_ENABLED): recorded as `judgment.executing` of a plan v2.
    * Ignored for plan v1. */
   judgmentExecution?: boolean;
 }
@@ -375,9 +375,9 @@ export function buildPrivateSignalPlan(input: PrivateSignalPlanInput): PrivateSi
       ...(executionPolicy.sizing.maxBuysPerToken === undefined ? {} : { maxBuysPerToken: executionPolicy.sizing.maxBuysPerToken }) } : null,
     exit: binding?.exitSnapshot ?? null, evidence: structuredClone(input.admission.evidence),
     unavailableGates: [...PRIVATE_SIGNAL_PLAN_UNAVAILABLE_GATES], execution: "unavailable", armed: false,
-    // Delivery 3a-2: executing only under the execution seam (off in production); the base is always the setup per-buy amount.
+    // Delivery 3a-2: executing only under the execution switch or seam; the base is always the setup per-buy amount.
     ...(v2 ? { spendCaps, judgment: { executing: input.judgmentExecution === true, sizeQuote, sizeQuoteFound, amountBase: "per_buy" as const } } : {}),
-    // L3: the execution seam recorded as for v2 (off in production; with every switch off no 1.7.0 head reaches the builder at all).
+    // L3: the execution switch or seam recorded as for v2 (with every switch off no 1.7.0 head reaches the builder at all).
     ...(v3 && judgmentV3 ? { spendCaps, judgment: judgmentV3 } : {}),
   };
   let body = { ...base, ...outcome(base, input.decision) };

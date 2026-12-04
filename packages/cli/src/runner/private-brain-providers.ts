@@ -1,7 +1,7 @@
 /** The closed set of model providers the local runner can use with the owner's API key, and the fixed endpoint of each.
  * A provider name always maps to exactly one endpoint in this table: no URL is ever accepted from IPC, a saved record or
  * the owner. Saved records of 0.6.0 (`openai` and `anthropic`, IDs without `/`) stay valid unchanged. */
-import { isLlmModelId, type LocalLlmAdapterConfig } from "@balchemyai/agent-sdk";
+import { isLlmModelId, type LlmAdapter, type LlmMessage, type LlmResponse, type LocalLlmAdapterConfig } from "@balchemyai/agent-sdk";
 
 export const PRIVATE_BRAIN_PROVIDERS = ["openai", "anthropic", "openrouter"] as const;
 export type PrivateBrainProvider = typeof PRIVATE_BRAIN_PROVIDERS[number];
@@ -19,11 +19,31 @@ export const PRIVATE_BRAIN_PROVIDER_LABELS: Readonly<Record<PrivateBrainProvider
   openai: "OpenAI", anthropic: "Anthropic", openrouter: "OpenRouter",
 });
 
+/** The transport timeout of every brain adapter, a backstop only: above the longest per-call timer of any caller (setup interpret, 60 s)
+ * so each caller's own timer governs, and below the 70 s interpret client bound. */
+export const PRIVATE_BRAIN_ADAPTER_TIMEOUT_MS = 65_000;
+/** The per-call bound of the owner-chat model calls (the conversation, a chat plan's interpret call and a plan's summary), which have no
+ * timer of their own: the SDK's default adapter timeout, under which they ran before the adapter got its own value. */
+export const PRIVATE_BRAIN_CHAT_CALL_TIMEOUT_MS = 10_000;
+
 /** The SDK adapter configuration for one provider: the endpoint comes only from this table. */
 export function privateBrainAdapterConfig(config: { provider: PrivateBrainProvider; model: string; apiKey: string }): LocalLlmAdapterConfig {
+  const timeoutMs = PRIVATE_BRAIN_ADAPTER_TIMEOUT_MS;
   switch (config.provider) {
-    case "openai": return { provider: "openai", model: config.model, apiKey: config.apiKey };
-    case "anthropic": return { provider: "anthropic", model: config.model, apiKey: config.apiKey };
-    case "openrouter": return { provider: "openai", baseUrl: OPENROUTER_BASE_URL, model: config.model, apiKey: config.apiKey };
+    case "openai": return { provider: "openai", model: config.model, apiKey: config.apiKey, timeoutMs };
+    case "anthropic": return { provider: "anthropic", model: config.model, apiKey: config.apiKey, timeoutMs };
+    case "openrouter": return { provider: "openai", baseUrl: OPENROUTER_BASE_URL, model: config.model, apiKey: config.apiKey, timeoutMs };
   }
+}
+
+/** One model call bounded by `timeoutMs` as well as by `signal`. The adapter gets a derived signal, so a timeout fails only this call
+ * (as a provider error) and never aborts `signal` itself, whose own abort still means cancel or close to the caller. */
+export async function privateBrainBoundedChat(adapter: LlmAdapter, messages: LlmMessage[], maxTokens: number, signal: AbortSignal,
+  timeoutMs: number = PRIVATE_BRAIN_CHAT_CALL_TIMEOUT_MS): Promise<LlmResponse> {
+  const controller = new AbortController();
+  const abort = (): void => { controller.abort(); };
+  if (signal.aborted) abort(); else signal.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs); timer.unref();
+  try { return await adapter.chat(messages, maxTokens, { signal: controller.signal }); }
+  finally { clearTimeout(timer); signal.removeEventListener("abort", abort); }
 }

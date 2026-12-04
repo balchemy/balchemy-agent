@@ -309,7 +309,7 @@ export const PRIVATE_MODEL_EXIT_TEXT: Readonly<Record<PrivateModelExitCode, stri
   sell_refused: "The AI sell could not be made, so AI sells of this position pause for 60 minutes. Your stop-loss and take-profit still act.",
   model_exit_limit: "No AI sell is left for this position: at most 4 per position and 8 per coin, and room is always kept for your stop-loss and take-profit.",
   reviews_held: "AI checks are held for this agent now (exits only, or held for your settings), so the AI sell was dropped. Your stop-loss and take-profit act.",
-  agent_changed: "The agent was disarmed, re-armed, paused or stopped since the AI check, or its state could not be read, so the AI sell was dropped.",
+  agent_changed: "The agent was disarmed, re-armed, paused or stopped since the AI check, had no RPC to trade through, or its state could not be read, so the AI sell was dropped.",
   chat_exit_gone: "The AI sell cited your chat exit, but you withdrew it or it was no longer set for this position (or could not be read), so the sell was dropped.",
   sell_started: "An AI sell started, on your own sell rule.",
 } satisfies Record<PrivateModelExitCode, string>);

@@ -2,7 +2,7 @@ import { RunnerRpcAccessClient, RunnerRpcGatewayAccessClient, type RunnerBrainOb
   type RunnerKeystoreObservation } from "@balchemyai/agent-sdk";
 import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExecutionBinding } from "@balchemyai/agent-rules";
 import { PRIVATE_DCA_ENABLED, privateBuildEntryRefusal, privateBuildEntryRulesApply, privateDailyTradeCount, privateHeldMints, privateTokenBuyCount,
-  privateResearchEntryCreator, privateResearchTokenFactsWanted, privateRuleExecutionOptions, privateSignEntryAgeRefusal, privateSignEntryCurveRefusal,
+  privateResearchEntryCreator, privateResearchTokenFactsWanted, privateRuleLiveExecutionOptions, privateSignEntryAgeRefusal, privateSignEntryCurveRefusal,
   privateStatedMaxPositions, type PrivateMaxPositions } from "./private-typed-rules.js";
 import type { PrivateResearchTokenFacts } from "./private-research-evidence.js";
 import { readPrivateHolderShares } from "./private-holder-share.js";
@@ -229,11 +229,11 @@ export async function startRunnerDaemon(options: {
   telemetry?: Omit<TelemetrySenderOptions, "rpcCounters" | "origin" | "resolveOrigin" | "homeDir" | "stateDirectory"> & { crashRecord?: false };
   /** Delivery 3a-1 AI judgment test-only seam (private-judgment.ts): `entries` lets a judgment rule revision be proposed and confirmed and
    * decides its signals with decision v2 (always a held, non-executing plan). host.ts never passes it, and nothing at runtime (no env var,
-   * file or IPC) can set it; absent, this daemon runs under PRIVATE_JUDGMENT_CAPABILITIES (both off). */
+   * file or IPC) can set it; absent, this daemon runs under PRIVATE_JUDGMENT_CAPABILITIES (the production constants). */
   judgment?: PrivateJudgmentCapabilities;
-  /** D-20261202-04 test-only seam: turns PRIVATE_KERNEL_LIMITS_ENABLED on for this daemon (a `limits_set` may then set a kernel limit amount).
-   * host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
-  kernelLimits?: true;
+  /** D-20261202-04 test-only seam: PRIVATE_KERNEL_LIMITS_ENABLED for this daemon (true: a `limits_set` may set a kernel limit amount; false:
+   * refused, whatever the switch). host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
+  kernelLimits?: boolean;
   /** Agent language layer test-only seams (PRIVATE_CHAT_PLANS_ENABLED, PRIVATE_ADHOC_BUYS_ENABLED, both off): passed to the brain service only
    * when a test set them, so the owner-socket gate of plan_approve can be exercised. host.ts never passes them, and nothing at runtime (no
    * env var, file or IPC) can set them. */
@@ -293,9 +293,10 @@ export async function startRunnerDaemon(options: {
   // positions/retain.
   const exitsAvailable = (options.capabilities ?? PRIVATE_EXECUTION_CAPABILITIES).exits === true;
   /** Delivery 3a-2 (T5b): the options of every executing path (arming, DCA adds, the exit re-bind, the live entry facts, the setup guide's
-   * approval flag and the authority watermark's approval mode), from the judgment execution seam. Production (no seam, the switch off)
-   * equals PRIVATE_RULE_LIVE_EXECUTION_OPTIONS (private-typed-rules.ts), so a judgment head is never armed or executed there. */
-  const liveOptions = privateRuleExecutionOptions(judgment.execution === true);
+   * approval flag and the authority watermark's approval mode), from the judgment execution seam, with readings.v1 under the execution and
+   * readings seams together (a compiler 1.7.0 head). Production (no seam) equals PRIVATE_RULE_LIVE_EXECUTION_OPTIONS
+   * (private-typed-rules.ts); with the execution switch off a judgment head is never armed or executed. */
+  const liveOptions = privateRuleLiveExecutionOptions(judgment);
   let positionLedger: PrivatePositionLedger | undefined;
   let exitWorker: PrivateExitWorker | undefined;
   /** Delivery 3b T10: constructed only while model exits are on (reviewsOn). */
@@ -1245,8 +1246,9 @@ export async function startRunnerDaemon(options: {
         // Review I1: an AI sell citing a standing chat exit re-reads it right before it acts (withdrawn, unbound or unreadable: dropped).
         chatExitStanding: (agentId, positionId, exitId, sellBps) => brain().positionInstructions(agentId)
           .some((item) => item.id === exitId && item.positionId === positionId && item.sellBps === sellBps),
-        // Delivery 3b T9/T10: the model-exits seam reaches propose() (absent in production: PRIVATE_MODEL_EXITS_ENABLED, off).
-        ...(judgment.modelExits === true ? { modelExits: true } : {}),
+        // Delivery 3b T9/T10: the daemon's model-exits value reaches propose() (production: PRIVATE_MODEL_EXITS_ENABLED; a judgment seam
+        // without it is off whatever the switch).
+        modelExits: judgment.modelExits === true,
         ...((): { dca?: PrivateExitDcaHooks } => { const hooks = dcaExitHooks(); return hooks ? { dca: hooks } : {}; })(),
         // L7: a landed one-off buy opens its position (with its stop-loss) from its record, whatever the switches (D-20261202-06).
         ...((): { adhoc?: PrivateExitAdhocHooks } => { const hooks = adhocExitHooks(); return hooks ? { adhoc: hooks } : {}; })() });
@@ -2276,7 +2278,7 @@ export async function startRunnerDaemon(options: {
           }
           // D-20261202-04 (reader release first): while the switch is off, a limits_set that sets a kernel limit amount is refused before the
           // gate (no proof is read and nothing is written); a clear (`none`) of a stored one still goes through.
-          if (request.action === "limits_set" && !(options.kernelLimits === true || PRIVATE_KERNEL_LIMITS_ENABLED) && privateKernelLimitsSetting(request)) {
+          if (request.action === "limits_set" && !(options.kernelLimits ?? PRIVATE_KERNEL_LIMITS_ENABLED) && privateKernelLimitsSetting(request)) {
             reply(privateArmingFailure(request, "invalid_request")); return;
           }
           // A2a gate: limits_set raising either cap (higher, `none`, or over `unset`) and every entries_resume need the proof; arm's own
@@ -2287,10 +2289,11 @@ export async function startRunnerDaemon(options: {
           // Review K-2b-R1: a kernel limit the frame names (set or cleared) is also compared with its sealed value, so a value looser than the
           // seal needs the proof for itself even where a ledger changed outside Balchemy already holds it (the re-seal then follows that proof).
           // The seal is read only for a frame that names one and only while a seal record exists; `sealedCaps` is present exactly while the
-          // caps are looser than the seal (in every other state the ledger is not looser than the seal, or no looser re-seal can follow).
-          // Review A A2-R1-live (accepted, fail closed): this read also runs with the switch off, for a `none` clear D-20261202-04 lets
-          // through. Only a throw (the seal or the model vault unreadable) counts as raising and asks for the proof; a seal status without
-          // sealedCaps (invalid, held, sealed_locked) reads as not raising. It never writes, loosens or re-seals without a proof.
+          // caps are looser than the seal. D-20261203-20 (3) (fail closed): without `sealedCaps`, only `sealed` and `looser` (the caps are
+          // not looser than the seal, so the ledger comparison above covers the frame) read as not raising; every other state (invalid,
+          // held, sealed_locked, or no record although one exists) cannot be compared with the seal and counts as raising, as does a throw
+          // (the seal or the model vault unreadable). This read also runs with the switch off, for a `none` clear D-20261202-04 lets
+          // through (review A A2-R1-live). It never writes, loosens or re-seals without a proof.
           const caps = request.action === "limits_set" ? request : undefined;
           gated({ channel: "private_arming", action: request.action, agentId: request.agentId, passphrase: proof,
             ...(caps ? { raises: async () => {
@@ -2299,8 +2302,9 @@ export async function startRunnerDaemon(options: {
               if (capsRaise(stored, next)) return true;
               const named = PRIVATE_KERNEL_LIMIT_KEYS.filter((key) => caps[key] !== undefined);
               if (!named.length || !seals().exists(request.agentId)) return false;
-              const sealedCaps = seals().status(request.agentId, await authorityCurrent(request.agentId)).sealedCaps;
-              return sealedCaps !== undefined && named.some((key) => kernelCapRaise(sealedCaps[key], next[key]));
+              const { state, sealedCaps } = seals().status(request.agentId, await authorityCurrent(request.agentId));
+              if (sealedCaps === undefined) return state !== "sealed" && state !== "looser";
+              return named.some((key) => kernelCapRaise(sealedCaps[key], next[key]));
             } } : {}) },
           (code) => reply(privateArmingFailure(request, code)), (gate) => {
             const active = proof === undefined ? request : parsePrivateArmingRequest(withoutProof(request, "passphrase"));

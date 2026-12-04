@@ -158,7 +158,7 @@ export const COCKPIT_ARM_REFUSAL: Readonly<Record<PrivateArmingChannelError, str
   change_pending: "a change to its settings is still being saved. Arm again in a moment.",
 });
 /** Delivery 3a-1: the refusal row of arming a judgment head (`rules_not_executable`: no build declares judgment.v1 for arming in 3a-1).
- * Delivery 3a-2: shown only while the judgment execution switch is off (production); with it on, the arm row is today's. */
+ * Delivery 3a-2: shown only while the judgment execution switch is off; with it on, the arm row is today's. */
 export const COCKPIT_ARM_JUDGMENT_WATCH_ONLY = "the saved strategy is in AI mode, which only watches in this version: its decisions appear in your feed, "
   + "and it cannot be armed. Nothing trades.";
 /** `fallback` (the CLI formatter) is never reached for today's result kinds; it stays for a result kind a later version adds. */

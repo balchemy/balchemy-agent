@@ -1,32 +1,33 @@
 /** Delivery 3a-1, AI judgment mode (plan TESLIMAT3 section 2.2). Pure, no I/O, and a leaf module (agent-rules imports only), so every
  * runner file may import it without an initialisation cycle.
  *
- * 3a-1 ships the whole judgment pipeline behind two compile-time switches that are both off. A judgment head (a rule revision whose
- * `rules.judgment` marker is present, compiler 1.5.0) is never armable, executable or buyable in 3a-1: with the entries switch on, the
- * runner asks the model with decision v2 and records a plan v2 that is always held as `judgment_not_executing`. */
+ * The judgment pipeline sits behind the compile-time switches below. A judgment head (a rule revision whose `rules.judgment` marker is
+ * present, compiler 1.5.0) is armable, executable or buyable only with the execution switch on: with the entries switch on and the
+ * execution switch off, the runner asks the model with decision v2 and records a plan v2 that is always held as `judgment_not_executing`. */
 import { BEHAVIOR_RULE_JUDGMENT_SELL_BPS, BEHAVIOR_RULE_JUDGMENT_SIZE_BPS, behaviorRuleJudgmentDelegations, isBehaviorRuleJudgmentBuySizeQuote,
   isBehaviorRuleJudgmentDelegationQuote, isTypedEntryCondition, type BehaviorRuleJudgmentDelegationSpan, type BehaviorRuleJudgmentStatement,
   type BehaviorRuleRevision } from "@balchemyai/agent-rules";
 
-/** Off in production (3a-1): no judgment rule revision can be proposed and no signal is decided with decision v2. Only a daemon or
- * constructor test seam (PrivateJudgmentCapabilities) turns it on; never an env var, file or IPC. Read tolerance does not depend on it:
- * a build with it off still opens every record a build with it on wrote. */
-export const PRIVATE_JUDGMENT_ENTRIES_ENABLED = false;
-/** Off in production; 3a-1 never flips it (3a-2 does, only after 3b is delivered and verified). Only a daemon or constructor test seam
- * turns it on; never an env var, file or IPC. Nothing in 3a-1 builds an executing judgment plan even when a seam passes it. */
-export const PRIVATE_JUDGMENT_EXECUTION_ENABLED = false;
+/** The production value is this constant (D-20261202-09). Off, no judgment rule revision can be proposed and no signal is decided with
+ * decision v2. Besides this constant only a daemon or constructor test seam (PrivateJudgmentCapabilities) sets it; never an env var, file
+ * or IPC. Read tolerance does not depend on it: a build with it off still opens every record a build with it on wrote. */
+export const PRIVATE_JUDGMENT_ENTRIES_ENABLED = true;
+/** The production value is this constant, flipped only in the owner-authorised release of D-20261202-09 (after 3b was delivered and
+ * verified). Off, every judgment plan ends held (`judgment_not_executing` at best). Besides this constant only a daemon or constructor test
+ * seam sets it; never an env var, file or IPC. */
+export const PRIVATE_JUDGMENT_EXECUTION_ENABLED = true;
 
-/** Delivery 3b: off in production. With it on, a review may propose an AI sell of an AI-mode position, only on the owner's own sell
- * sentence (privateJudgmentSellBps). Flipped only together with the two switches above, in one owner-authorised release; until then only a
- * daemon or constructor test seam turns it on; never an env var, file or IPC. */
-export const PRIVATE_MODEL_EXITS_ENABLED = false;
+/** Delivery 3b; the production value is this constant. With it on, a review may propose an AI sell of an AI-mode position, only on the
+ * owner's own sell sentence (privateJudgmentSellBps). Flipped only together with the two switches above, in one owner-authorised release
+ * (D-20261202-09); besides this constant only a daemon or constructor test seam sets it; never an env var, file or IPC. */
+export const PRIVATE_MODEL_EXITS_ENABLED = true;
 
-/** Agent language layer L3 (D-20261129-23, D-20261129-24, D-20261129-27): off in production. With it on (and the entries switch), the
- * runner declares `readings.v1`, so a compiler 1.7.0 head (confirmed readings) is decided with decision v3 and plan v3, and the setup
- * interpret call (`setup_interpret`) may run. Off, a 1.7.0 head is not executable here (rules_invalid before any model call) and the
- * interpret action is refused before any model or budget is touched. Flipped only in the owner-authorised release step; until then only a
- * daemon or constructor test seam turns it on; never an env var, file or IPC. */
-export const PRIVATE_JUDGMENT_READINGS_ENABLED = false;
+/** Agent language layer L3 (D-20261129-23, D-20261129-24, D-20261129-27); the production value is this constant. With it on (and the
+ * entries switch), the runner declares `readings.v1`, so a compiler 1.7.0 head (confirmed readings) is decided with decision v3 and plan v3,
+ * and the setup interpret call (`setup_interpret`) may run. Off, a 1.7.0 head is not executable here (rules_invalid before any model call)
+ * and the interpret action is refused before any model or budget is touched. Flipped only in the owner-authorised release step
+ * (D-20261202-09); besides this constant only a daemon or constructor test seam sets it; never an env var, file or IPC. */
+export const PRIVATE_JUDGMENT_READINGS_ENABLED = true;
 
 /** `modelExits` and `readings` are optional, so a seam written before 3b or the language layer reads as those switches off. */
 export interface PrivateJudgmentCapabilities { entries: boolean; execution: boolean; modelExits?: boolean; readings?: boolean }

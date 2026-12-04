@@ -6,8 +6,8 @@
  * context for its setting, so only the approval fields change; it is confirmed like any other proposal.
  *
  * Delivery 3a-1 (AI judgment mode): each of the two contexts also exists with `trustedOverrides.judgment: true` (compiler 1.5.0). A
- * judgment context is accepted for a new proposal only under the judgment entries test seam (`judgmentEntries`; production
- * PRIVATE_JUDGMENT_ENTRIES_ENABLED is false), but always when a store is read, so a build with the seam off still opens a store written
+ * judgment context is accepted for a new proposal only under the judgment entries test seam (`judgmentEntries`; production:
+ * PRIVATE_JUDGMENT_ENTRIES_ENABLED), but always when a store is read, so a build with the seam off still opens a store written
  * with it on. An `approval` proposal keeps its parent's mode; a judgment proposal whose rules contain DCA is invalid (M2).
  *
  * Data track DR (compiler 1.6.0): the judgment tier has two compiler versions, 1.5.0 and 1.6.0 (data facts). No context here carries
@@ -17,7 +17,7 @@
  *
  * Agent language layer L4 (design 2.4, D-20261129-24, D-20261129-27): each judgment context also exists with the trusted override
  * `readings` (the owner's confirmed setup readings, compiler 1.7.0). A new edit carries them only under the readings seam
- * (`judgmentReadings`; production off); an approval keeps its parent's readings; every read accepts them (tolerant reader first). */
+ * (`judgmentReadings`; production: the readings switch); an approval keeps its parent's readings; every read accepts them (tolerant reader first). */
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import {
@@ -405,7 +405,7 @@ export class PrivateRuleStore {
     const readingsSeam = this.options.judgmentEntries === true && this.options.judgmentReadings === true;
     if (input.kind === "edit") {
       if (input.mode === "judgment" && this.options.judgmentEntries !== true) fail("invalid_request");
-      // L4: confirmed readings only under the readings seam (production off: refused before anything is compiled or stored).
+      // L4: confirmed readings only under the readings seam (off: refused before anything is compiled or stored).
       if (input.readings !== undefined && !readingsSeam) fail("invalid_request");
       return this.expectedContext(input, false)!;
     }

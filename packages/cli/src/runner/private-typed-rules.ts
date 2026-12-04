@@ -47,7 +47,8 @@ import { PRIVATE_ENTRY_FACT_FUTURE_SKEW_MS, privateEntryFactAge, privateHolderWa
   type PrivateEntryFactRecord } from "./private-token-facts.js";
 import type { PrivatePosition } from "./private-positions.js";
 import { PRIVATE_SUBMISSION_DAY_MS, type PrivateSubmissionAttempt } from "./private-submission-journal.js";
-import { PRIVATE_JUDGMENT_ENTRIES_ENABLED, PRIVATE_JUDGMENT_EXECUTION_ENABLED } from "./private-judgment.js";
+import { PRIVATE_JUDGMENT_CAPABILITIES, privateJudgmentReadingsOn,
+  type PrivateJudgmentCapabilities } from "./private-judgment.js";
 
 export const PRIVATE_RULE_SUPPORTED_FEATURES: readonly BehaviorRuleExecutionFeature[] = Object.freeze([
   "entry_filters.v1", "entry_filters.v2", "avoid.v1", "max_buys_per_token.v1", "max_trades_per_day.v1", "dca.v1"]);
@@ -57,18 +58,34 @@ export const PRIVATE_RULE_SUPPORTED_FEATURES: readonly BehaviorRuleExecutionFeat
 export function privateRuleExecutionOptions(judgmentEntries: boolean, dataFeatures: readonly BehaviorRuleExecutionFeature[] = []): BehaviorRuleExecutionOptions {
   const base: readonly BehaviorRuleExecutionFeature[] = judgmentEntries
     ? Object.freeze([...PRIVATE_RULE_SUPPORTED_FEATURES, "judgment.v1" as const]) : PRIVATE_RULE_SUPPORTED_FEATURES;
-  // Data track DW test seam (review F3): `dataFeatures` is passed only by a test through the brain service's `dataFeatures` option (never by
-  // the host, so production declares none of them and the bytes of the options are unchanged).
+  // `dataFeatures`: the data track DW test seam (review F3, the brain service's `dataFeatures` option, never set by the host) and
+  // `readings.v1` (privateRuleLiveExecutionOptions, the brain's v3 decision path). Empty, the options are the base list itself.
   return Object.freeze({ supportedFeatures: dataFeatures.length === 0 ? base : Object.freeze([...base, ...dataFeatures.filter((item) => !base.includes(item))]) });
 }
-/** The entries-switch options of one non-executing reader only: the descriptive intent preview (production:
- * PRIVATE_JUDGMENT_ENTRIES_ENABLED is false, so the bytes are unchanged). The setup guide's approval flag, the authority watermark's
- * approval mode and every executing path take PRIVATE_RULE_LIVE_EXECUTION_OPTIONS below. */
-export const PRIVATE_RULE_EXECUTION_OPTIONS: BehaviorRuleExecutionOptions = privateRuleExecutionOptions(PRIVATE_JUDGMENT_ENTRIES_ENABLED);
+const READINGS_FEATURES: readonly BehaviorRuleExecutionFeature[] = Object.freeze(["readings.v1"]);
+/** Flip blocker of D0-06 (a): the options of every executing path for a capability set. `judgment.v1` with the execution switch, and
+ * `readings.v1` only with the execution switch together with the readings switch (privateJudgmentReadingsOn: readings with entries, as
+ * the brain's decision path declares it), so a compiler 1.7.0 head is armable and executable exactly when it can also be decided. Every
+ * switch off: privateRuleExecutionOptions(false), the same bytes as before. */
+export function privateRuleLiveExecutionOptions(capabilities: Readonly<PrivateJudgmentCapabilities>): BehaviorRuleExecutionOptions {
+  const execution = capabilities.execution === true;
+  return privateRuleExecutionOptions(execution, execution && privateJudgmentReadingsOn(capabilities) ? READINGS_FEATURES : []);
+}
+/** The options of the descriptive intent preview for a capability set: `judgment.v1` with the entries switch, and `readings.v1` with the
+ * entries switch together with the readings switch (privateJudgmentReadingsOn, as the brain's decision path declares it), so the preview
+ * of a compiler 1.7.0 head derives a policy exactly when the head can be decided. Every switch off: privateRuleExecutionOptions(false). */
+export function privateRuleIntentPreviewOptions(capabilities: Readonly<PrivateJudgmentCapabilities>): BehaviorRuleExecutionOptions {
+  return privateRuleExecutionOptions(capabilities.entries === true, privateJudgmentReadingsOn(capabilities) ? READINGS_FEATURES : []);
+}
+/** The entries-switch options of one non-executing reader only: the descriptive intent preview (with every switch off the
+ * bytes are unchanged). The setup guide's approval flag, the authority watermark's approval mode and every executing path take
+ * PRIVATE_RULE_LIVE_EXECUTION_OPTIONS below. */
+export const PRIVATE_RULE_EXECUTION_OPTIONS: BehaviorRuleExecutionOptions = privateRuleIntentPreviewOptions(PRIVATE_JUDGMENT_CAPABILITIES);
 /** Delivery 3a-1 (audit F1): the options of every executing path (arming, DCA adds, the exit re-bind and the live entry facts). Derived
  * from the execution switch, never from the entries switch, so a watch-only build (entries on, execution off) still derives no execution
- * policy for a judgment head: it is never armed, never re-bound onto, and its live facts read not executable (rules_unavailable). */
-export const PRIVATE_RULE_LIVE_EXECUTION_OPTIONS: BehaviorRuleExecutionOptions = privateRuleExecutionOptions(PRIVATE_JUDGMENT_EXECUTION_ENABLED);
+ * policy for a judgment head: it is never armed, never re-bound onto, and its live facts read not executable (rules_unavailable).
+ * The readings switch adds `readings.v1` with it (privateRuleLiveExecutionOptions). */
+export const PRIVATE_RULE_LIVE_EXECUTION_OPTIONS: BehaviorRuleExecutionOptions = privateRuleLiveExecutionOptions(PRIVATE_JUDGMENT_CAPABILITIES);
 /** K1b DCA: true exactly when this runner declares dca.v1 (it executes DCA adds); the cockpit reads this instead of its own copy. */
 export const PRIVATE_DCA_ENABLED: boolean = PRIVATE_RULE_SUPPORTED_FEATURES.includes("dca.v1");
 

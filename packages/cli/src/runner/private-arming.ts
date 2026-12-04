@@ -169,8 +169,8 @@ export interface PrivateArmingOptions {
   /** Test-only seam (see private-execution-gate.ts); production never sets it. */
   capabilities?: PrivateExecutionCapabilities;
   /** Delivery 3a-2 (T5b): the rule execution options arming derives the head's policy and approval with (the daemon passes the options of
-   * its judgment execution seam). Absent: PRIVATE_RULE_LIVE_EXECUTION_OPTIONS, the production value, under which a judgment head (no
-   * `judgment.v1`) is refused `rules_not_executable`. */
+   * its judgment execution seam). Absent: PRIVATE_RULE_LIVE_EXECUTION_OPTIONS, the production value; with the execution switch off it has
+   * no `judgment.v1`, so a judgment head is refused `rules_not_executable`. */
   liveExecutionOptions?: BehaviorRuleExecutionOptions;
 }
 

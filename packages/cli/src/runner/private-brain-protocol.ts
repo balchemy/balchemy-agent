@@ -41,7 +41,7 @@ export type PrivateBrainRequest = PrivateBrainChatCreateRequest
   /** Phase 2: the saved key with another model of the same provider; the key is never entered again (it never leaves the daemon). */
   | (PrivateBrainBinding & { action: "model_reselect"; expectedRevision: number; expectedVaultRevision: number; model: string; passphrase: string; walletPassphrase?: string })
   /** Agent language layer L3 (design 2.1, 2.2, 2.9; D-20261129-24): one setup interpret call over the owner's own strategy text. It runs only
-   * under the readings switch (off in production: refused before any model or budget is touched), on the metered adapter, and stores
+   * under the readings switch (off: refused before any model or budget is touched), on the metered adapter, and stores
    * nothing; the owner confirms the readings on the setup card (L4). */
   | (PrivateBrainBinding & { action: "setup_interpret"; text: string })
   /** Agent language layer L5 (design 2.7; D-20261129-31): read one stored chat plan, or the owner's typed RUN of its read-only steps, bound to

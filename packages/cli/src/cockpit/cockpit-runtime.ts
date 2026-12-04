@@ -446,14 +446,14 @@ export function pairingLinkKeys(link: () => string | undefined, open: (url: stri
 }
 
 /** `seams.judgmentEntries` (Delivery 3a-1, a spec seam only): the judgment entries switch the setup card's mode choice and the switch to AI
- * mode follow; production PRIVATE_JUDGMENT_ENTRIES_ENABLED (false). `seams.judgmentExecution` (Delivery 3a-2, a spec seam only): the
- * judgment execution switch the AI-mode texts and the setup card's START ending follow; production PRIVATE_JUDGMENT_EXECUTION_ENABLED
- * (false). `seams.judgmentReadings` (agent language layer L4, a spec seam only): the readings switch the setup card's interpret call and
- * its readings follow, only together with the entries switch; production PRIVATE_JUDGMENT_READINGS_ENABLED (false). `seams.chatPlans` (agent
+ * mode follow; production PRIVATE_JUDGMENT_ENTRIES_ENABLED. `seams.judgmentExecution` (Delivery 3a-2, a spec seam only): the
+ * judgment execution switch the AI-mode texts and the setup card's START ending follow; production
+ * PRIVATE_JUDGMENT_EXECUTION_ENABLED. `seams.judgmentReadings` (agent language layer L4, a spec seam only): the readings switch the setup card's interpret call and
+ * its readings follow, only together with the entries switch; production PRIVATE_JUDGMENT_READINGS_ENABLED. `seams.chatPlans` (agent
  * language layer L5, a spec seam only): the chat plan card reads and runs plans; production PRIVATE_CHAT_PLANS_ENABLED (false).
  * `seams.kernelLimits` (D-20261202-04, a spec seam only): the most in open trades and the daily loss stop may be set; production
- * PRIVATE_KERNEL_LIMITS_ENABLED (false). `seams.modelExits` (Delivery 3b T11, a spec seam only): with the execution switch, the setup card
- * shows the AI SELLS blocks; production PRIVATE_MODEL_EXITS_ENABLED (false). Never read from a file, env or IPC. */
+ * PRIVATE_KERNEL_LIMITS_ENABLED. `seams.modelExits` (Delivery 3b T11, a spec seam only): with the execution switch, the setup card
+ * shows the AI SELLS blocks; production PRIVATE_MODEL_EXITS_ENABLED. Never read from a file, env or IPC. */
 export function createCockpitDeps(directory: string, frontendOrigin: string, terminal: CockpitTerminal = createCockpitTerminal(),
   seams: { judgmentEntries?: boolean; judgmentExecution?: boolean; judgmentReadings?: boolean; chatPlans?: boolean; kernelLimits?: boolean; modelExits?: boolean;
     /** L4 spec seam: the brain transport of the interpret call (production requestPrivateBrain). */
@@ -1047,19 +1047,20 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     const proofSecret: SocketProofSecret | null = batch ? batch.secret : null;
     return {
     io, agentId, ...(pending ? { pending } : {}), ...(batch ? { forgetProof: () => batch.forget() } : {}),
-    // Delivery 3a-1: the mode choice only under the judgment entries seam (off in production). Delivery 3a-2: the execution seam, only when set.
-    ...(judgmentEntries ? { judgment: true } : {}), ...(judgmentExecution ? { judgmentExecution: true } : {}),
+    // Delivery 3a-1: the mode choice only while the judgment entries switch (or its seam) is on. Delivery 3a-2: the execution value, always
+    // passed, so a seam set off is off whatever the production switch.
+    ...(judgmentEntries ? { judgment: true } : {}), judgmentExecution,
     // D-20261202-04: the two kernel limit questions only while the kernel limits may be set.
     kernelLimits,
-    // Delivery 3b T11: the AI SELLS blocks only under the model exits seam (off in production), with the execution seam.
-    ...(modelExits ? { modelExits: true } : {}),
+    // Delivery 3b T11: the AI SELLS blocks only while model exits are on (with execution); the value is always passed, like the execution one.
+    modelExits,
     // Delivery 3b T11 (display only, called only while AI sells are on): the runner's own O2 figure from the model status, the captured
     // price and the daily limit (the one the card is about to save, else today's); anything unreadable leaves the line out.
     async reviewCapacity(input) {
       return cockpitReviewCapacity({ status: () => readPrivateModelStatus(target(agentId)),
         budget: () => runPrivateModelBudgetCommand({ ...quiet, interactive: false, args: [agentId] }) }, input, Date.now());
     },
-    // L4: the interpret call and the filters it proposes (T6's seam), only under the readings seam (off in production: neither is present,
+    // L4: the interpret call and the filters it proposes (T6's seam), only under the readings switch or seam (off: neither is present,
     // so the card never sends setup_interpret).
     ...(judgmentReadings ? setupReadingsDeps(agentId) : {}),
     // Delivery 2 A.2 (review F4): more than one agent in the running daemon: the phrase names the agent (START <agent>). A daemon that
