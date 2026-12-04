@@ -145,9 +145,14 @@ export interface RunnerExecutionStatus {
   /** K1b DCA: the add worker's last reason (null: nothing waits) and the mints it holds back with why (private-dca-worker.ts status).
    * Present only while DCA adds run here; absent parses as before. */
   dca?: RunnerDcaStatus;
+  /** Review R3-6: the one-off buy worker's last reason (null: nothing waits or the last buy was sent; private-adhoc-worker.ts status).
+   * Present only while one-off buys are on (PRIVATE_ADHOC_BUYS_ENABLED with the chat plans switch); absent parses as before. */
+  adhoc?: RunnerAdhocStatus;
 }
 /** A type alias (not an interface) so the status stays assignable to the CLI's JSON output. */
 export type RunnerDcaStatus = { reason: string | null; holds: { mint: string; reason: string }[] };
+/** Review R3-6: a type alias (not an interface) so the status stays assignable to the CLI's JSON output. */
+export type RunnerAdhocStatus = { reason: string | null };
 /** Holds reported per agent (the newest few; the worker keeps at most one per mint). */
 export const RUNNER_DCA_STATUS_MAX_HOLDS = 16;
 const DCA_REASON = /^[a-z0-9_:]{1,96}$/;
@@ -156,6 +161,11 @@ function parseDcaStatus(value: unknown): void {
     || !Array.isArray(value.holds) || value.holds.length > RUNNER_DCA_STATUS_MAX_HOLDS
     || value.holds.some((item: unknown) => !isRecord(item) || !exactKeys(item, ["mint", "reason"]) || typeof item.mint !== "string" || !isSolanaAddress(item.mint)
       || typeof item.reason !== "string" || !DCA_REASON.test(item.reason))) throw new RunnerProtocolError();
+}
+function parseAdhocStatus(value: unknown): void {
+  if (!isRecord(value) || !exactKeys(value, ["reason"]) || (value.reason !== null && (typeof value.reason !== "string" || !DCA_REASON.test(value.reason)))) {
+    throw new RunnerProtocolError();
+  }
 }
 /** Why the exit worker refuses new buys right now (H1d entry hold); "unavailable" when the worker could not answer (a buy is refused).
  * `buy_unprotected` (final audit S3): a completed buy's position was refused permanently, so its tokens have no stop-loss; it never
@@ -252,10 +262,12 @@ function parseExitSummary(value: unknown, count: (item: unknown) => boolean): vo
 const EXECUTION_INTENT_STATES = ["queued", "running", "submitted", "refused", "not_executed", "expired", "held"];
 export function parseExecutionStatus(value: unknown): RunnerExecutionStatus {
   const count = (item: unknown): boolean => typeof item === "number" && Number.isSafeInteger(item) && item >= 0 && item <= 256;
-  if (!isRecord(value) || !exactKeys(value, ["keystore", "limits", "queue", ...(Object.hasOwn(value, "exits") ? ["exits"] : []), ...(Object.hasOwn(value, "dca") ? ["dca"] : [])])
+  if (!isRecord(value) || !exactKeys(value, ["keystore", "limits", "queue", ...(Object.hasOwn(value, "exits") ? ["exits"] : []), ...(Object.hasOwn(value, "dca") ? ["dca"] : []),
+    ...(Object.hasOwn(value, "adhoc") ? ["adhoc"] : [])])
     || !["absent", "locked", "unlocked", "held", "unavailable"].includes(value.keystore as string)) throw new RunnerProtocolError();
   if (Object.hasOwn(value, "exits")) parseExitSummary(value.exits, count);
   if (Object.hasOwn(value, "dca")) parseDcaStatus(value.dca);
+  if (Object.hasOwn(value, "adhoc")) parseAdhocStatus(value.adhoc);
   const limits = value.limits;
   if (limits !== "unavailable") {
     if (!isRecord(limits) || !exactKeys(limits, ["perTrade", "daily", "remaining"])) throw new RunnerProtocolError();

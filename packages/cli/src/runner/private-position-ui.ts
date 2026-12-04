@@ -36,6 +36,8 @@ export const PRIVATE_REVIEW_OUTCOME_TEXT: Readonly<Record<PrivateReviewOutcome, 
   review_model_unavailable: "The AI check could not reach your AI model, so nothing was sold. Your stop-loss and take-profit still act.",
   review_budget_exhausted: "Today's AI budget could not pay for the AI check, so nothing was sold. Your stop-loss and take-profit still act.",
   review_valuation_stale: "The AI check waits for a fresh price of this position (at most 60 seconds old).",
+  review_chat_exit_gone: "The AI check cited your chat exit, but it was no longer set for this position (or could not be read), so nothing was sold. "
+    + "Your stop-loss and take-profit still act.",
 } satisfies Record<PrivateReviewOutcome, string>);
 const AI_REVIEW_SHARE: Readonly<Record<number, string>> = Object.freeze({ 2500: "a quarter of what is left", 5000: "half of what is left", 10000: "all of it" });
 /** The position's AI review line (Delivery 3b T10), or none. */

@@ -42,8 +42,9 @@ const MAX_AUTHORITY_TAG_FIELD_LENGTH = 16 * 1024;
 const AUTHORITY_TAG = /^[0-9a-f]{64}$/;
 /** The fixed purposes; never a generic MAC. A2 T5: `guardrail_usage` tags the spend ledger's guardrail usage block (the same HKDF family,
  * its own purpose and therefore its own derived key). A2 security F2: `authority_mark` tags the authority watermark's persisted
- * anti-rollback mark (private-authority-seal.ts). */
-export type PrivateAuthorityTagPurpose = "owner_pin" | "authority_watermark" | "guardrail_usage" | "authority_mark";
+ * anti-rollback mark (private-authority-seal.ts). Review R3-1: `chat_exit` tags each standing chat exit the owner's proven yes keeps
+ * (private-chat-exits.ts), so a record written by any other path is never offered to a review. */
+export type PrivateAuthorityTagPurpose = "owner_pin" | "authority_watermark" | "guardrail_usage" | "authority_mark" | "chat_exit";
 /** The in-process codes: every wire code plus `throttled`, which the private_trading_wallet channel, the socket gate and arming report
  * as `proof_throttled`. */
 export type PrivateTradingKeystoreErrorCode = PrivateTradingWalletError | "throttled";
@@ -610,7 +611,8 @@ export class PrivateTradingKeystore {
   /** Checks and frames one authority-tag request; the slot must be open, unlocked and verified in this run. */
   #tagInput(agentId: string, purpose: PrivateAuthorityTagPurpose, fields: readonly string[]): { slot: Extract<Slot, { kind: "open" }>; message: Buffer } {
     this.#available(); this.#agent(agentId);
-    if ((purpose !== "owner_pin" && purpose !== "authority_watermark" && purpose !== "guardrail_usage" && purpose !== "authority_mark") || !Array.isArray(fields) || fields.length < 1
+    if ((purpose !== "owner_pin" && purpose !== "authority_watermark" && purpose !== "guardrail_usage" && purpose !== "authority_mark"
+      && purpose !== "chat_exit") || !Array.isArray(fields) || fields.length < 1
       || fields.length > MAX_AUTHORITY_TAG_FIELDS || fields.some((item: unknown) => typeof item !== "string" || item.length > MAX_AUTHORITY_TAG_FIELD_LENGTH
         || Buffer.from(item, "utf8").toString("utf8") !== item)) fail("invalid_request");
     const slot = this.#slot(agentId);

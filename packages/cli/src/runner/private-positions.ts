@@ -438,20 +438,31 @@ export type PrivatePositionRebindOutcome = { positionId: string; outcome: "rebou
  * unfired ladder levels + one final protective exit <= MAX_EXITS. Review B RB-3: (c) counts ATTEMPTS, not completed AI sells, so an attempt
  * cleared as not landed keeps its slot: if Balchemy later reports it landed (holdLateExit re-holds it as `model_exit`), every ladder level
  * and the final stop-loss still fit. beginExit refuses `model_exit_limit` exactly when this is false; the reviewer reads it so a position
- * with no AI sell left is never reviewed (RB-2). Pure; never throws for a parsed position. */
+ * with no AI sell left is never reviewed (RB-2). Pure; never throws for a parsed position. Exactly privateModelExitsLeft(...) > 0. */
 export function privateModelExitRoom(position: Pick<PrivatePosition, "tokenMint" | "modelExitAttempts" | "exits" | "exit" | "takeProfitFired">,
   positions: ReadonlyArray<Pick<PrivatePosition, "tokenMint" | "state" | "updatedAt" | "modelExitAttempts">>, nowMs: number): boolean {
+  return privateModelExitsLeft(position, positions, nowMs) > 0;
+}
+/** Review B recheck O3: how many more AI sells limits (a)-(c) of privateModelExitRoom admit now, the least of the per-position attempts
+ * left, the per-mint attempts left and the headroom left (never below 0); privateModelExitRoom is exactly this > 0, and the review prompt's
+ * `aiSellsLeft` is this figure. Review B recheck N2: `closedToday: false` leaves the closed positions of the mint out of (b), the
+ * approximation that resets at UTC midnight, so the reviewer's counts (budget keep, capacity hold, M8) keep a position the mint cap holds only
+ * through today's closed siblings; scheduling and beginExit always use the full count. Pure; never throws for a parsed position. */
+export function privateModelExitsLeft(position: Pick<PrivatePosition, "tokenMint" | "modelExitAttempts" | "exits" | "exit" | "takeProfitFired">,
+  positions: ReadonlyArray<Pick<PrivatePosition, "tokenMint" | "state" | "updatedAt" | "modelExitAttempts">>, nowMs: number,
+  options: { readonly closedToday?: boolean } = {}): number {
   const attempts = position.modelExitAttempts ?? 0;
-  if (attempts >= PRIVATE_MODEL_EXIT_MAX_ATTEMPTS) return false;
   const day = Math.floor(nowMs / 86_400_000);
+  const closedToday = options.closedToday !== false;
   const mintAttempts = positions.filter((item) => item.tokenMint === position.tokenMint
-    && (item.state !== "closed" || Math.floor(item.updatedAt / 86_400_000) === day))
+    && (item.state !== "closed" || (closedToday && Math.floor(item.updatedAt / 86_400_000) === day)))
     .reduce((sum, item) => sum + (item.modelExitAttempts ?? 0), 0);
-  if (mintAttempts >= PRIVATE_MODEL_EXIT_MAX_MINT_ATTEMPTS) return false;
   const aiSold = position.exits.filter((item) => item.trigger === "model_exit").length;
   const codeExits = position.exits.length - aiSold;
   const unfired = position.exit.takeProfitLevels.length - position.takeProfitFired.length;
-  return codeExits + Math.max(attempts, aiSold) + 1 + unfired + 1 <= MAX_EXITS;
+  // (c) with k more attempts: codeExits + max(attempts, aiSold) + k + unfired + 1 <= MAX_EXITS (k = 1 is the room's own check).
+  const headroom = MAX_EXITS - codeExits - Math.max(attempts, aiSold) - unfired - 1;
+  return Math.max(0, Math.min(PRIVATE_MODEL_EXIT_MAX_ATTEMPTS - attempts, PRIVATE_MODEL_EXIT_MAX_MINT_ATTEMPTS - mintAttempts, headroom));
 }
 
 /** Deterministic id of the position one completed buy opened. */

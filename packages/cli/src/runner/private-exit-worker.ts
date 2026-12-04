@@ -98,8 +98,9 @@
  * Delivery 3b T9 (D-20261127-17, one executor): a review only proposes (propose(); refused while PRIVATE_MODEL_EXITS_ENABLED and the seam are
  * off). This worker sells an AI sell through the same path on its own valuation, and only when that valuation gave `none`: any code exit
  * decision drops the proposal first. An AI sell never calls #fail and never backs off a valuation; a refused one pauses AI sells of that
- * position for PRIVATE_MODEL_EXIT_PAUSE_MS. Review B RB-1: the daemon's review allowance (modelSellAllowed) is read again at propose() and
- * right before an AI sell begins; false drops the agent's proposals. Proposals, pauses and outcomes are memory only. A recorded or pending `model_exit` is finished by
+ * position for PRIVATE_MODEL_EXIT_PAUSE_MS. Review B RB-1: the daemon's review allowance (modelSellAllowance) is read again at propose() and
+ * right before an AI sell begins; anything but `allowed` drops the agent's proposals. Review B recheck O1: so do a gate refusal and a change of
+ * the runtime version a proposal was accepted under. Proposals, pauses and outcomes are memory only. A recorded or pending `model_exit` is finished by
  * the usual build, submission and settlement whatever the switches (D-20261202-06). */
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -111,9 +112,10 @@ import { privateExecutionGate, PRIVATE_EXECUTION_CAPABILITIES, type PrivateExecu
 import type { PrivateExecutionIntent, PrivateExecutionIntents } from "./private-execution-intents.js";
 import type { PrivateExitBuildInput, PrivateExitBuildOutcome } from "./private-exit-build.js";
 import { evaluatePrivateExit, privateExitHeadroomBps, privateExitNormLamports, privateExitSnapshotValid, privateModelExitDrifted, privateModelExitProposal,
-  privateModelExitUnits, recheckPrivateModelExit, recheckPrivatePartialExit, PRIVATE_EXIT_VALUATION_MAX_SKEW_MS, PRIVATE_MODEL_EXIT_PAUSE_MS,
+  privateModelExitUnits, privateReviewAllowanceCode, recheckPrivateModelExit, recheckPrivatePartialExit, PRIVATE_EXIT_VALUATION_MAX_SKEW_MS, PRIVATE_MODEL_EXIT_PAUSE_MS,
   PRIVATE_MODEL_EXIT_PROPOSAL_MAX_AGE_MS, type PrivateExitDecision, type PrivateExitTrigger, type PrivateExitValuation, type PrivateModelExitCode,
-  type PrivateModelExitDrop, type PrivateModelExitProposal, type PrivateModelExitRefusal } from "./private-exit-triggers.js";
+  type PrivateModelExitDrop, type PrivateModelExitProposal, type PrivateModelExitRefusal, type PrivateReviewAllowance } from "./private-exit-triggers.js";
+import { PRIVATE_CHAT_EXIT_ID } from "./private-chat-exits.js";
 import { privateBuyTokenCredit } from "./private-position-facts.js";
 import { PrivateBrainStoreError } from "./private-brain-store.js";
 import { PrivatePositionError, privateModelExitRoom, privatePositionId, PRIVATE_POSITION_MAX_SLIPPAGE_BPS, PRIVATE_POSITIONS_MAX_ACTIVE, type PrivatePosition,
@@ -129,6 +131,7 @@ import type { RunnerRuntimeActiveLease } from "./runtime-bridge.js";
 import { addRunnerAgent } from "./agent-roster.js";
 import { privateDcaJobId } from "./private-dca.js";
 import type { PrivateDcaAdd } from "./private-dca-store.js";
+import { privateAdhocJobId, type PrivateAdhocBuy } from "./private-adhoc-store.js";
 import { privateCappedExit, privateEffectiveExit, type PrivateGuardrailStop } from "./private-effective-plan.js";
 
 /** K1b DCA hooks (private-dca-store.ts, private-dca-worker.ts); absent: no DCA, every buy opens through its intent as before. */
@@ -141,6 +144,17 @@ export interface PrivateExitDcaHooks {
    * blocks the exit (the DCA worker also ends it from the pending exit). */
   protectiveExit(agentId: string, mint: string, trigger: "stop_loss" | "trailing_stop"): void;
   /** True while a DCA add of the agent is running (it holds sells like a running signal intent); a throw holds nothing. */
+  running(agentId: string): boolean;
+}
+
+/** Agent language layer L7 one-off buy hooks (private-adhoc-store.ts, private-adhoc-worker.ts). Wired whatever the switches (D-20261202-06):
+ * a landed one-off buy always opens its position, with its stop-loss, from its durable record. Absent: no one-off buy exists. */
+export interface PrivateExitAdhocHooks {
+  /** The durable one-off buy of a buy reservation, undefined when that buy is none; a throw is unavailable (transient). */
+  buy(agentId: string, reservationId: string): PrivateAdhocBuy | undefined;
+  /** The buy's own lot opened (submitted -> opened). A throw is ignored: the one-off buy worker reconciles it from the position ledger. */
+  opened(agentId: string, reservationId: string, units: string): void;
+  /** True while a one-off buy of the agent is running (it holds sells like a running signal intent); a throw holds nothing. */
   running(agentId: string): boolean;
 }
 
@@ -255,6 +269,8 @@ export interface PrivateExitWorkerOptions {
   capabilities?: PrivateExecutionCapabilities;
   /** K1b DCA (see PrivateExitDcaHooks). */
   dca?: PrivateExitDcaHooks;
+  /** L7 one-off buys (see PrivateExitAdhocHooks). */
+  adhoc?: PrivateExitAdhocHooks;
   /** A2 T6 (plan sections 2.4-2.5): the sealed stop-loss guardrail (never the untagged local file values: a same-user edit can never start a
    * sell) and the stop-loss source of `ruleRevisionId` (null when not asked or unknown). An opening position gets the section 2.4 stop; every
    * evaluation uses min(snapshot, the guardrail). Null, a throw or absent (legacy, an unreadable store, a locked wallet): the snapshot alone,
@@ -264,15 +280,19 @@ export interface PrivateExitWorkerOptions {
    * worker, so propose() accepts a review's proposal. Absent: PRIVATE_JUDGMENT_CAPABILITIES (off), and propose() refuses every proposal.
    * Nothing else here reads it: a recorded or pending `model_exit` is finished (built, submitted, settled, held) whatever it says. */
   modelExits?: boolean;
-  /** Review B RB-1 (D-20261202-08): whether AI sells of this agent may go on now, the daemon's review allowance (live_armed, idle, and not
-   * held by arming for unsealed owner settings or in the exits-only form of D-20261129-29). Read by propose() and again right before an AI sell
-   * begins; false or a throw drops every AI sell proposal of the agent (`reviews_held`), so only its code exits act. Code exits never read it.
-   * Absent (specs only): AI sells are not held by it. */
-  modelSellAllowed?(agentId: string): boolean;
+  /** Review B RB-1 (D-20261202-08): whether AI sells of this agent may go on now, the daemon's review allowance (privateReviewAllowance:
+   * live_armed, idle, and not held by arming for unsealed owner settings or in the exits-only form of D-20261129-29). Read by propose() and
+   * again right before an AI sell begins; anything but `allowed` drops every AI sell proposal of the agent, so only its code exits act:
+   * `held` records `reviews_held`, `stopped` (and a throw) `agent_changed` (review B recheck N1). Code exits never read it. Absent (specs
+   * only): AI sells are not held by it. */
+  modelSellAllowance?(agentId: string): PrivateReviewAllowance;
+  /** Review I1: whether the standing chat exit `exitId` is still bound to the position with that share now (the brain's verified
+   * instructions). Read right before an AI sell citing a `cx_` id acts; a throw, false or absent drops it (`chat_exit_gone`). */
+  chatExitStanding?(agentId: string, positionId: string, exitId: string, sellBps: number): boolean;
 }
 /** T9: what propose() answers (process-local; the proposal itself is kept in memory only and never stored or reported off the runner). */
 export type PrivateModelExitProposeResult = { readonly accepted: true }
-  | { readonly accepted: false; readonly reason: PrivateModelExitRefusal | "ai_sells_paused" | "reviews_held" | "model_exit_limit" };
+  | { readonly accepted: false; readonly reason: PrivateModelExitRefusal | "ai_sells_paused" | "reviews_held" | "agent_changed" | "model_exit_limit" };
 /** T9: the last AI sell outcome of one position (process-local; its owner text is PRIVATE_MODEL_EXIT_TEXT). */
 export interface PrivateModelExitOutcome { code: PrivateModelExitCode; atMs: number }
 /** K1b DCA: the last complete valuation of one position (net of the platform fee), process-local. */
@@ -303,8 +323,9 @@ interface AgentState {
   deferred: Set<string>;
   /** K1b DCA: the last complete valuation per position (the dip trigger reads it; no extra assessment). */
   valuations: Map<string, PrivateExitLastValuation>;
-  /** T9: one live proposal per position (the newest wins), with its receipt time; memory only, so a restart drops them (a hold). */
-  proposals: Map<string, { proposal: PrivateModelExitProposal; receivedAt: number }>;
+  /** T9: one live proposal per position (the newest wins), with its receipt time; memory only, so a restart drops them (a hold). Review B
+   * recheck O1: with the runtime version it was accepted under (any arm, pause, resume, disarm or stop changes it). */
+  proposals: Map<string, { proposal: PrivateModelExitProposal; receivedAt: number; version: number }>;
   /** T9: positions whose AI sells are paused after a refused one, until this monotonic time (code exits never pause). */
   modelPaused: Map<string, number>;
   /** T9: the last AI sell outcome per position (wall-clock time, for readback). */
@@ -363,15 +384,54 @@ export class PrivateExitWorker {
   }
   /** T9: whether a new AI sell may start (PRIVATE_MODEL_EXITS_ENABLED, or this worker's test seam), on a build with the exits capability. */
   #modelExits(): boolean { return this.#exits() && (this.#options.modelExits ?? PRIVATE_JUDGMENT_CAPABILITIES.modelExits) === true; }
-  /** RB-1: the daemon's review allowance (PrivateExitWorkerOptions.modelSellAllowed); a throw is false (fail closed), absent is true. */
-  #modelSellAllowed(agentId: string): boolean {
-    const allowed = this.#options.modelSellAllowed;
-    if (!allowed) return true;
-    try { return allowed(agentId) === true; } catch { return false; }
+  /** RB-1: the daemon's review allowance (PrivateExitWorkerOptions.modelSellAllowance); a throw or an unknown answer is `stopped` (fail
+   * closed), absent is `allowed`. */
+  #modelSellAllowance(agentId: string): PrivateReviewAllowance {
+    const allowance = this.#options.modelSellAllowance;
+    if (!allowance) return "allowed";
+    try {
+      const value = allowance(agentId);
+      return value === "allowed" || value === "held" ? value : "stopped";
+    } catch { return "stopped"; }
+  }
+  /** Review B recheck O1: the agent's runtime version now; null when it cannot be read. */
+  #runtimeVersion(agentId: string): number | null {
+    try {
+      const version = this.#options.readRuntime(agentId)?.version;
+      return typeof version === "number" && Number.isSafeInteger(version) ? version : null;
+    } catch { return null; }
   }
   /** RB-1: drops every live AI sell proposal of the agent (nothing sold, nothing paused), each recorded with `outcome`. */
-  #dropModelProposals(state: AgentState, outcome: "reviews_held"): void {
+  #dropModelProposals(state: AgentState, outcome: "reviews_held" | "agent_changed"): void {
     for (const id of [...state.proposals.keys()]) { state.proposals.delete(id); this.#modelOutcome(state, id, outcome); }
+  }
+  /** Review I1: whether an AI sell may still act on the rule it cites. A sell rule of the strategy (no `cx_` id) always stands here; a
+   * standing chat exit stands only while it is still bound to this position with this share (PrivateExitWorkerOptions.chatExitStanding). A
+   * throw, a non-true answer or no reader is gone (fail closed). */
+  #chatExitStands(agentId: string, positionId: string, exitRuleId: string, sellBps: number): boolean {
+    if (!PRIVATE_CHAT_EXIT_ID.test(exitRuleId)) return true;
+    const read = this.#options.chatExitStanding;
+    if (!read) return false;
+    try { return read(agentId, positionId, exitRuleId, sellBps) === true; } catch { return false; }
+  }
+  /** Review I1: the owner withdrew standing chat exits: every live AI sell proposal citing one of `exitIds` (`all`: any chat exit) is dropped,
+   * recorded `chat_exit_gone` (process-local; nothing sold, nothing paused). Never throws. */
+  dropChatExitProposals(agentId: string, exitIds: readonly string[] | "all"): void {
+    const state = this.#states.get(agentId);
+    if (!state) return;
+    for (const [id, entry] of [...state.proposals]) {
+      const cited = entry.proposal.exitRuleId;
+      if (PRIVATE_CHAT_EXIT_ID.test(cited) && (exitIds === "all" || exitIds.includes(cited))) {
+        state.proposals.delete(id); this.#modelOutcome(state, id, "chat_exit_gone");
+      }
+    }
+  }
+  /** Review B recheck O1: drops every live AI sell proposal of the agent accepted under another runtime version than `version` (null: the
+   * version cannot be read, so all of them), recorded `agent_changed`. Code exits never read it. */
+  #dropChangedProposals(state: AgentState, version: number | null): void {
+    for (const [id, entry] of [...state.proposals]) {
+      if (version === null || entry.version !== version) { state.proposals.delete(id); this.#modelOutcome(state, id, "agent_changed"); }
+    }
   }
 
   /** Daemon start, after S4 start recovery. Without the exits capability (the exits-off rollback build) this schedules nothing. */
@@ -449,20 +509,31 @@ export class PrivateExitWorker {
    * Refused (nothing kept) while model exits are off (PRIVATE_MODEL_EXITS_ENABLED and the seam), for a proposal outside the closed shape
    * (privateModelExitProposal: a share of 2500, 5000 or 10000 and an `exitRuleId` of the rule-id shape, never decided on), while the
    * position's AI sells are paused, and unless the position is open, AI-mode, with no pending exit and exactly the units the review saw.
-   * Review B: refused `reviews_held` (dropping every proposal of the agent) while the daemon's review allowance reads false (RB-1), and
+   * Review B: refused (dropping every proposal of the agent) while the daemon's review allowance is not `allowed` (RB-1; `reviews_held` for
+   * the held forms, `agent_changed` otherwise, recheck N1) or the runtime version cannot be read (O1: a kept proposal carries it), and
    * `model_exit_limit` when beginExit would refuse the AI sell (privateModelExitRoom, RB-2).
+   * Review A A1-O1: with `reviewedUnder` (the runtime version the review started under, the daemon's reviewer passes it), a proposal whose
+   * review spanned a disarm and a clean re-arm (or any other runtime change) is refused `agent_changed` (nothing kept, nothing paused).
    * Otherwise it is kept in memory (one per position, the newest wins) and acted on only by a later valuation of this worker that gives
    * `none` (no code exit applies), with no sell hold, while it is live (PRIVATE_MODEL_EXIT_PROPOSAL_MAX_AGE_MS, the same remaining units,
    * within PRIVATE_MODEL_EXIT_DRIFT_BPS). Never throws. */
-  propose(agentId: string, value: unknown): PrivateModelExitProposeResult {
+  propose(agentId: string, value: unknown, reviewedUnder?: number): PrivateModelExitProposeResult {
     const refuse = (reason: Extract<PrivateModelExitProposeResult, { accepted: false }>["reason"]): PrivateModelExitProposeResult =>
       Object.freeze({ accepted: false as const, reason });
     if (this.#closed || !this.#modelExits()) return refuse("model_exits_off");
     const proposal = privateModelExitProposal(value);
     if (!proposal || !this.#options.agentIds.includes(agentId)) return refuse("proposal_invalid");
     const state = this.#state(agentId);
-    // RB-1: the review allowance may have ended while the review ran (exits-only, held for unsealed settings, disarmed, busy).
-    if (!this.#modelSellAllowed(agentId)) { this.#dropModelProposals(state, "reviews_held"); return refuse("reviews_held"); }
+    // RB-1: the review allowance may have ended while the review ran (exits-only, held for unsealed settings, disarmed, busy). N1: only the
+    // held forms record `reviews_held` (the stop-loss and take-profit still act there); anything else is `agent_changed`.
+    const allowance = this.#modelSellAllowance(agentId);
+    if (allowance !== "allowed") { const code = privateReviewAllowanceCode(allowance); this.#dropModelProposals(state, code); return refuse(code); }
+    // O1: the proposal is bound to the runtime version it is accepted under; an unreadable one keeps nothing.
+    const version = this.#runtimeVersion(agentId);
+    if (version === null) { this.#dropModelProposals(state, "agent_changed"); return refuse("agent_changed"); }
+    this.#dropChangedProposals(state, version);
+    // A1-O1: the review itself started under another runtime version (a disarm and re-arm during its model call): refused, nothing kept.
+    if (reviewedUnder !== undefined && reviewedUnder !== version) return refuse("agent_changed");
     if (this.#monotonic() < (state.modelPaused.get(proposal.positionId) ?? -Infinity)) return refuse("ai_sells_paused");
     let position: PrivatePosition | undefined; let positions: readonly PrivatePosition[];
     try {
@@ -472,8 +543,14 @@ export class PrivateExitWorker {
       || position.remainingUnits !== proposal.remainingUnitsSeen) return refuse("position_not_reviewable");
     // RB-2: beginExit would refuse it (no attempt left for the position or the mint, or no headroom): nothing is kept, nothing pauses.
     if (!privateModelExitRoom(position, positions, this.#now())) return refuse("model_exit_limit");
-    state.proposals.set(proposal.positionId, { proposal, receivedAt: this.#monotonic() });
+    state.proposals.set(proposal.positionId, { proposal, receivedAt: this.#monotonic(), version });
     return Object.freeze({ accepted: true as const });
+  }
+  /** Review B recheck O2 (read-only): true while AI sells of the position are paused after a refused one (PRIVATE_MODEL_EXIT_PAUSE_MS); the
+   * reviewer skips such a position when it picks one to review (it still counts for the budget keep, the capacity hold and M8). */
+  modelSellsPaused(agentId: string, positionId: string): boolean {
+    const until = this.#states.get(agentId)?.modelPaused.get(positionId);
+    return until !== undefined && this.#monotonic() < until;
   }
   /** T9: the last AI sell outcome of a position (process-local), undefined before one. */
   modelExitOutcome(agentId: string, positionId: string): PrivateModelExitOutcome | undefined {
@@ -538,11 +615,19 @@ export class PrivateExitWorker {
       ? [{ reservationId: item.reservationId, tokenMint: item.swap.outputMint }] : []);
     return o.positions.recordManagedFrom(agentId, buys, this.#now());
   }
+  /** The exit choke point. Review B recheck O1: every refusal (disarm, stop, a non-idle or unreadable runtime, ...) also drops every live AI
+   * sell proposal of the agent (`agent_changed`), so none outlives a disarm and a clean re-arm; nothing else changes for the code exits. */
   #gate(agentId: string): PrivateExecutionGateRefusal | null {
-    let runtime: RunnerAgentState | undefined; let facts: PrivateExecutionLiveFacts | undefined;
-    try { runtime = this.#options.readRuntime(agentId); } catch { return "runtime_unavailable"; }
-    try { facts = this.#options.readFacts(agentId); } catch { facts = undefined; }
-    return privateExecutionGate(runtime, { step: "exit_build", agentId, facts }, this.#options.capabilities ?? PRIVATE_EXECUTION_CAPABILITIES);
+    const check = (): PrivateExecutionGateRefusal | null => {
+      let runtime: RunnerAgentState | undefined; let facts: PrivateExecutionLiveFacts | undefined;
+      try { runtime = this.#options.readRuntime(agentId); } catch { return "runtime_unavailable"; }
+      try { facts = this.#options.readFacts(agentId); } catch { facts = undefined; }
+      return privateExecutionGate(runtime, { step: "exit_build", agentId, facts }, this.#options.capabilities ?? PRIVATE_EXECUTION_CAPABILITIES);
+    };
+    const blocked = check();
+    const state = blocked ? this.#states.get(agentId) : undefined;
+    if (state && state.proposals.size > 0) this.#dropModelProposals(state, "agent_changed");
+    return blocked;
   }
 
   /** One pass; true when it used its whole valuation budget and positions remain (the next pass should follow at once). */
@@ -577,6 +662,12 @@ export class PrivateExitWorker {
       try { running = o.dca.running(agentId); } catch { running = false; }
       if (running) sellHold = "wallet_busy";
     }
+    // L7: a running one-off buy holds sells like a running signal intent (its reservation, once made, holds them too).
+    if (sellHold === null && o.adhoc) {
+      let running = false;
+      try { running = o.adhoc.running(agentId); } catch { running = false; }
+      if (running) sellHold = "wallet_busy";
+    }
     let positions: readonly PrivatePosition[];
     try { positions = o.positions.positions(agentId); } catch { note("state_unavailable"); return false; }
     // Process-local bookkeeping stays bounded by the ledger's own bound.
@@ -590,6 +681,9 @@ export class PrivateExitWorker {
     for (const id of [...state.proposals.keys()]) if (!known.has(id)) state.proposals.delete(id);
     for (const id of [...state.modelPaused.keys()]) if (!known.has(id)) state.modelPaused.delete(id);
     for (const id of [...state.modelOutcomes.keys()]) if (!known.has(id)) state.modelOutcomes.delete(id);
+    // Review B recheck O1: a proposal accepted under another runtime version (a disarm and re-arm, a pause or resume between two passes) is
+    // dropped; only AI sell proposals are touched here.
+    if (state.proposals.size > 0) this.#dropChangedProposals(state, this.#runtimeVersion(agentId));
     // T9: a proposal is live for PRIVATE_MODEL_EXIT_PROPOSAL_MAX_AGE_MS only, also while its position is held, pending or not valued `none`
     // (it would otherwise keep ranking that position first).
     const received = this.#monotonic(); const seen = this.#now();
@@ -739,6 +833,10 @@ export class PrivateExitWorker {
     // An unreadable DCA store never keeps a signal buy (one its intent names) from opening its position and stop-loss.
     let dcaAdd: PrivateDcaAdd | undefined; let dcaUnavailable = false;
     if (o.dca) { try { dcaAdd = o.dca.add(agentId, attempt.reservationId); } catch { dcaUnavailable = true; } }
+    // L7: a one-off buy opens its OWN lot from its durable record (the head's exit snapshot taken when it was made, its buy digest, slippage
+    // and AI-mode head), never from an intent. An unreadable store never keeps a signal buy or a DCA add from opening its position.
+    let adhocBuy: PrivateAdhocBuy | undefined; let adhocUnavailable = false;
+    if (o.adhoc && !dcaAdd) { try { adhocBuy = o.adhoc.buy(agentId, attempt.reservationId); } catch { adhocUnavailable = true; } }
     let exit: unknown; let slippage: number | null; let planHex: string;
     // Delivery 3a-2 (T5b): a buy of an AI judgment plan (v2) opens a position that records its origin and the plan's rule revision.
     let judgment: { ruleRevisionId: string } | undefined;
@@ -751,6 +849,21 @@ export class PrivateExitWorker {
         || reservation.amountLamports !== swap.grossInLamports || reservation.planDigest !== dcaAdd.planDigest)) return permanent("reservation_mismatch");
       // A2 T6: the add recorded its effective exit when it was created; only a guardrail tightened since lowers it further.
       exit = this.#openingExit(agentId, structuredClone(dcaAdd.exit), null); slippage = dcaAdd.slippageBps; planHex = dcaAdd.planDigest;
+    } else if (adhocBuy) {
+      // Running or held: the buy's outcome is not recorded yet (the one-off buy worker records it from the journal); retried.
+      if (adhocBuy.state === "running" || adhocBuy.state === "held") return transient("adhoc_buy_unsettled");
+      if ((adhocBuy.state !== "submitted" && adhocBuy.state !== "opened") || (adhocBuy.attemptKey !== null && adhocBuy.attemptKey !== attempt.attemptKey)
+        || adhocBuy.mint !== swap.outputMint || adhocBuy.walletAddress !== attempt.walletAddress || adhocBuy.amountLamports !== swap.grossInLamports) {
+        return permanent("adhoc_buy_mismatch");
+      }
+      if (reservation && (reservation.state !== "committed" || reservation.jobId !== privateAdhocJobId(adhocBuy.buyDigest)
+        || reservation.walletAddress !== attempt.walletAddress || reservation.amountLamports !== swap.grossInLamports
+        || reservation.planDigest !== adhocBuy.buyDigest)) return permanent("reservation_mismatch");
+      // D-20261202-16: the position always opens with the head's exits and the owner's stop (the record holds the effective exit of its
+      // head; only a guardrail tightened since lowers the stop), as an AI-mode position of the plan's head (design 2.4: the existing T5b keys,
+      // no new ledger key).
+      exit = this.#openingExit(agentId, structuredClone(adhocBuy.exit), null); slippage = adhocBuy.slippageBps;
+      planHex = adhocBuy.buyDigest; judgment = { ruleRevisionId: adhocBuy.ruleRevisionId };
     } else {
       // Provenance: the intent that recorded exactly this attempt, then its job and resolved plan.
       let intents: readonly PrivateExecutionIntent[];
@@ -759,7 +872,8 @@ export class PrivateExitWorker {
       // A DCA reservation whose add record is gone has no provenance left: named apart from a signal buy's missing intent.
       if (!intent) {
         if (dcaUnavailable) return transient("dca_unavailable");
-        return permanent(reservation?.jobId.startsWith("dca:") ? "dca_add_missing" : "intent_missing");
+        if (adhocUnavailable) return transient("adhoc_unavailable");
+        return permanent(reservation?.jobId.startsWith("dca:") ? "dca_add_missing" : reservation?.jobId.startsWith("adhoc:") ? "adhoc_buy_missing" : "intent_missing");
       }
       const planDigest = intent.planDigest;
       if (intent.state !== "submitted" || planDigest === null || !PLAN_DIGEST.test(planDigest)) return permanent("intent_mismatch");
@@ -803,6 +917,7 @@ export class PrivateExitWorker {
       return TRANSIENT_POSITION_ERRORS.includes(error.code) ? transient(`position:${error.code}`) : permanent(`position:${error.code}`);
     }
     if (dcaAdd) { try { o.dca?.opened(agentId, dcaAdd.reservationId, credit.units); } catch { /* Reconciled by the DCA worker. */ } }
+    if (adhocBuy) { try { o.adhoc?.opened(agentId, adhocBuy.reservationId, credit.units); } catch { /* Reconciled by the one-off buy worker. */ } }
     return null;
   }
 
@@ -928,22 +1043,41 @@ export class PrivateExitWorker {
     if (drifted) return drop("review_drifted");
     // F2 Step 1: the wallet is held: the proposal stays (until it is no longer live) and the position is valued first again.
     if (sellHold !== null) { state.deferred.add(id); state.reason = code(`deferred:${sellHold}`); return "next"; }
-    // RB-1 (D-20261202-08): reviews ended since the proposal (exits-only, held for unsealed settings): only the code exits act.
-    if (!this.#modelSellAllowed(agentId)) { this.#dropModelProposals(state, "reviews_held"); state.reason = "model_exit:reviews_held"; return "next"; }
+    // RB-1 (D-20261202-08): reviews ended since the proposal (exits-only, held for unsealed settings: `reviews_held`; disarmed, stopped or
+    // unknown: `agent_changed`, N1): only the code exits act.
+    const allowance = this.#modelSellAllowance(agentId);
+    if (allowance !== "allowed") {
+      const outcome = privateReviewAllowanceCode(allowance);
+      this.#dropModelProposals(state, outcome); state.reason = `model_exit:${outcome}`; return "next";
+    }
+    // O1: the runtime moved since the proposal was accepted (a disarm and re-arm included).
+    if (this.#runtimeVersion(agentId) !== entry.version) return drop("agent_changed");
+    // Review I1: the standing chat exit it cites is read again before it acts (withdrawn, unbound or unreadable: dropped).
+    if (!this.#chatExitStands(agentId, id, proposal.exitRuleId, proposal.sellBps)) return drop("chat_exit_gone");
     state.proposals.delete(id);
     let units: string;
     try { units = privateModelExitUnits(position.remainingUnits, proposal.sellBps); } catch { return drop("review_changed"); }
     const sell: Extract<PrivateExitDecision, { action: "sell" }> = Object.freeze({ action: "sell", trigger: "model_exit", units, level: null,
       trailing: decision.trailing });
-    await this.#sell(agentId, state, position, sell, valued, signal, exit, proposal.seenNormLamports);
+    await this.#sell(agentId, state, position, sell, valued, signal, exit, { seenNormLamports: proposal.seenNormLamports, version: entry.version,
+      exitRuleId: proposal.exitRuleId, sellBps: proposal.sellBps });
     return "stop";
   }
   #modelOutcome(state: AgentState, positionId: string, outcome: PrivateModelExitCode): void {
     state.modelOutcomes.set(positionId, { code: outcome, atMs: this.#now() });
   }
   /** T9: a refused AI sell (B1): never #fail and never a valuation back-off (the stop-loss keeps its schedule); AI sells of this position
-   * pause for PRIVATE_MODEL_EXIT_PAUSE_MS (process-local). */
-  #modelRefused(state: AgentState, positionId: string, outcome: "sell_refused" | "model_exit_limit", detail: string): void {
+   * pause for PRIVATE_MODEL_EXIT_PAUSE_MS (process-local). Review A A1-N1: a `sell_refused` re-reads the review allowance and the runtime
+   * version first; once the agent is disarmed, stopped, busy or unreadable (`stopped`), or its version is no longer the one the proposal was
+   * accepted under (`reviewedVersion`), it records `agent_changed` instead, with no pause, so a disarmed agent never shows "your stop-loss and
+   * take-profit still act". `sell_refused` stays for an agent still allowed or held. `model_exit_limit` is unchanged. */
+  #modelRefused(agentId: string, state: AgentState, positionId: string, outcome: "sell_refused" | "model_exit_limit", detail: string,
+    reviewedVersion: number | undefined): void {
+    if (outcome === "sell_refused" && (this.#modelSellAllowance(agentId) === "stopped" || this.#runtimeVersion(agentId) !== reviewedVersion)) {
+      this.#modelOutcome(state, positionId, "agent_changed");
+      state.reason = code(`model_exit:agent_changed:${detail}`);
+      return;
+    }
     state.modelPaused.set(positionId, this.#monotonic() + PRIVATE_MODEL_EXIT_PAUSE_MS);
     this.#modelOutcome(state, positionId, outcome);
     state.reason = code(`model_exit:${outcome}:${detail}`);
@@ -967,18 +1101,21 @@ export class PrivateExitWorker {
     try { return privateEffectiveExit(exit, stop); } catch { return exit; }
   }
 
-  /** The one exit path, for a code exit and (T9) an AI sell (`model_exit`, with the reviewed normalised value `seenNormLamports`). An AI sell
+  /** The one exit path, for a code exit and (T9) an AI sell (`model_exit`, with the reviewed normalised value `seenNormLamports` and, review B
+   * recheck O1, the runtime version its proposal was accepted under). An AI sell
    * differs only in: its partial re-check (recheckPrivateModelExit: still `none`, still inside the drift bound), no DCA hook (only a stop-loss
    * or trailing stop ends a DCA campaign), and no #fail: a refusal pauses its AI sells instead (#modelRefused) and never backs off the
    * position's valuation, so its stop-loss keeps its schedule. A build that did not validate is cleared exactly as for a code exit. */
   async #sell(agentId: string, state: AgentState, position: PrivatePosition, decision: Extract<PrivateExitDecision, { action: "sell" }>,
-    valued: RunnerSolanaSellAssessment, signal: AbortSignal, exit: PrivatePosition["exit"], seenNormLamports?: string): Promise<void> {
+    valued: RunnerSolanaSellAssessment, signal: AbortSignal, exit: PrivatePosition["exit"],
+    reviewed?: { seenNormLamports: string; version: number; exitRuleId: string; sellBps: number }): Promise<void> {
     const o = this.#options; const positionId = position.positionId;
     const model = decision.trigger === "model_exit";
-    if (model && seenNormLamports === undefined) { state.reason = "model_exit:review_changed"; return; }
+    const seenNormLamports = reviewed?.seenNormLamports;
+    if (model && reviewed === undefined) { state.reason = "model_exit:review_changed"; return; }
     // A refused exit: a code exit backs off (F5 caps a protective one lower); an AI sell pauses its AI sells and backs off nothing.
     const refused = (reason: string, limit = false): void => {
-      if (model) this.#modelRefused(state, positionId, limit ? "model_exit_limit" : "sell_refused", reason);
+      if (model) this.#modelRefused(agentId, state, positionId, limit ? "model_exit_limit" : "sell_refused", reason, reviewed?.version);
       else this.#fail(state, positionId, reason, decision.trigger);
     };
     // The exit names an assessment of exactly its units: a partial sell needs a second, fresh one.
@@ -1027,10 +1164,24 @@ export class PrivateExitWorker {
       state.reason = "exit_changed"; return;
     }
     const blocked = this.#gate(agentId);
-    if (blocked) { state.reason = code(`gate:${blocked}`); return; }
-    // RB-1: an AI sell re-reads the review allowance right before it is recorded (a partial one awaited a second assessment since #model).
-    if (model && !this.#modelSellAllowed(agentId)) {
-      this.#modelOutcome(state, positionId, "reviews_held"); this.#dropModelProposals(state, "reviews_held"); state.reason = "model_exit:reviews_held"; return;
+    if (blocked) {
+      // O1: the consumed AI sell is dropped with the agent's live proposals (#gate dropped those).
+      if (model) this.#modelOutcome(state, positionId, "agent_changed");
+      state.reason = code(`gate:${blocked}`); return;
+    }
+    // RB-1: an AI sell re-reads the review allowance right before it is recorded (a partial one awaited a second assessment since #model);
+    // N1: `reviews_held` only for the held forms, `agent_changed` otherwise. O1: and the runtime version its proposal was accepted under.
+    if (model) {
+      const allowance = this.#modelSellAllowance(agentId);
+      const outcome = allowance !== "allowed" ? privateReviewAllowanceCode(allowance)
+        : this.#runtimeVersion(agentId) !== reviewed?.version ? "agent_changed" : null;
+      if (outcome !== null) {
+        this.#modelOutcome(state, positionId, outcome); this.#dropModelProposals(state, outcome); state.reason = `model_exit:${outcome}`; return;
+      }
+      // Review I1: a cited chat exit is read again right before the sell is recorded (withdrawn, unbound or unreadable: dropped).
+      if (reviewed && !this.#chatExitStands(agentId, positionId, reviewed.exitRuleId, reviewed.sellBps)) {
+        this.#modelOutcome(state, positionId, "chat_exit_gone"); state.reason = "model_exit:chat_exit_gone"; return;
+      }
     }
     // K1b DCA: a stop-loss or trailing stop of the mint ends its DCA campaign for good, before the exit is recorded (never an AI sell).
     if (o.dca && (decision.trigger === "stop_loss" || decision.trigger === "trailing_stop")) {
@@ -1051,7 +1202,7 @@ export class PrivateExitWorker {
       this.#clearUnsigned(agentId, positionId, reservationId, built.outcome === "refused" ? `build_${built.reason}` : "build_outcome_unknown");
       // M2: waiting for the wallet lock is not a refusal of this exit; the next pass retries without backoff (an AI sell is consumed).
       if (built.outcome === "refused" && WALLET_WAITS.includes(built.reason)) {
-        if (model) { this.#modelRefused(state, positionId, "sell_refused", `build:${built.reason}`); return; }
+        if (model) { this.#modelRefused(agentId, state, positionId, "sell_refused", `build:${built.reason}`, reviewed?.version); return; }
         state.reason = code(`build:${built.reason}`); return;
       }
       refused(built.outcome === "refused" ? `build:${built.stage}:${built.reason}` : "build:unknown");
@@ -1063,7 +1214,7 @@ export class PrivateExitWorker {
     if (submitted.outcome === "journaled") { if (!model) state.failures.delete(positionId); state.reason = null; return; }
     if (submitted.outcome === "refused") {
       if (WALLET_WAITS.includes(submitted.reason)) {
-        if (model) { this.#modelRefused(state, positionId, "sell_refused", `submit:${submitted.reason}`); return; }
+        if (model) { this.#modelRefused(agentId, state, positionId, "sell_refused", `submit:${submitted.reason}`, reviewed?.version); return; }
         state.reason = code(`submit:${submitted.reason}`); return;
       }
       refused(`submit:${submitted.reason}`); return;

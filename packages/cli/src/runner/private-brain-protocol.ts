@@ -5,8 +5,8 @@ import { isPrivateBrainModelId, isPrivateBrainProvider, type PrivateBrainProvide
 import { BEHAVIOR_RULE_READING_REFUSALS, BEHAVIOR_RULE_READING_SCHEMA, parseBehaviorRuleReadings, type BehaviorRuleReading,
   type BehaviorRuleReadingConflict, type BehaviorRuleReadingRefusal } from "@balchemyai/agent-rules";
 import { PRIVATE_READINGS_FAILURES, PRIVATE_READINGS_MAX_STATEMENTS, privateReadingsTripwire, type PrivateReadingsFailure, type PrivateReadingsTripwire } from "./private-readings.js";
-import { isPrivateChatPlanDigest, isPrivateChatPlanId, parsePrivateChatPlanRecord, PRIVATE_CHAT_PLAN_REFUSALS, type PrivateChatPlanRecord,
-  type PrivateChatPlanRefusal } from "./private-chat-plans.js";
+import { isPrivateChatPlanDigest, isPrivateChatPlanId, parsePrivateChatPlanRecord, PRIVATE_CHAT_PLAN_EXIT_DATA, PRIVATE_CHAT_PLAN_REFUSALS,
+  type PrivateChatPlanExitData, type PrivateChatPlanRecord, type PrivateChatPlanRefusal } from "./private-chat-plans.js";
 
 export const MAX_PRIVATE_BRAIN_TEXT_BYTES = 8 * 1024;
 export const PRIVATE_BRAIN_ERRORS = [
@@ -47,7 +47,37 @@ export type PrivateBrainRequest = PrivateBrainChatCreateRequest
   /** Agent language layer L5 (design 2.7; D-20261129-31): read one stored chat plan, or the owner's typed RUN of its read-only steps, bound to
    * the plan digest on screen. Refused before any store, model or budget is touched while PRIVATE_CHAT_PLANS_ENABLED is off. */
   | (PrivateBrainBinding & { action: "plan_read"; planId: string })
-  | (PrivateBrainBinding & { action: "plan_confirm"; planId: string; planDigest: string });
+  | (PrivateBrainBinding & { action: "plan_confirm"; planId: string; planDigest: string })
+  /** D-20261130-02 gate (0), D-20261202-16: the owner's typed yes on one trading row exactly as shown (its approval digest), bound to the plan
+   * digest and the row; for a conditional exit with the owner's data choice. A raising one-shot frame: `walletPassphrase` is the trading-wallet
+   * socket proof, which only the owner's local socket carries (the daemon verifies and strips it). Unless PRIVATE_CHAT_PLANS_ENABLED and
+   * PRIVATE_ADHOC_BUYS_ENABLED are on, the daemon refuses it before the socket gate (no wallet read, no passphrase proof) and the service
+   * before any store is touched. */
+  | (PrivateBrainBinding & { action: "plan_approve"; planId: string; planDigest: string; rowIndex: number; stepId: string; approvalDigest: string;
+    typed: string; exitData: PrivateChatPlanExitData | null; walletPassphrase?: string })
+  /** Review R3-9 and R3 recheck N2: the owner withdraws one standing chat exit (`exitId`, a `cx_` id), or every stored one (`all`, the recover
+   * of a `chat_exits_unverified` hold). A raising one-shot frame like plan_approve: `walletPassphrase` is the trading-wallet socket proof
+   * (the daemon verifies and strips it) and the service writes only with the proven outcome. It only ever removes sell authority, so it is
+   * behind the chat exits switch (review I8: the daemon refuses it before any proof while chat exits are off); it writes nothing when
+   * nothing is stored. */
+  | (PrivateBrainBinding & { action: "chat_exit_withdraw"; exitId: string; walletPassphrase?: string })
+  /** Review I3: the owner's read-only list of standing chat exits (no proof; refused by the daemon while chat exits are off). */
+  | (PrivateBrainBinding & { action: "chat_exit_list" });
+/** Review R3-9: the closed refusals of a withdrawal (nothing was written). */
+export const PRIVATE_CHAT_EXIT_WITHDRAW_REFUSALS = Object.freeze(["exit_not_found", "already_withdrawn", "chat_exits_unverified",
+  "wallet_locked", "exits_unavailable"] as const);
+export type PrivateChatExitWithdrawRefusal = typeof PRIVATE_CHAT_EXIT_WITHDRAW_REFUSALS[number];
+/** Review I3: one standing chat exit as the owner's list shows it: its `cx_` id, the coin, when it applies, the share and when it was set
+ * (never the owner's words: 64 of them would not fit one frame). */
+export interface PrivateBrainChatExitItem {
+  readonly id: string; readonly mint: string; readonly after: "this_buy" | "held_position"; readonly sellBps: 2500 | 5000 | 10000;
+  readonly createdAt: number;
+}
+/** Review R3-9: a withdrawal answer: the ids withdrawn now (empty when nothing was stored), or a closed refusal. Review I3: the list answer
+ * (`standing`: at most 64, withdrawn ones left out). */
+export type PrivateBrainChatExits = { readonly state: "withdrawn"; readonly ids: readonly string[] }
+  | { readonly state: "standing"; readonly exits: readonly PrivateBrainChatExitItem[] }
+  | { readonly state: "refused"; readonly code: PrivateChatExitWithdrawRefusal };
 
 export type PrivateBrainModelState = { state: "locked"; revision: number }
   | ({ state: "ready"; revision: number; provider: PrivateBrainProvider; model: string }
@@ -87,6 +117,7 @@ export type PrivateBrainResponse = PrivateBrainBinding & (
   | { ok: true; model: PrivateBrainModelState; vault: PrivateBrainVaultState; job?: never; interpret?: never; plan?: never }
   | { ok: true; interpret: PrivateBrainInterpret; job?: never; model?: never; vault?: never; plan?: never }
   | { ok: true; plan: PrivateBrainPlan; job?: never; model?: never; vault?: never; interpret?: never }
+  | { ok: true; chatExits: PrivateBrainChatExits; job?: never; model?: never; vault?: never; interpret?: never; plan?: never }
   | { ok: false; error: PrivateBrainErrorCode }
 );
 
@@ -134,13 +165,26 @@ export function parsePrivateBrainRequest(value: unknown): PrivateBrainRequest {
       break;
     case "chat_read": case "chat_cancel":
       keys.push("jobId"); if (!isId(value.jobId)) invalid(); break;
-    case "model_status": break;
+    case "model_status": case "chat_exit_list": break;
     case "setup_interpret":
       keys.push("text"); if (!isPrivateBrainText(value.text)) invalid(); break;
     case "plan_read":
       keys.push("planId"); if (!isPrivateChatPlanId(value.planId)) invalid(); break;
     case "plan_confirm":
       keys.push("planId", "planDigest"); if (!isPrivateChatPlanId(value.planId) || !isPrivateChatPlanDigest(value.planDigest)) invalid(); break;
+    case "plan_approve":
+      keys.push("planId", "planDigest", "rowIndex", "stepId", "approvalDigest", "typed", "exitData");
+      // `typed` is bounded text only here; the service compares it with the approval word (its own refusal, with owner text).
+      if (!isPrivateChatPlanId(value.planId) || !isPrivateChatPlanDigest(value.planDigest) || !Number.isSafeInteger(value.rowIndex)
+        || (value.rowIndex as number) < 0 || (value.rowIndex as number) > 12 || typeof value.stepId !== "string" || !/^s(?:[1-9]|1[0-2])$/.test(value.stepId)
+        || !isPrivateChatPlanDigest(value.approvalDigest) || typeof value.typed !== "string" || value.typed.length > 32
+        || /[\u0000-\u001f\u007f-\u009f]/.test(value.typed)
+        || (value.exitData !== null && !(PRIVATE_CHAT_PLAN_EXIT_DATA as readonly unknown[]).includes(value.exitData))) invalid();
+      break;
+    case "chat_exit_withdraw":
+      keys.push("exitId");
+      if (typeof value.exitId !== "string" || (value.exitId !== "all" && !/^cx_[0-9a-f]{24}$/.test(value.exitId))) invalid();
+      break;
     case "model_lock":
       keys.push("expectedRevision"); if (!revision(value.expectedRevision)) invalid(); break;
     case "model_unlock":
@@ -163,7 +207,8 @@ export function parsePrivateBrainRequest(value: unknown): PrivateBrainRequest {
       break;
     default: invalid();
   }
-  if ((value.action === "model_configure" || value.action === "model_save" || value.action === "model_reselect") && Object.hasOwn(value, "walletPassphrase")) {
+  if ((value.action === "model_configure" || value.action === "model_save" || value.action === "model_reselect" || value.action === "plan_approve"
+    || value.action === "chat_exit_withdraw") && Object.hasOwn(value, "walletPassphrase")) {
     keys.push("walletPassphrase"); if (!walletPassphrase(value.walletPassphrase)) invalid();
   }
   if (!exactKeys(value, keys)) invalid();
@@ -268,12 +313,36 @@ export function parsePrivateBrainPlan(value: unknown): PrivateBrainPlan {
   return Object.freeze({ state: "plan", record });
 }
 
+/** Review R3-9: a withdrawal answer (distinct `cx_` ids, at most 64; or a closed refusal). */
+export function parsePrivateBrainChatExits(value: unknown): PrivateBrainChatExits {
+  if (!isRecord(value)) invalid();
+  if (value.state === "refused") {
+    if (!exactKeys(value, ["state", "code"]) || !(PRIVATE_CHAT_EXIT_WITHDRAW_REFUSALS as readonly unknown[]).includes(value.code)) invalid();
+    return Object.freeze({ state: "refused", code: value.code as PrivateChatExitWithdrawRefusal });
+  }
+  if (value.state === "standing") {
+    if (!exactKeys(value, ["state", "exits"]) || !Array.isArray(value.exits) || value.exits.length > 64) invalid();
+    const exits = (value.exits as unknown[]).map((item) => {
+      if (!isRecord(item) || !exactKeys(item, ["id", "mint", "after", "sellBps", "createdAt"]) || typeof item.id !== "string"
+        || !/^cx_[0-9a-f]{24}$/.test(item.id) || typeof item.mint !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(item.mint)
+        || (item.after !== "this_buy" && item.after !== "held_position") || ![2500, 5000, 10000].includes(item.sellBps as number)
+        || !isTimestamp(item.createdAt)) invalid();
+      return Object.freeze({ id: item.id, mint: item.mint, after: item.after, sellBps: item.sellBps as 2500 | 5000 | 10000, createdAt: item.createdAt });
+    });
+    if (new Set(exits.map((item) => item.id)).size !== exits.length) invalid();
+    return Object.freeze({ state: "standing", exits: Object.freeze(exits) });
+  }
+  if (value.state !== "withdrawn" || !exactKeys(value, ["state", "ids"]) || !Array.isArray(value.ids) || value.ids.length > 64
+    || value.ids.some((id) => typeof id !== "string" || !/^cx_[0-9a-f]{24}$/.test(id)) || new Set(value.ids).size !== value.ids.length) invalid();
+  return Object.freeze({ state: "withdrawn", ids: Object.freeze([...(value.ids as string[])]) });
+}
 export function parsePrivateBrainResponse(value: unknown): PrivateBrainResponse {
   binding(value);
   const keys = [...BINDING_KEYS, "ok"];
   if (value.ok === true) {
     if (Object.hasOwn(value, "interpret")) { keys.push("interpret"); parsePrivateBrainInterpret(value.interpret); }
     else if (Object.hasOwn(value, "plan")) { keys.push("plan"); parsePrivateBrainPlan(value.plan); }
+    else if (Object.hasOwn(value, "chatExits")) { keys.push("chatExits"); parsePrivateBrainChatExits(value.chatExits); }
     else if (Object.hasOwn(value, "job")) {
       keys.push("job");
       const job = parsePrivateBrainJob(value.job);
@@ -292,7 +361,7 @@ function responseBinding(request: PrivateBrainRequest): PrivateBrainBinding {
     instanceId: request.instanceId, agentId: request.agentId };
 }
 export function privateBrainSuccess(request: PrivateBrainRequest, data: { job: PrivateBrainJob } | { model: PrivateBrainModelState; vault: PrivateBrainVaultState }
-  | { interpret: PrivateBrainInterpret } | { plan: PrivateBrainPlan }): PrivateBrainResponse {
+  | { interpret: PrivateBrainInterpret } | { plan: PrivateBrainPlan } | { chatExits: PrivateBrainChatExits }): PrivateBrainResponse {
   return parsePrivateBrainResponse({ ...responseBinding(request), ok: true, ...data });
 }
 export function privateBrainFailure(request: PrivateBrainRequest, error: PrivateBrainErrorCode): PrivateBrainResponse {

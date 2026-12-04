@@ -149,7 +149,16 @@ const TABLE: SocketProofTable = {
     // L5: plan_read reads one stored chat plan and may write it (review R2 finding 5: items left open by a stopped runner become
     // `interrupted`); plan_confirm records the owner's typed RUN of its read-only steps (reports and one summary): no setting, limit, buy,
     // sell or reservation changes.
-    plan_read: NEUTRAL, plan_confirm: NEUTRAL },
+    plan_read: NEUTRAL, plan_confirm: NEUTRAL,
+    // D-20261130-02 gate (0), D-20261202-16: the owner's yes on one trading row (a one-off buy, or an exit with its data choice). It changes
+    // no stored setting the watermark could cover, but it is what a later buy runs on, so it is raising one-shot: never exempt without a
+    // wallet, and only the trading-wallet passphrase over the owner's local socket proves it (never a model reply, a chat message or Hub).
+    plan_approve: ONE_SHOT,
+    // Review R3-9 and R3 recheck N2: the owner's withdrawal of a standing chat exit, or of all of them (the recover). It only removes sell
+    // authority, but it is written with the wallet key's tag, so only the trading-wallet passphrase over the owner's local socket proves it.
+    chat_exit_withdraw: ONE_SHOT,
+    // Review I3: the owner's list of standing chat exits (read only; it changes nothing).
+    chat_exit_list: READ },
   private_owner_pin: { status: READ, seal: { kind: "raising", authority: "seal" } },
   // A2 guardrails (plan A2 section 2.7). request: neutral when every requested limit is equal to or tighter than the SEALED signed one,
   // raising when any is looser or nothing signed is sealed yet (the first request). poll: the owner's wallet signature is the proof (the

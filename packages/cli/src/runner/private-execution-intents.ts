@@ -324,7 +324,8 @@ export interface PrivateExecutionEntryBuy {
   /** Stage K: the buy's gross input, counted against the owner's most in open trades (absent: 0; the sign-time check counts the built amount). */
   amountLamports?: bigint;
 }
-/** K1b DCA: the gates every new buy passes, shared by signal intents and DCA adds (one sequence, one rate guard, one running start). */
+/** K1b DCA: the gates every new buy passes, shared by signal intents, DCA adds and (L7) one-off buys (one sequence, one rate guard, one
+ * running start). */
 export interface PrivateExecutionSharedGates {
   /** The signal buy's gates up to the keystore, in its order: the entry choke point for `plan`, the S5c entry hold, the owner's max
    * positions for `buy`, the owner's limits, the RPC class and the wallet holds (copy, unfinished attempt, open reservation). Null passes;
@@ -346,6 +347,19 @@ export interface PrivateExecutionDcaStep {
   starts(agentId: string): readonly { walletAddress: string; startedAt: number; running: boolean }[];
   /** At most one add, through `gates`; never throws. */
   step(agentId: string, gates: PrivateExecutionSharedGates, signal: AbortSignal): Promise<void>;
+  readonly pollMs: number;
+}
+/** Agent language layer L7 (D-20261202-16): the one-off buy worker run inside this drain after the signal queue and before the DCA adds
+ * (private-adhoc-worker.ts), the third consumer of the shared gates. */
+export interface PrivateExecutionAdhocStep {
+  /** Resolves interrupted `running` buys from the journal; true once none is left. Nothing starts before it succeeds. */
+  recover(agentId: string): boolean;
+  /** Every buy's start (a throw refuses the caller's start state_unavailable). */
+  starts(agentId: string): readonly { walletAddress: string; startedAt: number; running: boolean }[];
+  /** At most one buy, through `gates`; never throws. */
+  step(agentId: string, gates: PrivateExecutionSharedGates, signal: AbortSignal): Promise<void>;
+  /** True while the agent has an approved buy taken or waiting, or a record running or held: the drain polls again after `pollMs`. */
+  wanted(agentId: string): boolean;
   readonly pollMs: number;
 }
 export interface PrivateExecutionWorkerOptions {
@@ -400,6 +414,9 @@ export interface PrivateExecutionWorkerOptions {
   entryHold?(agentId: string): string | null;
   /** K1b DCA adds, run in this drain after the signal queue and re-run every `pollMs` (absent: no DCA). */
   dca?: PrivateExecutionDcaStep;
+  /** L7 one-off buys, run in this drain after the signal queue and before the DCA adds, re-run every `pollMs` only while one is wanted
+   * (absent: none). Its recovery and its starts are read whatever the switches (D-20261202-06). */
+  adhoc?: PrivateExecutionAdhocStep;
   /** A2 T6 (plan section 2.6): the agent's guardrails as an entry applies them (the daemon's one reader, shared with the builds). Read at the
    * shared gates' limits step: `guardrails` replaces the legacy caps' `limits_missing`, `refused` refuses with the latch's code, a throw
    * refuses state_unavailable. Absent: legacy. */
@@ -450,6 +467,7 @@ export class PrivateExecutionWorker {
   /** Resolves this agent's interrupted `running` intents from the journal only. True once nothing is left running. */
   #recover(agentId: string): boolean {
     if (this.#options.dca && !this.#options.dca.recover(agentId)) return false;
+    if (this.#options.adhoc && !this.#options.adhoc.recover(agentId)) return false;
     if (this.#recovered.has(agentId)) return true;
     try {
       for (const intent of this.#options.intents.list(agentId).filter((item) => item.state === "running")) {
@@ -475,6 +493,10 @@ export class PrivateExecutionWorker {
   /** Re-checks a waiting queue now (Balchemy accepted a heartbeat or answered an ACK); otherwise a no-op. */
   wake(agentId: string): void {
     if (!this.#closed && this.#options.agentIds.includes(agentId) && this.#timers.has(agentId)) this.#kick(agentId);
+  }
+  /** L7: runs this agent's drain now (the owner's proven yes on a one-off buy row was just recorded); a no-op once closed. */
+  poke(agentId: string): void {
+    if (!this.#closed && this.#started && this.#options.agentIds.includes(agentId)) this.#kick(agentId);
   }
 
   outcome(agentId: string, jobId: string): PrivateExecutionOutcomeView | undefined {
@@ -531,7 +553,7 @@ export class PrivateExecutionWorker {
       if (this.#closed) return;
       let next: PrivateExecutionIntent | undefined;
       try { next = this.#options.intents.list(agentId).filter((item) => item.state === "queued").sort((a, b) => a.createdAt - b.createdAt)[0]; } catch { return; }
-      if (!next) { await this.#dca(agentId); return; }
+      if (!next) { await this.#tail(agentId); return; }
       const step = await this.#process(agentId, next);
       if (step === "stop") return;
       if (step === "wait") {
@@ -542,13 +564,20 @@ export class PrivateExecutionWorker {
     }
   }
 
-  /** K1b DCA: at most one add through the shared gates, then the next DCA poll is scheduled (an earlier wait timer is kept). */
-  async #dca(agentId: string): Promise<void> {
-    const dca = this.#options.dca;
-    if (!dca || this.#closed) return;
-    await dca.step(agentId, this.#gates(agentId), this.#abort.signal);
+  /** After the signal queue: L7 at most one one-off buy, then K1b at most one add, each through the shared gates; then the next poll is
+   * scheduled (an earlier wait timer is kept): the DCA poll, or the one-off buy poll while a buy is wanted, whichever comes first. */
+  async #tail(agentId: string): Promise<void> {
+    const { adhoc, dca } = this.#options;
+    if (this.#closed) return;
+    if (adhoc) await adhoc.step(agentId, this.#gates(agentId), this.#abort.signal);
+    if (this.#closed) return;
+    if (dca) await dca.step(agentId, this.#gates(agentId), this.#abort.signal);
     if (this.#closed || this.#timers.has(agentId)) return;
-    const timer = setTimeout(() => { this.#timers.delete(agentId); this.#kick(agentId); }, dca.pollMs);
+    let wanted = false;
+    if (adhoc) { try { wanted = adhoc.wanted(agentId); } catch { wanted = false; } }
+    const polls = [...(dca ? [dca.pollMs] : []), ...(adhoc && wanted ? [adhoc.pollMs] : [])];
+    if (polls.length === 0) return;
+    const timer = setTimeout(() => { this.#timers.delete(agentId); this.#kick(agentId); }, Math.min(...polls));
     timer.unref(); this.#timers.set(agentId, timer);
   }
   #gates(agentId: string): PrivateExecutionSharedGates {
@@ -607,12 +636,13 @@ export class PrivateExecutionWorker {
     if (attempts.some((item) => !isPrivateSubmissionTerminal(item.state)) || spend.open.length > 0) return "wallet_held";
     return { spend };
   }
-  /** One running start per agent across signal intents and DCA adds, and the per-wallet rate guard over both (`self`: the intent
-   * being started, null for an add). */
+  /** One running start per agent across signal intents, DCA adds and L7 one-off buys, and the per-wallet rate guard over all of them (`self`:
+   * the intent being started, null for an add or a one-off buy). */
   #startGate(agentId: string, walletAddress: string, self: string | null, now: number): string | null {
     const o = this.#options;
     let earlier: readonly PrivateExecutionIntent[]; let adds: readonly { walletAddress: string; startedAt: number; running: boolean }[];
-    try { earlier = o.intents.list(agentId); adds = o.dca ? o.dca.starts(agentId) : []; } catch { return "state_unavailable"; }
+    try { earlier = o.intents.list(agentId); adds = [...(o.dca ? o.dca.starts(agentId) : []), ...(o.adhoc ? o.adhoc.starts(agentId) : [])]; }
+    catch { return "state_unavailable"; }
     // One running intent per agent (wallet): a stuck one is resolved by recovery, never overtaken.
     if (earlier.some((item) => item.state === "running" && item.jobId !== self) || adds.some((item) => item.running)) return "intent_running";
     const last = Math.max(-Infinity, ...earlier.filter((item) => item.walletAddress === walletAddress && item.startedAt !== null).map((item) => item.startedAt as number),

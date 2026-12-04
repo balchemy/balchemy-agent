@@ -53,6 +53,11 @@ const REASON_TEXT: Readonly<Record<string, string>> = Object.freeze({
   review_capacity: "AI positions are at what your AI budget can check",
   reviews_unavailable: "AI position checks are not running, so no new AI buy",
   review_budget_reserved: "the rest of today's AI budget is kept for checking your AI positions",
+  // R3 recheck N2: the standing chat exits cannot be checked (unlock the trading wallet; or withdraw them all, the recover).
+  chat_exits_locked: "your trading wallet is locked, so your chat exits cannot be checked; unlock it",
+  chat_exits_unverified: "a stored chat exit failed its check, so no new AI buy until you withdraw all chat exits (balchemy runner chat-exits <agent> withdraw all)",
+  // D-20261203-16 (B1): a head that asks for the owner's approval before a trade holds its signals before any model call.
+  approval_before_trade: "your strategy asks for your approval before each trade, so this signal waits without an AI call",
 });
 /** Holds that are a routine "no buy" for this token (its own facts or rules); every other hold is the owner's or the agent's state. */
 const ROUTINE_HOLDS: ReadonlySet<string> = new Set(["entry_rule_failed", "entry_facts_missing", "entry_signals_missing", "token_cooldown",

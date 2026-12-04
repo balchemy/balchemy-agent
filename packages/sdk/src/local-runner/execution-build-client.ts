@@ -25,9 +25,10 @@ export type RunnerDailyCap = { kind: "none" } | { kind: "lamports"; lamports: st
 /** v2 buy (purpose balchemy.local-agent.execution.request.v2): the v1 fields in the same order, except that
  * `dailyCapLamports` is replaced by `dailyCap`. Whether "none" is accepted is decided by the backend's signed-cap gate. */
 export interface RunnerExecutionRequestV2 extends Omit<RunnerExecutionRequest, "dailyCapLamports"> { dailyCap: RunnerDailyCap }
-/** Any buy wire: v1 or v2 (a signal buy, told apart by its cap key), or a K1b DCA add (told apart by its `dca` key; it carries no
- * eventId/eventDigest/sourceId/sourceRevision: narrow with isRunnerDcaRequest before reading them). */
-export type RunnerExecutionBuyRequest = RunnerExecutionRequest | RunnerExecutionRequestV2 | RunnerExecutionDcaRequest;
+/** Any buy wire: v1 or v2 (a signal buy, told apart by its cap key), a K1b DCA add (told apart by its `dca` key) or an ad-hoc buy
+ * (its `adhoc` key). A DCA add and an ad-hoc buy carry no eventId/eventDigest/sourceId/sourceRevision: narrow with
+ * isRunnerDcaRequest / isRunnerAdhocRequest before reading them. */
+export type RunnerExecutionBuyRequest = RunnerExecutionRequest | RunnerExecutionRequestV2 | RunnerExecutionDcaRequest | RunnerExecutionAdhocRequest;
 /** K1b DCA decision (key order is the digest order), covered by the request digest. parentEntryBuildDigest is the engine build
  * digest of a committed (completed) buy of the same mint on the same wallet by this agent (the opening entry or an earlier add);
  * the backend re-verifies it. ruleRevisionId (brr_ + 64 hex), rulesDigest and dcaPlanDigest are audit bindings only. */
@@ -40,6 +41,24 @@ export interface RunnerDcaPlan { parentEntryBuildDigest: string; ruleRevisionId:
 export interface RunnerExecutionDcaRequest {
   version: 1; chain: "solana"; direction: "buy"; reservationId: string; planDigest: string; assessmentDigest: string;
   dca: RunnerDcaPlan;
+  evidence: RunnerExecutionEvidence[];
+  walletAddress: string; inputMint: string; outputMint: string; grossInputAmount: string; slippageBps: number; minOutBound: string;
+  maxPriorityFeeLamports: string; feeRateBps: number; feePolicyDigest: string; dailyCap: RunnerDailyCap;
+}
+/** Ad-hoc decision (key order is the digest order), covered by the request digest (D-20261202-10). planId is the chat plan's UUIDv4;
+ * planDigest and approvalDigest are the runner's chat plan digest and the digest of the row as the owner approved it, each 64 lowercase
+ * hex (the runner's `sha256:` prefix is not sent); ruleRevisionId (brr_ + 64 hex) and rulesDigest name the head the plan was built on.
+ * All five are audit bindings only: the backend keeps no chat plan or chat text and cannot see the owner's yes, its 2-minute expiry or
+ * its single use (those stay on the runner). */
+export interface RunnerAdhocPlan { planId: string; planDigest: string; approvalDigest: string; ruleRevisionId: string; rulesDigest: string }
+/** Ad-hoc buy (purpose balchemy.local-agent.execution.adhoc-request.v1): a one-off buy the owner approved on a chat plan row. It is the
+ * v2 buy with its signal provenance (eventId, eventDigest, sourceId, sourceRevision) replaced by `adhoc` in that position; every other
+ * v2 key in the same order. The backend runs the entry gates, BFA-12 evidence, fee policy equality, the signed caps (a signed daily
+ * amount is required: adhoc_daily_cap_required) and the reservation ledger; it runs no signal, parent, position or spacing check.
+ * Same nonce purpose and route as any buy. */
+export interface RunnerExecutionAdhocRequest {
+  version: 1; chain: "solana"; direction: "buy"; reservationId: string; planDigest: string; assessmentDigest: string;
+  adhoc: RunnerAdhocPlan;
   evidence: RunnerExecutionEvidence[];
   walletAddress: string; inputMint: string; outputMint: string; grossInputAmount: string; slippageBps: number; minOutBound: string;
   maxPriorityFeeLamports: string; feeRateBps: number; feePolicyDigest: string; dailyCap: RunnerDailyCap;
@@ -106,6 +125,7 @@ const REQUEST_PURPOSE = "balchemy.local-agent.execution.request.v1";
 const REQUEST_V2_PURPOSE = "balchemy.local-agent.execution.request.v2";
 const EXIT_REQUEST_PURPOSE = "balchemy.local-agent.execution.exit-request.v1";
 const DCA_REQUEST_PURPOSE = "balchemy.local-agent.execution.dca-request.v1";
+const ADHOC_REQUEST_PURPOSE = "balchemy.local-agent.execution.adhoc-request.v1";
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const DAILY_CAP_MAX = 10_000_000_000n;
 const MAX_PRIORITY_FEE = 1_000_000n;
@@ -126,7 +146,9 @@ export const RUNNER_EXECUTION_REFUSALS = ["direction_unavailable", "execution_no
   // M3.2 S5: a new entry needs the owner's signed first_enable approval, and its caps bound the reported ones.
   "owner_approval_missing", "owner_cap_exceeded",
   // K1b DCA adds: the parent entry, the engine position (held is position_held:<r>), record headroom, spacing and a signed daily cap.
-  "dca_parent_mismatch", "dca_position_empty", "dca_position_pending", "dca_record_headroom", "dca_spacing", "dca_daily_cap_required"] as const;
+  "dca_parent_mismatch", "dca_position_empty", "dca_position_pending", "dca_record_headroom", "dca_spacing", "dca_daily_cap_required",
+  // Ad-hoc buys (D-20261202-10): a signed "no daily cap" is refused, as for a DCA add.
+  "adhoc_daily_cap_required"] as const;
 const REASON = /^(?:mint_not_supported|quote_rejected|local_swap_rejected|position_held):[a-z0-9_]{1,64}$/;
 const invalid: () => never = invalidFor("execution");
 const cancelled = cancelledFor("execution");
@@ -245,6 +267,35 @@ function dcaRequest(value: unknown): Readonly<RunnerExecutionDcaRequest> {
     minOutBound: v.minOutBound as string, maxPriorityFeeLamports: v.maxPriorityFeeLamports as string, feeRateBps: v.feeRateBps as number,
     feePolicyDigest: v.feePolicyDigest as string, dailyCap });
 }
+const ADHOC_KEYS = ["version", "chain", "direction", "reservationId", "planDigest", "assessmentDigest", "adhoc", "evidence", "walletAddress",
+  "inputMint", "outputMint", "grossInputAmount", "slippageBps", "minOutBound", "maxPriorityFeeLamports", "feeRateBps", "feePolicyDigest",
+  "dailyCap"] as const;
+/** Closed ad-hoc buy, mirroring the backend parseAdhocRequest (the v2 buy's leg, evidence, fee and cap rules). Key order is the digest order. */
+function adhocRequest(value: unknown): Readonly<RunnerExecutionAdhocRequest> {
+  exact(value, ADHOC_KEYS);
+  const v = value;
+  const a = v.adhoc; exact(a, ["planId", "planDigest", "approvalDigest", "ruleRevisionId", "rulesDigest"]);
+  if (v.version !== 1 || v.chain !== "solana" || v.direction !== "buy" || !matches(v.reservationId, UUID)
+    || !matches(v.planDigest, HEX) || !matches(v.assessmentDigest, HEX) || !matches(a.planId, UUID) || !matches(a.planDigest, HEX)
+    || !matches(a.approvalDigest, HEX) || !matches(a.ruleRevisionId, RULE_REVISION_ID) || !matches(a.rulesDigest, HEX)
+    || !solanaAddress(v.walletAddress) || !solanaAddress(v.inputMint)
+    || !solanaAddress(v.outputMint) || !positive(v.slippageBps) || v.slippageBps > 5000 || typeof v.feeRateBps !== "number"
+    || !Number.isInteger(v.feeRateBps) || v.feeRateBps < 0 || v.feeRateBps > 10000 || !matches(v.feePolicyDigest, HEX)
+    || v.inputMint !== WSOL || v.outputMint === WSOL || v.walletAddress === v.inputMint || v.walletAddress === v.outputMint) invalid();
+  const gross = integer(v.grossInputAmount, 1n);
+  const dailyCap = dailyCapOf(v.dailyCap);
+  integer(v.maxPriorityFeeLamports, 0n, MAX_PRIORITY_FEE); if (v.minOutBound !== "") integer(v.minOutBound, 1n);
+  const evidence = evidenceList(v.evidence);
+  if (dailyCap.kind === "lamports" && gross > BigInt(dailyCap.lamports)) invalid();
+  return Object.freeze({ version: 1 as const, chain: "solana" as const, direction: "buy" as const, reservationId: v.reservationId as string,
+    planDigest: v.planDigest as string, assessmentDigest: v.assessmentDigest as string,
+    adhoc: Object.freeze({ planId: a.planId as string, planDigest: a.planDigest as string, approvalDigest: a.approvalDigest as string,
+      ruleRevisionId: a.ruleRevisionId as string, rulesDigest: a.rulesDigest as string }),
+    evidence: evidence as RunnerExecutionEvidence[], walletAddress: v.walletAddress as string,
+    inputMint: v.inputMint as string, outputMint: v.outputMint as string, grossInputAmount: v.grossInputAmount as string, slippageBps: v.slippageBps as number,
+    minOutBound: v.minOutBound as string, maxPriorityFeeLamports: v.maxPriorityFeeLamports as string, feeRateBps: v.feeRateBps as number,
+    feePolicyDigest: v.feePolicyDigest as string, dailyCap });
+}
 const EXIT_OBSERVED_MS = /^[1-9][0-9]{0,15}$/;
 /** Closed exit (sell) intent, mirroring the backend parseExitRequest. */
 function exitRequest(value: unknown): Readonly<RunnerExitRequest> {
@@ -273,28 +324,33 @@ function exitRequest(value: unknown): Readonly<RunnerExitRequest> {
     minOutBound: v.minOutBound as string, maxPriorityFeeLamports: v.maxPriorityFeeLamports as string, feeRateBps: v.feeRateBps as number,
     feePolicyDigest: v.feePolicyDigest as string });
 }
-/** Closed parse of any intent; `direction` selects the closed key set (a buy keeps its exact v1 wire), and a buy with a `dca` key
- * is a DCA add. Never evaluates accessors. */
+/** Closed parse of any intent; `direction` selects the closed key set (a buy keeps its exact v1 wire), a buy with a `dca` key
+ * is a DCA add and one with an `adhoc` key an ad-hoc buy. Never evaluates accessors. */
 function intent(value: unknown): Readonly<RunnerExecutionIntent> {
   const direction = value && typeof value === "object" && !Array.isArray(value) ? Object.getOwnPropertyDescriptor(value, "direction") : undefined;
   if (direction && "value" in direction && direction.value === "sell") return exitRequest(value);
-  return ownValue(value, "dca") !== undefined ? dcaRequest(value) : buyRequest(value);
+  if (ownValue(value, "dca") !== undefined) return dcaRequest(value);
+  return ownValue(value, "adhoc") !== undefined ? adhocRequest(value) : buyRequest(value);
 }
 /** True for a DCA add (its closed `dca` key). */
 export function isRunnerDcaRequest(value: RunnerExecutionIntent): value is RunnerExecutionDcaRequest {
   return value.direction === "buy" && "dca" in value;
+}
+/** True for an ad-hoc buy (its closed `adhoc` key). */
+export function isRunnerAdhocRequest(value: RunnerExecutionIntent): value is RunnerExecutionAdhocRequest {
+  return value.direction === "buy" && "adhoc" in value;
 }
 /** The swap leg an intent asks the engine for. */
 function swapLeg(r: RunnerExecutionIntent): { inputMint: string; outputMint: string; grossInputAmount: string } {
   return r.direction === "buy" ? { inputMint: r.inputMint, outputMint: r.outputMint, grossInputAmount: r.grossInputAmount }
     : { inputMint: r.positionMint, outputMint: WSOL, grossInputAmount: r.grossTokenUnits };
 }
-/** SHA256(UTF8(JSON.stringify([purpose, request]))): the exit purpose for an exit, the DCA purpose for a DCA add (tested before
- * the cap key: a DCA add also carries dailyCap), else the v1 or v2 buy purpose by its cap key. */
+/** SHA256(UTF8(JSON.stringify([purpose, request]))): the exit purpose for an exit, the DCA or ad-hoc purpose for a DCA add or an
+ * ad-hoc buy (tested before the cap key: both also carry dailyCap), else the v1 or v2 buy purpose by its cap key. */
 export function runnerExecutionRequestDigest(value: RunnerExecutionIntent): string {
   const parsed = intent(value);
   return sha256([parsed.direction === "sell" ? EXIT_REQUEST_PURPOSE : "dca" in parsed ? DCA_REQUEST_PURPOSE
-    : "dailyCap" in parsed ? REQUEST_V2_PURPOSE : REQUEST_PURPOSE, parsed]);
+    : "adhoc" in parsed ? ADHOC_REQUEST_PURPOSE : "dailyCap" in parsed ? REQUEST_V2_PURPOSE : REQUEST_PURPOSE, parsed]);
 }
 function expected(value: RunnerExecutionIntentTarget): RunnerExecutionIntentTarget {
   exact(value, [...TARGET_KEYS, "epoch", "request"]);

@@ -55,7 +55,7 @@ import { parsePrivateArmingRequest, privateArmingBinding, PrivateArmingTransport
   type PrivateSpendLimitsView } from "../runner/private-arming-protocol.js";
 import { samePrivateCap } from "../runner/private-spend-cap.js";
 import { readPrivateBrainTarget, requestPrivateBrain, type PrivateBrainTarget } from "../runner/private-brain-client.js";
-import { parsePrivateBrainRequest, type PrivateBrainInterpret } from "../runner/private-brain-protocol.js";
+import { parsePrivateBrainRequest, type PrivateBrainInterpret, type PrivateBrainResponse } from "../runner/private-brain-protocol.js";
 import { operationConfirmationText, privateRuleApproval, runPrivateRuleCommand, type RuleCommandResult, type RulePrompt } from "../runner/private-rule-commands.js";
 import { formatPrivateSizingResult, parsePrivateSizingArguments, runPrivateSizingCommand, type PrivateSizingReviewFacts } from "../runner/private-sizing-ui.js";
 import type { PrivateLimitsReviewFacts } from "../runner/private-arming-ui.js";
@@ -66,9 +66,10 @@ import { formatPrivateTradingWalletResult, runPrivateTradingWalletCommand, tradi
 import { confirmPrivateChatPlan, privateBrainBinding, readPrivateChatPlan, readPrivateSavedModel, readPrivateModelStatus, runPrivateModelOperation,
   type PrivateBrainTransport, type PrivateModelOperation } from "../runner/private-brain-ui.js";
 import { PRIVATE_CHAT_PLANS_ENABLED } from "../runner/private-chat-plans.js";
-import { PRIVATE_KERNEL_LIMITS_ENABLED, PRIVATE_KERNEL_LIMITS_OFF_TEXT, PRIVATE_KERNEL_SEAL_HELD_TEXT } from "../runner/private-kernel-limits.js";
+import { PRIVATE_KERNEL_LIMITS_ENABLED, PRIVATE_KERNEL_LIMITS_OFF_TEXT, PRIVATE_KERNEL_SEAL_HELD_TEXT, privateKernelLimitsRemoveText } from "../runner/private-kernel-limits.js";
 import { fetchProviderModels, fetchPublicOpenRouterModels, ModelCatalogError } from "../runner/private-model-catalog.js";
-import { formatPrivateModelBudgetResult, privateModelBudgetConfirmation, runPrivateModelBudgetCommand, savePrivateModelPrice } from "../runner/private-model-budget-ui.js";
+import { formatPrivateModelBudgetResult, privateModelBudgetConfirmation, runPrivateModelBudgetCommand, savePrivateModelPrice,
+  type PrivateModelBudgetCommandResult } from "../runner/private-model-budget-ui.js";
 import { formatPrivateModelUsd } from "../runner/private-model-prices.js";
 import { PRIVATE_BRAIN_PROVIDER_LABELS } from "../runner/private-brain-providers.js";
 import { runPrivateLaunchpadCommand } from "../runner/private-launchpad-ui.js";
@@ -132,6 +133,22 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 export { cockpitMode };
 /** K5b: the typed phrase of the /resume card. */
 export function cockpitResumePhrase(agentId: string): string { return `RESUME ${agentId}`; }
+/** Delivery 3b T11 (display only): the setup card's "can check about N open AI positions" figure as the cockpit reads it from the runner: the
+ * model status (a ready model only: its provider and model), then the AI budget status (its captured model price, and today's daily limit
+ * unless the card is about to save another), priced by privateReviewSetupCapacity, the brain's own O2 figure. Undefined (the card leaves the
+ * line out) when the model is not ready or the status is not readable, or the budget command answers anything but a status; a throw
+ * propagates (the card leaves the line out as well). */
+export async function cockpitReviewCapacity(read: { status(): Promise<PrivateBrainResponse>; budget(): Promise<PrivateModelBudgetCommandResult> },
+  input: { exactSource: string; rules: BehaviorRules; dailyLimitMicroUsd?: number }, nowMs: number): Promise<number | undefined> {
+  const status = await read.status();
+  if (!status.ok || status.model?.state !== "ready") return undefined;
+  const budget = await read.budget();
+  if (budget.kind !== "status") return undefined;
+  return privateReviewSetupCapacity({ provider: status.model.provider, model: status.model.model,
+    ...(budget.status.modelPrice ? { captured: budget.status.modelPrice } : {}),
+    dailyLimitMicroUsd: input.dailyLimitMicroUsd ?? budget.status.policy.dailyLimitMicroUsd,
+    revision: { source: { exactSource: input.exactSource }, rules: input.rules }, nowMs });
+}
 
 /** Owner-facing line of one automatic-link state (undefined: the flow's own wallet step takes over). */
 export function cockpitLinkText(view: PrivateSetupLinkView): string | undefined {
@@ -1039,14 +1056,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     // Delivery 3b T11 (display only, called only while AI sells are on): the runner's own O2 figure from the model status, the captured
     // price and the daily limit (the one the card is about to save, else today's); anything unreadable leaves the line out.
     async reviewCapacity(input) {
-      const status = await readPrivateModelStatus(target(agentId));
-      if (!status.ok || status.model?.state !== "ready") return undefined;
-      const budget = await runPrivateModelBudgetCommand({ ...quiet, interactive: false, args: [agentId] });
-      if (budget.kind !== "status") return undefined;
-      return privateReviewSetupCapacity({ provider: status.model.provider, model: status.model.model,
-        ...(budget.status.modelPrice ? { captured: budget.status.modelPrice } : {}),
-        dailyLimitMicroUsd: input.dailyLimitMicroUsd ?? budget.status.policy.dailyLimitMicroUsd,
-        revision: { source: { exactSource: input.exactSource }, rules: input.rules }, nowMs: Date.now() });
+      return cockpitReviewCapacity({ status: () => readPrivateModelStatus(target(agentId)),
+        budget: () => runPrivateModelBudgetCommand({ ...quiet, interactive: false, args: [agentId] }) }, input, Date.now());
     },
     // L4: the interpret call and the filters it proposes (T6's seam), only under the readings seam (off in production: neither is present,
     // so the card never sends setup_interpret).
@@ -1375,7 +1386,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           `  AI daily cost: ${budget ? formatPrivateModelUsd(budget.limitMicroUsd) : "not readable right now"} per day (change it with /budget)`,
           "  The worst-case loss per coin and the most coins held at once are part of your strategy (/directive).",
           `  The most per buy and per day: /limit.${kernelLimits ? " Below: the most in open trades and the daily loss stop." : ""}`, ""].join("\n"));
-        if (!kernelLimits) return PRIVATE_KERNEL_LIMITS_OFF_TEXT;
+        // Handoff block 8h: a limit still stored with the switch off (a rollback) is removed with the CLI flags the text names.
+        if (!kernelLimits) return [PRIVATE_KERNEL_LIMITS_OFF_TEXT, privateKernelLimitsRemoveText(agentId, current)].filter((line) => line !== null).join(" ");
         const kernel = await runSetupKernelQuestions(io, { ...(current.openTotal ? { openTotal: current.openTotal } : {}),
           ...(current.dailyLoss ? { dailyLoss: current.dailyLoss } : {}), ...(current.perTrade.kind === "lamports" ? { perTradeLamports: current.perTrade.lamports } : {}) });
         if (kernel === undefined) return notConfirmed();

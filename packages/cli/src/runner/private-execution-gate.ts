@@ -104,6 +104,12 @@ export interface PrivateExecutionGatePlan {
    * "rule"). Refuses `judgment_not_executing` unless the capabilities carry `judgmentExecution: true`; the build's `caps_required` is keyed
    * to the same test (D-20261129-29: a judgment plan or a model amount). Absent: not a judgment plan (a DCA add, a version 1 plan). */
   judgment?: boolean;
+  /** L7, owner decision D-20261203-09 (1): true only on the gate plan of a one-off buy (privateAdhocGatePlan), whose buy runs only on the
+   * owner's own typed yes with the trading-wallet passphrase on that row (the in-memory grant the one-off buy worker took and re-checks to the
+   * signature). That yes is the owner's approval of that one buy, so it stands for the head's approval requirement (confirm before trade,
+   * approval above an amount, approval for new tokens) for that buy only. Never stored; every other gate is unchanged, and a signal buy or a
+   * DCA add never carries it (they still refuse `owner_approval_required`). */
+  ownerApprovedBuy?: true;
 }
 /** Owner facts read live at each entry step; `undefined` (a failed read) refuses. */
 export interface PrivateExecutionLiveFacts {
@@ -179,6 +185,6 @@ export function privateExecutionGate(state: RunnerAgentState | undefined, input:
   if (!plan.risks || !plan.exit) return "rules_unavailable";
   const stopLossBps = plan.exit.stopLossBps;
   if (stopLossBps === null || !Number.isSafeInteger(stopLossBps) || stopLossBps <= 0) return "stop_loss_missing";
-  if (privateApprovalRequired(plan.risks)) return "owner_approval_required";
+  if (privateApprovalRequired(plan.risks) && plan.ownerApprovedBuy !== true) return "owner_approval_required";
   return liveFacts(input.facts, plan.ruleRevisionId);
 }

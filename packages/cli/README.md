@@ -20,14 +20,14 @@ Set up and manage private local agents, connect your model, and review rules and
 ## Quick start
 
 ```bash
-npm install -g balchemy@0.10.0
+npm install -g balchemy@0.11.0
 balchemy
 ```
 
 Install an exact version, as above, never an unpinned name or the `latest` tag.
 Compare the version with the one named on
 <https://balchemy.ai/docs/hub/agent-onboarding>, which Balchemy keeps current.
-Just want to try it once? `npx balchemy@0.10.0` runs it without installing. The
+Just want to try it once? `npx balchemy@0.11.0` runs it without installing. The
 install is the primary path because the runner is a long-running process that
 manages a trading wallet, and a cached one-shot copy can run a stale version.
 To update later, install the version that page names the same way and restart
@@ -36,8 +36,8 @@ the runner.
 It needs Node.js 20 or newer on macOS or Linux with glibc. Windows and Alpine/musl are not supported
 yet (`balchemy doctor` checks your setup).
 
-Version `0.10.0` pairs with `@balchemyai/agent-sdk@0.10.0` and
-`@balchemyai/agent-rules@2.0.0`.
+Version `0.11.0` pairs with `@balchemyai/agent-sdk@0.11.0` and
+`@balchemyai/agent-rules@2.1.0`.
 
 ## What happens on first run
 

@@ -16,7 +16,8 @@ export const RUNNER_DECISION_HOLD_REASONS = [
   "evidence_held", "evidence_mismatch", "entry_facts_missing", "entry_signals_missing", "entry_rule_failed",
   "strategy_facts_missing", "model_locked", "source_stale", "lease_unavailable", "admission_unavailable",
   "daily_call_limit", "token_cooldown", "legacy_usage_unknown", "clock_rollback", "call_allowance_unavailable", "sizing_policy_changed",
-  "model_budget_exhausted", "launchpad_unavailable", "provider_unavailable", "research_unavailable", "invalid_result", "other",
+  "model_budget_exhausted", "launchpad_unavailable", "provider_unavailable", "research_unavailable", "invalid_result",
+  "daily_loss_stop", "review_capacity", "reviews_unavailable", "review_budget_reserved", "chat_exits_locked", "chat_exits_unverified", "approval_before_trade", "other",
 ] as const;
 export type RunnerDecisionHoldReason = typeof RUNNER_DECISION_HOLD_REASONS[number];
 /** The whole report (owner decision of 11 Nov 2026): no rationale, amount, prompt or credential field exists.

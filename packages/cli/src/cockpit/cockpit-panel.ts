@@ -12,6 +12,7 @@ import type { PrivatePositionView } from "../runner/private-position-protocol.js
 import { privateLamportsToSol } from "../runner/private-spend-cap.js";
 import { formatPrivateModelUsd } from "../runner/private-model-prices.js";
 import { formatPrivateDcaStatus } from "../runner/private-dca.js";
+import { formatPrivateAdhocStatus } from "../runner/private-adhoc-worker.js";
 import type { RunnerExecutionStatus } from "../runner/protocol.js";
 import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
 import type { PrivateGuardrailsUsageFacts } from "../runner/private-guardrails-text.js";
@@ -121,6 +122,9 @@ export function cockpitExecutionNotes(execution: RunnerExecutionStatus | undefin
   if (last?.reason === "max_positions_unknown") notes.push("New buys: held, the positions could not be counted");
   const dca = execution.dca ? formatPrivateDcaStatus(execution.dca) : null;
   if (dca) notes.push(dca);
+  // Review R3-6: the one-off buy worker's line (present only while one-off buys are on).
+  const adhoc = execution.adhoc ? formatPrivateAdhocStatus(execution.adhoc) : null;
+  if (adhoc) notes.push(adhoc);
   return notes;
 }
 export function shortAddress(address: string): string {

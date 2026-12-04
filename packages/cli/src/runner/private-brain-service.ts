@@ -6,7 +6,7 @@ import { PrivateBrainStore, PrivateBrainStoreError, PRIVATE_BRAIN_SNAPSHOT_FILE,
   type PrivateBrainStoreOptions } from "./private-brain-store.js";
 import { BRAIN_ARCHIVE_PREFIX } from "./private-working-archive.js";
 import { parsePrivateBrainRequest, privateBrainSuccess, privateBrainFailure,
-  type PrivateBrainRequest, type PrivateBrainResponse, type PrivateBrainErrorCode } from "./private-brain-protocol.js";
+  type PrivateBrainRequest, type PrivateBrainResponse, type PrivateBrainErrorCode, type PrivateChatExitWithdrawRefusal } from "./private-brain-protocol.js";
 import type { PrivateBrainModelState, PrivateBrainVaultState } from "./private-brain-protocol.js";
 import { PrivateModelVault, PrivateModelVaultError } from "./private-model-vault.js";
 import { runPrivateConversation, PrivateConversationError } from "./private-conversation.js";
@@ -39,8 +39,8 @@ import type { PrivateSpendRemaining } from "./private-spend-cap.js";
 import type { PrivateSignalPlanSpendCaps } from "./private-signal-plan.js";
 import { PrivateModelBudget, PrivateModelBudgetError, privateModelBudgetReply } from "./private-model-budget.js";
 import { meterPrivateModelAdapter, privateModelCallEstimate } from "./private-model-budget-meter.js";
-import { PrivatePositionReviewError, PRIVATE_REVIEW_MAX_TOKENS, PRIVATE_REVIEW_TIMEOUT_MS, privateReviewCapacity,
-  privateReviewKeepMicroUsd } from "./private-position-review.js";
+import { PrivatePositionReviewError, PRIVATE_REVIEW_MAX_TOKENS, PRIVATE_REVIEW_TIMEOUT_MS, privatePositionReviewsOn, privateReviewCapacity,
+  privateReviewKeepMicroUsd, privateReviewSellRules } from "./private-position-review.js";
 import { parsePrivateModelBudgetRequest, privateModelBudgetSuccess, privateModelBudgetFailure, PRIVATE_MODEL_BUDGET_CHANNEL_ERRORS,
   type PrivateModelBudgetRequest, type PrivateModelBudgetResponse, type PrivateModelBudgetChannelError } from "./private-model-budget-protocol.js";
 import { PrivateAutonomyError, unpreparedPrivateAutonomyStatus } from "./private-autonomy.js";
@@ -48,13 +48,13 @@ import { parsePrivateAutonomyRequest, privateAutonomySuccess, privateAutonomyFai
   PRIVATE_AUTONOMY_CHANNEL_ERRORS, type PrivateAutonomyRequest, type PrivateAutonomyResponse,
   type PrivateAutonomyChannelError } from "./private-autonomy-protocol.js";
 
-import { PrivateSizingError } from "./private-sizing.js";
+import { PrivateSizingError, type PrivateBuyAmountPolicy } from "./private-sizing.js";
 import { parsePrivateSizingRequest, privateSizingSuccess, privateSizingFailure, PRIVATE_SIZING_CHANNEL_ERRORS,
   type PrivateSizingRequest, type PrivateSizingResponse, type PrivateSizingChannelError } from "./private-sizing-protocol.js";
 import { buildPrivateSignalPlan, type PrivateSignalPlan } from "./private-signal-plan.js";
 import type { PrivateSignalPage } from "./private-signal-protocol.js";
 import { addRunnerAgent } from "./agent-roster.js";
-import type { BehaviorRuleExecutionFeature } from "@balchemyai/agent-rules";
+import type { BehaviorRuleExecutionFeature, BehaviorRuleRevision } from "@balchemyai/agent-rules";
 import { readPrivateHolderWallets } from "./private-holder-wallets.js";
 import { readPrivateHolderShares, type PrivateHolderShareReader, type PrivateHolderShares } from "./private-holder-share.js";
 import { privateEntryCurveStale, privateHolderWalletsCounts, privateResearchHolderCount, privateResearchTokenFactsWanted, privateTopHolderCounts,
@@ -64,8 +64,17 @@ import type { PrivateEntryFactRecord, PrivateTokenFacts } from "./private-token-
 import type { PrivateEntryFactsReader } from "./private-rpc-routing.js";
 import { privateDcaEvidence, type PrivateDcaEvidenceResult } from "./private-dca.js";
 import { randomUUID } from "node:crypto";
-import { PRIVATE_CHAT_PLANS_ENABLED, PrivateChatPlanStore, PrivateChatPlanStoreError, privateChatPlanResearchRequest, privateChatPlanView,
-  requestPrivateChatPlanSummary, runPrivateChatInterpret, type PrivateChatPlanConfirm, type PrivateChatPlanRefusal } from "./private-chat-plans.js";
+import { performance } from "node:perf_hooks";
+import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_EXITS_ENABLED, PRIVATE_CHAT_PLAN_APPROVAL_WORD, PRIVATE_CHAT_PLANS_ENABLED, PrivateChatPlanStore, PrivateChatPlanStoreError,
+  privateChatPlanApprovalCheck, privateChatPlanBuyBasisOf, privateChatPlanResearchRequest, privateChatPlanView, requestPrivateChatPlanSummary, runPrivateChatInterpret,
+  type PrivateChatPlanApproval, type PrivateChatPlanApprovalGrant, type PrivateChatPlanConfirm, type PrivateChatPlanRecord, type PrivateChatPlanRefusal,
+  type PrivateChatPlanBuyBasis } from "./private-chat-plans.js";
+import { PRIVATE_CHAT_EXIT_MAX_POSITIONS, PrivateChatExitHoldError, PrivateChatExitStore, PrivateChatExitStoreError, privateChatExitInstructions, privateChatExitLive,
+  privateChatExitHoldOf, privateChatExitStanding, privateChatExitVerified, privateChatExitWords, type PrivateChatExitHold, type PrivateChatExitInput,
+  type PrivateChatExitKeys, type PrivateChatExitSealed,
+  type PrivateChatPositionInstruction } from "./private-chat-exits.js";
+import type { PrivateAdhocBuy } from "./private-adhoc-store.js";
+import type { PrivatePosition } from "./private-positions.js";
 
 interface Active { jobId: string; abort: AbortController; kind?: "signal"; started?: boolean }
 /** Freshness limits shared with guard() and the prefilter's maximumSignalAgeMs; the assessment never spends the last margin. */
@@ -138,7 +147,7 @@ export interface PrivateBrainServiceOptions extends PrivateBrainStoreOptions {
   kernelHold?(agentId: string): "daily_loss_stop" | "admission_unavailable" | null;
   /** Delivery 3b T10 (plan 3.1 O2 and M8, the daemon's position reviewer; present only while model exits are on): the review hold of a
    * signal, checked in every guard beside kernelHold, so before any model call. A throw holds `reviews_unavailable`. Absent: no hold. */
-  reviewHold?(agentId: string): "review_capacity" | "reviews_unavailable" | null;
+  reviewHold?(agentId: string): "review_capacity" | "reviews_unavailable" | PrivateChatExitHold | null;
   /** Delivery 3b T10 (plan 3.1 budget; present only while model exits are on): whether the shared chat and entry adapter keeps
    * PRIVATE_REVIEW_KEEP_BPS of the daily AI limit for position reviews (the head has a sell rule a review may cite, or a position needs
    * reviews). A throw keeps it. Absent: no keep (the budget behaves exactly as before). The review call itself never keeps anything. */
@@ -157,6 +166,38 @@ export interface PrivateBrainServiceOptions extends PrivateBrainStoreOptions {
   /** Agent language layer L5 test-only seam (PRIVATE_CHAT_PLANS_ENABLED, off): a chat message may be read as a plan, and plan_read /
    * plan_confirm are served. The host never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   chatPlans?: boolean;
+  /** D-20261202-09 test-only seam (PRIVATE_ADHOC_BUYS_ENABLED, off): with `chatPlans`, plan_approve is served. The host never passes it, and
+   * nothing at runtime (no env var, file or IPC) can set it. */
+  adhocBuys?: boolean;
+  /** L8 test-only seam (PRIVATE_CHAT_EXITS_ENABLED, off): with `chatPlans`, AI sells (`judgment.modelExits`) and the bindings, a new plan
+   * shows its exit rows as needing the owner's yes and plan_approve takes that yes. The host never passes it, and nothing at runtime (no env
+   * var, file or IPC) can set it. */
+  chatExits?: boolean;
+  /** The process-monotonic clock of the approval grants (review AA-9). Absent: performance.now(). Only specs pass it. */
+  monotonicNow?(): number;
+  /** Agent language layer L8: the position ledger and the one-off buy records a standing chat exit binds through (read-only; a throw is
+   * unreadable). Wired whatever the switches (D-20261202-06); absent (the exits-off build): no instruction is ever bound. */
+  chatExitBindings?: PrivateChatExitBindings;
+}
+/** L8 bindings of the standing chat exits (the daemon wires them only where exits are available). */
+export interface PrivateChatExitBindings {
+  positions(agentId: string): readonly PrivatePosition[];
+  adhocBuys(agentId: string): readonly PrivateAdhocBuy[];
+  /** Review R3-4 (D-20261202-08): one confirmed rule revision by id (a lot's opening revision, or the plan's head); a throw is unreadable. */
+  readRevision(agentId: string, revisionId: string): BehaviorRuleRevision;
+  /** Review R3-1: the trading wallet's `chat_exit` authority tag (private-trading-keystore.ts authorityTag and verifyAuthorityTag): `tag`
+   * at the proven yes, `verify` before any stored exit is offered (a throw, such as a locked wallet, is unreadable); `unlocked` is checked
+   * before a yes that keeps an exit is recorded. Review M2: `isLocked` (the wallet's status is exactly `locked`) decides whether a `verify`
+   * that throws is `chat_exits_locked` (unlock it) or `chat_exits_unverified` (absent, held or unreadable wallet; a throw is not locked). */
+  keys: {
+    unlocked(agentId: string): boolean;
+    isLocked(agentId: string): boolean;
+    tag(agentId: string, fields: readonly string[]): string;
+    verify(agentId: string, fields: readonly string[], tag: string): boolean;
+  };
+  /** Review I1: after the owner's withdrawal, drops every pending AI sell proposal citing a withdrawn exit (`all`: any chat exit). Process-local
+   * (the exit worker's memory); a throw is ignored (the worker also reads the cited exit again right before it acts). */
+  dropProposals?(agentId: string, exitIds: readonly string[] | "all"): void;
 }
 
 /** Delivery 3a-1: the caps a plan v2 records (null unless both caps are SOL amounts of a saved revision). */
@@ -224,7 +265,14 @@ export class PrivateBrainService {
   private readonly reviewWork = new Set<Promise<unknown>>();
   /** L5: the chat plan store (opened on first use) and the read-only plan work in flight, keyed by plan id with its agent. */
   private planStore?: PrivateChatPlanStore;
+  /** L8: the standing chat exit store (opened on first use). */
+  private exitStore?: PrivateChatExitStore;
   private readonly planWork = new Map<string, { agentId: string; abort: AbortController; work: Promise<void> }>();
+  /** Review AA-1 (option b): the grants of proven yeses, keyed by agent, plan and step. Only plan_approve with the owner socket's verified
+   * proof adds one; takePlanApproval removes it (at most once); a restart loses them all (nothing in a file can make one). */
+  private readonly approvalGrants = new Map<string, PrivateChatPlanApprovalGrant>();
+  /** Every grant this service made (checkPlanApproval accepts no other object, so no caller can build one from a plan file's data). */
+  private readonly issuedGrants = new WeakSet<PrivateChatPlanApprovalGrant>();
 
   private readonly options: PrivateBrainServiceOptions;
   private readonly agentList: string[];
@@ -250,6 +298,7 @@ export class PrivateBrainService {
     if (!addRunnerAgent(this.agentList, agentId)) return;
     this.models.addAgent(agentId);
     this.store?.addAgent(agentId); this.vault?.addAgent(agentId); this.workingSet?.addAgent(agentId); this.budget?.addAgent(agentId);
+    this.exitStore?.addAgent(agentId);
   }
 
   /** Enum-only current-instance projection. No journal/vault initialization or history scan. */
@@ -384,7 +433,9 @@ export class PrivateBrainService {
         // L3: served only by handleInterpret (it awaits a model call).
         case "setup_interpret": return privateBrainFailure(request, "invalid_request");
         // L5: served only by handlePlan.
-        case "plan_read": case "plan_confirm": return privateBrainFailure(request, "invalid_request");
+        case "plan_read": case "plan_confirm": case "plan_approve": return privateBrainFailure(request, "invalid_request");
+        // Review R3-9: served only by handleChatExit (it needs the owner socket's proof). Review I3: so is the list.
+        case "chat_exit_withdraw": case "chat_exit_list": return privateBrainFailure(request, "invalid_request");
       }
     } catch (error: unknown) { return privateBrainFailure(request, this.error(error)); }
   }
@@ -461,10 +512,23 @@ export class PrivateBrainService {
 
   /** Whether chat plans are on (L5): the production constant, or the test-only seam. */
   private chatPlansEnabled(): boolean { return this.options.chatPlans ?? PRIVATE_CHAT_PLANS_ENABLED; }
+  /** Whether one-off buys are on (the owner's row approval): the production constant, or the test-only seam. */
+  private adhocBuysEnabled(): boolean { return this.options.adhocBuys ?? PRIVATE_ADHOC_BUYS_ENABLED; }
+  /** L8: whether the owner's yes on a standing chat exit is taken: chat plans, chat exits and AI sells on (production constants or the test
+   * seams), with the position bindings wired (never on the exits-off build). */
+  private chatExitsEnabled(): boolean {
+    return this.chatPlansEnabled() && (this.options.chatExits ?? PRIVATE_CHAT_EXITS_ENABLED)
+      && privatePositionReviewsOn(this.options.judgment ?? PRIVATE_JUDGMENT_CAPABILITIES) && this.options.chatExitBindings !== undefined;
+  }
   private getPlanStore(): PrivateChatPlanStore {
     this.planStore ??= new PrivateChatPlanStore({ directory: this.options.directory, localProfileId: this.options.localProfileId,
       agentIds: this.agentList, assertAvailable: () => this.options.assertAvailable() });
     return this.planStore;
+  }
+  private getExitStore(): PrivateChatExitStore {
+    this.exitStore ??= new PrivateChatExitStore({ directory: this.options.directory, localProfileId: this.options.localProfileId,
+      agentIds: this.agentList, assertAvailable: () => this.options.assertAvailable() });
+    return this.exitStore;
   }
   /** The confirmed Solana head a plan binds: null when there is none, undefined when it cannot be read (review R2 finding 1 (d): an
    * unreadable head is never taken as "no head"). A plan made while it is unreadable binds null and so refuses plan_changed once a head
@@ -472,23 +536,309 @@ export class PrivateBrainService {
   private planHead(agentId: string): string | null | undefined {
     try { return this.options.readConfirmedRules?.(agentId, "solana").head.revisionId ?? null; } catch { return undefined; }
   }
+  /** Review AA-5: the head id and whether it is an AI-mode head (D-20261202-16), from one read; undefined when it cannot be read. */
+  private planHeadMode(agentId: string): { id: string | null; ai: boolean } | undefined {
+    try {
+      const rules = this.options.readConfirmedRules?.(agentId, "solana");
+      return { id: rules?.head.revisionId ?? null, ai: privateJudgmentRevision(rules?.revision) };
+    } catch { return undefined; }
+  }
+  private monotonicNow(): number { return (this.options.monotonicNow ?? (() => performance.now()))(); }
+  private approvalGrantKey(agentId: string, planId: string, stepId: string): string { return `${agentId}\u0000${planId}\u0000${stepId}`; }
+  /** The agent's runtime version now, or null when it cannot be read. */
+  private runtimeVersion(agentId: string): number | null {
+    try { const state = this.options.readState(agentId); return state ? state.version : null; } catch { return null; }
+  }
+  /** Review AA-1, AA-4, AA-6, AA-9: the check of one proven yes now (the grant from this daemon's memory, the stored record, the current head
+   * and its mode, the runtime version, the wall clock and the monotonic clock). Never ok without a grant; a grant never comes from a file. */
+  checkPlanApproval(grant: PrivateChatPlanApprovalGrant | undefined):
+    { ok: true; approval: PrivateChatPlanApproval } | { ok: false; code: PrivateChatPlanRefusal } {
+    if (!grant || !this.issuedGrants.has(grant) || this.closed || !this.chatPlansEnabled() || !this.adhocBuysEnabled()) {
+      return { ok: false, code: "approval_unproven" };
+    }
+    const read = this.getPlanStore().read(grant.agentId, grant.planId);
+    if (!read) return { ok: false, code: "plan_not_found" };
+    if (read.kind === "unreadable") return { ok: false, code: "plan_unreadable" };
+    const head = this.planHeadMode(grant.agentId);
+    if (head === undefined) return { ok: false, code: "rules_unreadable" };
+    return privateChatPlanApprovalCheck(read.record, grant, { head: head.id, headAi: head.ai, version: this.runtimeVersion(grant.agentId),
+      wallMs: Date.now(), monoMs: this.monotonicNow() });
+  }
+  /** L7: the proven yeses of the agent not yet taken (planId and stepId, oldest first), for the one-off buy worker; nothing while the
+   * switches are off. Never a grant: the worker takes one with takePlanApproval. */
+  pendingPlanApprovals(agentId: string): readonly { planId: string; stepId: string }[] {
+    if (this.closed || !this.chatPlansEnabled() || !this.adhocBuysEnabled()) return [];
+    const monoMs = this.monotonicNow();
+    // Only a buy row's yes (no exit data): an exit's yes is never taken (or used up) by the one-off buy worker.
+    return [...this.approvalGrants.values()].filter((item) => item.agentId === agentId && item.deadlineMonoMs > monoMs && item.approval.exitData === null)
+      .sort((a, b) => a.approval.approvedAt - b.approval.approvedAt).map((item) => ({ planId: item.planId, stepId: item.stepId }));
+  }
+  /** L8: the standing exit one exit row would keep (pure over the stored plan as shown now, plus, for `held_position`, the agent's lots of the
+   * coin now), or why the yes must be refused. Undefined when the row is no well-formed exit row of a readable plan: the store's approve then
+   * refuses it (and a yes it records anyway keeps nothing: exit_not_saved). The store's approve re-checks the row; this only adds what the
+   * exit binds. */
+  private standingExit(agentId: string, planId: string, rowIndex: number, stepId: string):
+    Omit<PrivateChatExitInput, "approvalDigest" | "createdAt"> | PrivateChatPlanRefusal | undefined {
+    const read = this.getPlanStore().read(agentId, planId);
+    if (!read || read.kind === "unreadable") return undefined;
+    const record = read.record;
+    const view = privateChatPlanView(record, Date.now());
+    const step = Number.isSafeInteger(rowIndex) ? view?.steps[rowIndex] : undefined;
+    const reading = record.readings[Number(stepId.slice(1)) - 1];
+    if (!view || !view.coin || !step || step.stepId !== stepId || step.kind !== "conditional_exit" || !reading || reading.kind !== "conditional_exit"
+      || record.ruleRevisionId === null) return undefined;
+    const value = reading.value as { after?: unknown; sellBps?: unknown };
+    const after = value.after === "this_buy" || value.after === "held_position" ? value.after : undefined;
+    const sellBps = value.sellBps === 2500 || value.sellBps === 5000 || value.sellBps === 10000 ? value.sellBps : undefined;
+    if (!after || !sellBps || !privateChatExitWords(step.condition) || !privateChatExitWords(step.quote)) return "row_not_approvable";
+    const buy = view.steps.find((item) => item.kind === "adhoc_buy");
+    if (after === "this_buy" && !buy) return "row_not_approvable";
+    const bindings = this.options.chatExitBindings!;
+    // Review R3-4 (D-20261202-08): a position is reviewed only while its opening revision holds a confirmed sell reading a review may cite
+    // (a compiler 1.7.0 head); a chat exit only adds one more citable id there and never makes a 1.5.0 or 1.6.0 position reviewable, so a
+    // yes no review could ever act on is refused.
+    const reviewed = (revisionId: string): boolean | undefined => {
+      try { return privateReviewSellRules(bindings.readRevision(agentId, revisionId)).length > 0; } catch { return undefined; }
+    };
+    let positionIds: string[] = [];
+    if (after === "held_position") {
+      let positions: readonly PrivatePosition[];
+      try { positions = bindings.positions(agentId); } catch { return "exit_positions_unreadable"; }
+      const lots = positions.filter((item) => item.state !== "closed" && item.tokenMint === view.coin!.mint);
+      // A chat exit sells only AI-bought lots; a held lot it could not sell would make "while you hold it" untrue, so the yes is refused.
+      if (lots.some((item) => item.origin !== "judgment" || typeof item.judgmentRevisionId !== "string")) return "exit_position_not_ai";
+      if (lots.length === 0) return "exit_no_position";
+      if (lots.length > PRIVATE_CHAT_EXIT_MAX_POSITIONS) return "exit_position_count";
+      for (const lot of lots) {
+        const ok = reviewed(lot.judgmentRevisionId!);
+        if (ok === undefined) return "rules_unreadable";
+        if (!ok) return "exit_not_reviewed";
+      }
+      positionIds = lots.map((item) => item.positionId).sort();
+    } else {
+      // `this_buy`: the plan's own buy opens its lot under the plan's head (the one-off buy refuses any other head).
+      const ok = reviewed(record.ruleRevisionId);
+      if (ok === undefined) return "rules_unreadable";
+      if (!ok) return "exit_not_reviewed";
+    }
+    // Review R3-1: the exit is kept only with its `chat_exit` tag, which needs the unlocked trading wallet; checked before the yes is recorded.
+    let unlocked = false;
+    try { unlocked = bindings.keys.unlocked(agentId); } catch { unlocked = false; }
+    if (!unlocked) return "exit_wallet_locked";
+    return { planId, stepId, chatPlanDigest: record.planDigest.slice("sha256:".length), mint: view.coin.mint, after,
+      buyStepId: after === "this_buy" ? buy!.stepId : null, positionIds, sellBps, condition: step.condition!, sellWords: step.quote,
+      ruleRevisionId: record.ruleRevisionId };
+  }
+  /** L8: writes one standing exit (false when it could not be saved: the store refused or could not be read). Records still bound to an open
+   * position, or whose one-off buy is not settled, are never evicted for room. */
+  private saveStandingExit(agentId: string, input: PrivateChatExitInput): boolean {
+    try {
+      const store = this.getExitStore(); const bindings = this.options.chatExitBindings!;
+      // A withdrawn exit is never live, so it may be evicted for room (with its withdrawal).
+      const exits = privateChatExitStanding(store.readSealed(agentId));
+      const live = privateChatExitLive(exits, bindings.positions(agentId), bindings.adhocBuys(agentId));
+      store.record(agentId, input, input.createdAt, live, this.chatExitKeys(agentId));
+      return true;
+    } catch { return false; }
+  }
+  /** Review R3-1, R3-9: the trading wallet's `chat_exit` key of one agent (a throw is a wallet that cannot tag or verify). */
+  private chatExitKeys(agentId: string): PrivateChatExitKeys {
+    const bindings = this.options.chatExitBindings!;
+    return { tag: (fields) => bindings.keys.tag(agentId, fields), verify: (fields, tag) => bindings.keys.verify(agentId, fields, tag) };
+  }
+  /** L7: one stored plan for the one-off buy worker's plan facts (read-only), or why it cannot be read. */
+  chatPlanRecord(agentId: string, planId: string): PrivateChatPlanRecord | "plan_not_found" | "plan_unreadable" {
+    const read = this.getPlanStore().read(agentId, planId);
+    if (!read) return "plan_not_found";
+    return read.kind === "unreadable" ? "plan_unreadable" : read.record;
+  }
+  /** L7 (review AA-7): the owner's setup sizing policy now (the per-buy amount a buy row's SOL figure is computed from, and its slippage). */
+  sizingPolicy(agentId: string): PrivateBuyAmountPolicy | null { return this.getStore().sizingPolicy(agentId); }
+  /** L7 and review R3-8: a new plan's buy basis (privateChatPlanBuyBasisOf over one read of the setup sizing and of the spend limits now). */
+  private planBuyBasis(agentId: string): PrivateChatPlanBuyBasis {
+    const readLimits = this.options.readSpendLimits;
+    return privateChatPlanBuyBasisOf(() => this.getStore().sizingPolicy(agentId), readLimits === undefined ? undefined : () => readLimits(agentId).limits);
+  }
+  /** L7 for L8 (design 2.4, 2.5; D-20261202-16): the standing chat exit instructions bound to the agent's open AI-bought positions now,
+   * read-only (privateChatExitInstructions over the standing exit store, the position ledger and the one-off buy records). The reviewer reads
+   * chat instructions only through this. Unconditional (D-20261202-06): a stored instruction is read whatever the switches; only the reviewer,
+   * constructed while model exits are on, ever offers one. Throws when any of the three cannot be read (the reviewer then offers none and its
+   * holds fail closed); no bindings wired (the exits-off build) or no stored exit: none. Review R3-1: every stored record's `chat_exit` tag
+   * is verified first with the trading wallet's key; one record whose tag does not verify (written by any path other than the proven yes),
+   * or a wallet that cannot verify (locked, missing, held), throws too, so nothing is offered and the holds fail closed. R3 recheck N2: those
+   * two throws carry their own hold (PrivateChatExitHoldError: `chat_exits_locked`, `chat_exits_unverified`), so the owner is told to unlock
+   * the wallet or to run the recover instead of a generic `reviews_unavailable`. Review R3-9: every withdrawal's tag and the whole-snapshot
+   * seal are verified too, and a withdrawn exit is never offered. */
+  positionInstructions(agentId: string): readonly PrivateChatPositionInstruction[] {
+    const bindings = this.options.chatExitBindings;
+    if (this.closed) throw new PrivateBrainStoreError("state_unavailable");
+    if (!bindings || !this.options.agentIds.includes(agentId)) return Object.freeze([]);
+    const sealed = this.readSealedExits(agentId);
+    if (sealed.exits.length === 0) return Object.freeze([]);
+    let verified: boolean;
+    try { verified = privateChatExitVerified(sealed, (fields, tag) => bindings.keys.verify(agentId, fields, tag)); }
+    catch { throw new PrivateChatExitHoldError(this.walletLocked(agentId) ? "chat_exits_locked" : "chat_exits_unverified"); }
+    if (!verified) throw new PrivateChatExitHoldError("chat_exits_unverified");
+    return privateChatExitInstructions(privateChatExitStanding(sealed), bindings.positions(agentId), bindings.adhocBuys(agentId));
+  }
+  /** Review I2: the stored exits as read; a file changed under the running daemon (the store holds it until the recover) is
+   * `chat_exits_unverified`, so the owner is told to withdraw all, which opens it again. */
+  private readSealedExits(agentId: string): PrivateChatExitSealed {
+    const store = this.getExitStore();
+    try { return store.readSealed(agentId); } catch (error: unknown) {
+      if (!this.closed && error instanceof PrivateChatExitStoreError && error.code === "state_unavailable" && store.changed(agentId)) {
+        throw new PrivateChatExitHoldError("chat_exits_unverified");
+      }
+      throw error;
+    }
+  }
+  /** Review M2: true only when the trading wallet's status is exactly `locked` (a throw is not locked). */
+  private walletLocked(agentId: string): boolean {
+    try { return this.options.chatExitBindings?.keys.isLocked(agentId) === true; } catch { return false; }
+  }
+  /** Review AA-4: the only way to obtain an approval for use (L7 takes it before it builds or signs, then re-checks the same grant with
+   * checkPlanApproval in the sign-time callback). A grant is handed out at most once: it leaves this daemon's memory when taken, so a second
+   * take, a retry or a restart finds none (`approval_unproven`) and the stored yes refuses any new yes for that step (`approval_replayed`). */
+  takePlanApproval(agentId: string, planId: string, stepId: string):
+    { ok: true; grant: PrivateChatPlanApprovalGrant; approval: PrivateChatPlanApproval } | { ok: false; code: PrivateChatPlanRefusal } {
+    const key = this.approvalGrantKey(agentId, planId, stepId);
+    const grant = this.approvalGrants.get(key);
+    const checked = this.checkPlanApproval(grant);
+    if (!checked.ok || !grant) return checked.ok ? { ok: false, code: "approval_unproven" } : checked;
+    this.approvalGrants.delete(key);
+    return { ok: true, grant, approval: checked.approval };
+  }
+
+  /** Review R3-9 and R3 recheck N2: the owner's withdrawal of one standing chat exit (`exitId`) or the recover (`all`). Only with the owner
+   * socket's proven frame (`proof.proven`, the trading-wallet passphrase verified for this frame: `proof_required` otherwise, before any store
+   * is touched); review I8: the daemon refuses it (and the list) before any proof while chat exits are off; only on a build where chat exits can be read
+   * (`exits_unavailable` otherwise). One exit: the stored content must verify first (`chat_exits_unverified`: run the recover). The recover
+   * trusts nothing stored: it drops what does not verify and withdraws every exit left. Writes nothing when nothing is stored. */
+  handleChatExit(input: PrivateBrainRequest, proof?: { readonly proven: boolean }): PrivateBrainResponse {
+    const request = parsePrivateBrainRequest(input);
+    try {
+      if (this.closed) return privateBrainFailure(request, "closing");
+      if (request.localProfileId !== this.options.localProfileId) return privateBrainFailure(request, "profile_conflict");
+      if (request.instanceId !== this.options.instanceId) return privateBrainFailure(request, "instance_conflict");
+      if (!this.options.agentIds.includes(request.agentId)) return privateBrainFailure(request, "unknown_agent");
+      if (request.action !== "chat_exit_withdraw" && request.action !== "chat_exit_list") return privateBrainFailure(request, "invalid_request");
+      const refused = (code: PrivateChatExitWithdrawRefusal): PrivateBrainResponse => privateBrainSuccess(request, { chatExits: { state: "refused", code } });
+      if (request.action === "chat_exit_list") return this.listChatExits(request, refused);
+      if (proof?.proven !== true) return privateBrainFailure(request, "proof_required");
+      const bindings = this.options.chatExitBindings;
+      if (!bindings) return refused("exits_unavailable");
+      const store = this.getExitStore(); const keys = this.chatExitKeys(request.agentId);
+      try {
+        const ids = request.exitId === "all" ? store.recover(request.agentId, Date.now(), keys)
+          : [store.withdraw(request.agentId, request.exitId, Date.now(), keys)];
+        // Review I1: every pending AI sell citing a withdrawn exit is dropped now (the recover: any chat exit, since it also drops exits
+        // that did not verify and returns only the ids withdrawn now).
+        try { bindings.dropProposals?.(request.agentId, request.exitId === "all" ? "all" : ids); } catch { /* The worker re-reads it before it acts. */ }
+        return privateBrainSuccess(request, { chatExits: { state: "withdrawn", ids: [...ids] } });
+      } catch (error: unknown) {
+        if (error instanceof PrivateChatExitStoreError) {
+          if (error.code === "exit_not_found" || error.code === "already_withdrawn" || error.code === "wallet_locked") return refused(error.code);
+          if (error.code === "unverified") return refused("chat_exits_unverified");
+          // Review I2: one exit of a file changed under the running daemon: the recover (`all`) is the owner's way out.
+          if (error.code === "state_unavailable" && request.exitId !== "all" && store.changed(request.agentId)) return refused("chat_exits_unverified");
+        }
+        throw error;
+      }
+    } catch (error: unknown) { return privateBrainFailure(request, this.error(error)); }
+  }
+
+  /** Review I3: the owner's list of standing chat exits (read-only, no proof): only once every stored exit, withdrawal, the seal and the mark
+   * verify (`chat_exits_unverified` otherwise: withdraw all; `wallet_locked` when the wallet is locked). Withdrawn exits are not listed. */
+  private listChatExits(request: PrivateBrainRequest, refused: (code: PrivateChatExitWithdrawRefusal) => PrivateBrainResponse): PrivateBrainResponse {
+    const bindings = this.options.chatExitBindings;
+    if (!bindings) return refused("exits_unavailable");
+    let sealed: PrivateChatExitSealed;
+    try { sealed = this.readSealedExits(request.agentId); } catch (error: unknown) {
+      if (privateChatExitHoldOf(error) === "chat_exits_unverified") return refused("chat_exits_unverified");
+      throw error;
+    }
+    let verified: boolean;
+    try { verified = privateChatExitVerified(sealed, (fields, tag) => bindings.keys.verify(request.agentId, fields, tag)); }
+    catch { return refused(this.walletLocked(request.agentId) ? "wallet_locked" : "chat_exits_unverified"); }
+    if (!verified) return refused("chat_exits_unverified");
+    const exits = privateChatExitStanding(sealed).map((item) => ({ id: item.id, mint: item.mint, after: item.after, sellBps: item.sellBps,
+      createdAt: item.createdAt }));
+    return privateBrainSuccess(request, { chatExits: { state: "standing", exits } });
+  }
 
   /** Agent language layer L5 (design 2.7; D-20261129-25, D-20261129-31): plan_read and plan_confirm. The switch (off in production) is
    * checked before any store, model or budget is touched. plan_confirm records the owner's RUN (bound to the plan digest and the head) with
    * every read-only item `pending`, answers at once, and runs the items in the background; the card reads the plan back. A plan read while
    * no work of it is in flight has its open items made `interrupted` (never run again). Nothing here buys, sells, reserves or builds. */
-  handlePlan(input: PrivateBrainRequest): Promise<PrivateBrainResponse> {
+  /** `proof` (plan_approve only): the daemon's owner-socket gate outcome. Only `proven: true` (the trading-wallet passphrase verified on the
+   * owner's local socket for this frame) lets an approval be recorded; no other caller (an in-process call, a chat reply, a relayed message)
+   * can supply it. */
+  handlePlan(input: PrivateBrainRequest, proof?: { readonly proven: boolean }): Promise<PrivateBrainResponse> {
     const request = Object.freeze({ ...parsePrivateBrainRequest(input) });
     try {
       if (this.closed) return Promise.resolve(privateBrainFailure(request, "closing"));
       if (request.localProfileId !== this.options.localProfileId) return Promise.resolve(privateBrainFailure(request, "profile_conflict"));
       if (request.instanceId !== this.options.instanceId) return Promise.resolve(privateBrainFailure(request, "instance_conflict"));
       if (!this.options.agentIds.includes(request.agentId)) return Promise.resolve(privateBrainFailure(request, "unknown_agent"));
-      if ((request.action !== "plan_read" && request.action !== "plan_confirm") || !this.chatPlansEnabled()) {
+      if ((request.action !== "plan_read" && request.action !== "plan_confirm" && request.action !== "plan_approve") || !this.chatPlansEnabled()
+        || (request.action === "plan_approve" && !this.adhocBuysEnabled() && !this.chatExitsEnabled())) {
         return Promise.resolve(privateBrainFailure(request, "invalid_request"));
       }
-      const store = this.getPlanStore();
       const refused = (code: PrivateChatPlanRefusal): Promise<PrivateBrainResponse> => Promise.resolve(privateBrainSuccess(request, { plan: { state: "refused", code } }));
+      if (request.action === "plan_approve") {
+        // The owner's socket proof first, before any store, head or text check (a frame without it never reaches the store).
+        if (proof?.proven !== true) return Promise.resolve(privateBrainFailure(request, "proof_required"));
+        if (request.typed !== PRIVATE_CHAT_PLAN_APPROVAL_WORD) return refused("approval_not_typed");
+        const head = this.planHeadMode(request.agentId);
+        if (head === undefined) return refused("rules_unreadable");
+        // Review AA-6: the yes binds the agent's runtime version at this moment.
+        const version = this.runtimeVersion(request.agentId);
+        if (version === null) return refused("agent_unreadable");
+        const kinds = { buys: this.adhocBuysEnabled(), exits: this.chatExitsEnabled() };
+        // L8: a standing exit the owner keeps is built (and a held position bound) before the yes is recorded, so a yes that cannot keep
+        // its exit is refused, never recorded with nothing standing.
+        let standing: Omit<PrivateChatExitInput, "approvalDigest" | "createdAt"> | undefined;
+        if (request.exitData === "keep_numbers" && kinds.exits) {
+          const built = this.standingExit(request.agentId, request.planId, request.rowIndex, request.stepId);
+          if (typeof built === "string") return refused(built);
+          standing = built;
+        }
+        let approved: PrivateChatPlanConfirm;
+        // Review AA-9: the monotonic clock is read beside the wall clock the store records the yes with.
+        const monoMs = this.monotonicNow();
+        try {
+          approved = this.getPlanStore().approve(request.agentId, request.planId, { planDigest: request.planDigest, rowIndex: request.rowIndex,
+            stepId: request.stepId, approvalDigest: request.approvalDigest, exitData: request.exitData, ruleRevisionId: head.id, headAi: head.ai, kinds },
+          Date.now());
+        } catch (error: unknown) {
+          if (error instanceof PrivateChatPlanStoreError && error.code === "clock_rollback") return refused("clock_behind");
+          throw error;
+        }
+        if (approved.kind === "plan") {
+          const approval = approved.record.approvals?.find((item) => item.stepId === request.stepId);
+          // L8: the owner's kept exit is written once, from this proven yes only (D-20261202-16); a remove writes nothing and grants nothing.
+          if (approval && approval.exitData !== null) {
+            if (approval.exitData === "keep_numbers") {
+              if (!standing || head.id === null) return refused("exit_not_saved");
+              const saved = this.saveStandingExit(request.agentId, { ...standing, ruleRevisionId: head.id,
+                approvalDigest: approval.approvalDigest.slice("sha256:".length), createdAt: approval.approvedAt });
+              if (!saved) return refused("exit_not_saved");
+            }
+            return Promise.resolve(privateBrainSuccess(request, { plan: { state: "plan", record: approved.record } }));
+          }
+          // Review AA-1: the grant of this proven yes, in memory only. A recorded yes always has a head (a plan without one refuses no_strategy).
+          if (approval && head.id !== null) {
+            for (const [key, item] of this.approvalGrants) if (item.deadlineMonoMs <= monoMs) this.approvalGrants.delete(key);
+            const grant: PrivateChatPlanApprovalGrant = Object.freeze({ agentId: request.agentId, planId: request.planId, stepId: request.stepId,
+              approval: Object.freeze({ ...approval }), head: head.id, version, deadlineMonoMs: monoMs + (approval.expiresAt - approval.approvedAt) });
+            this.issuedGrants.add(grant);
+            this.approvalGrants.set(this.approvalGrantKey(request.agentId, request.planId, request.stepId), grant);
+          }
+        }
+        return Promise.resolve(privateBrainSuccess(request, { plan: approved.kind === "refused" ? { state: "refused", code: approved.code }
+          : { state: "plan", record: approved.record } }));
+      }
+      const store = this.getPlanStore();
       if (request.action === "plan_read") {
         const read = store.read(request.agentId, request.planId);
         if (!read) return refused("plan_not_found");
@@ -983,7 +1333,7 @@ export class PrivateBrainService {
     this.closePromise = Promise.allSettled([...this.inFlight, ...this.credentialWork, ...this.chatWork, ...this.interpretWork, ...this.reviewWork, ...this.signalWork, ...this.signalReads, ...this.autonomyWork, ...this.sizingWork,
       ...[...this.planWork.values()].map((item) => item.work),
       ...(this.storeOpen ? [this.storeOpen] : []), ...(this.workingSetOpen ? [this.workingSetOpen] : [])]).then(() => {
-      this.vault?.close(); this.workingSet?.close(); this.store?.close(); this.budget?.close(); this.planStore?.close();
+      this.vault?.close(); this.workingSet?.close(); this.store?.close(); this.budget?.close(); this.planStore?.close(); this.exitStore?.close();
     });
     return this.closePromise;
   }
@@ -1206,8 +1556,8 @@ export class PrivateBrainService {
         }
         // Delivery 3b T10: the position reviewer's hold (only while model exits are on), before any model call.
         if (this.options.reviewHold) {
-          let review: "review_capacity" | "reviews_unavailable" | null;
-          try { review = this.options.reviewHold(agentId); } catch { review = "reviews_unavailable"; }
+          let review: "review_capacity" | "reviews_unavailable" | PrivateChatExitHold | null;
+          try { review = this.options.reviewHold(agentId); } catch (error: unknown) { review = privateChatExitHoldOf(error) ?? "reviews_unavailable"; }
           if (review !== null) throw new SignalHold(review);
         }
         const now = Date.now();
@@ -1498,7 +1848,13 @@ export class PrivateBrainService {
         ...(this.chatPlansEnabled() ? { chatPlans: { interpret: (signal: AbortSignal) => {
           this.assertJobCurrent(agentId, active, model.revision, work.job.generation, signal);
           return runPrivateChatInterpret({ adapter: model.adapter, signal, text: work.text, planId: randomUUID(), nowMs: () => Date.now(),
-            ruleRevisionId: this.planHead(agentId) ?? null, save: (record) => {
+            // Review AA-3: a plan made while one-off buys are on says on its buy row what the owner's yes does.
+            ruleRevisionId: this.planHead(agentId) ?? null, oneOffBuys: this.adhocBuysEnabled(),
+            // L8: a plan made while chat exits are on asks the owner's yes on its exit rows now.
+            ...(this.chatExitsEnabled() ? { chatExits: true } : {}),
+            // L7 (review AA-7): a plan made while one-off buys are on turns each buy size into the SOL figure its row shows.
+            // Review R3-8: with the terms that row shows (the setup slippage and the spend limits now).
+            ...(this.adhocBuysEnabled() ? { buyBasis: this.planBuyBasis(agentId) } : {}), save: (record) => {
               this.assertJobCurrent(agentId, active, model.revision, work.job.generation, signal);
               this.getPlanStore().create(agentId, record, record.createdAt);
             } });

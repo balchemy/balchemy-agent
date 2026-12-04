@@ -58,7 +58,7 @@ function splitCommandAndArgs(positional: string[]): { commandPath: string[]; arg
 
   if (!first) return { commandPath: [], args: [] };
 
-  if (first === "runner" && ["start", "add", "status", "stop", "arm", "disarm", "shutdown", "recover", "pair", "model", "chat", "result", "model-lock", "model-save", "model-unlock", "model-status", "rules", "intent", "decisions", "decision", "limits", "budget", "sizing", "wallet", "rpc", "trades", "positions", "owner-pin", "guardrails", "signals"].includes(second ?? "")) {
+  if (first === "runner" && ["start", "add", "status", "stop", "arm", "disarm", "shutdown", "recover", "pair", "model", "chat", "result", "model-lock", "model-save", "model-unlock", "model-status", "rules", "intent", "decisions", "decision", "limits", "budget", "sizing", "wallet", "rpc", "trades", "positions", "owner-pin", "guardrails", "signals", "chat-exits"].includes(second ?? "")) {
     return { commandPath: [first, second as string], args: positional.slice(2) };
   }
 

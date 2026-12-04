@@ -82,6 +82,15 @@ export function decisionOutboxDelay(attempts: number, random: number, retryAfter
   const jitter = Math.min(Math.max(Number.isFinite(random) ? random : 0, 0), 1);
   return Math.max(DECISION_OUTBOX_BACKOFF_BASE_MS, Math.floor(step / 2 + jitter * (step / 2)));
 }
+/** A held report's code-shaped hold reason this build's list does not name (a newer runner wrote it, D-20261202-18) is read as `other`,
+ * the projection privateDecisionReport applies to an unknown reason, so going back to this build never holds the outbox over a newer code
+ * (rollback target rule, D-20261202-06). Only `action: "hold"` with a bounded lowercase code is mapped; every other shape still fails. */
+const HOLD_REASON_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+function knownHoldReason(report: unknown): unknown {
+  if (!isRecord(report) || report.action !== "hold" || typeof report.holdReason !== "string" || HOLD_REASONS.has(report.holdReason)
+    || !HOLD_REASON_CODE.test(report.holdReason)) return report;
+  return { ...report, holdReason: "other" };
+}
 function decodeEntry(value: unknown): DecisionOutboxEntry {
   if (!isRecord(value) || !exactKeys(value, ["serverAgentId", "bindingDigest", "report", "attempts", "enqueuedAt", "nextAttemptAt"])) fail();
   if (typeof value.serverAgentId !== "string" || value.serverAgentId.length > 64 || !isId(value.serverAgentId)
@@ -89,7 +98,7 @@ function decodeEntry(value: unknown): DecisionOutboxEntry {
     || !isTimestamp(value.attempts) || value.attempts > DECISION_OUTBOX_MAX_ATTEMPTS
     || !isTimestamp(value.enqueuedAt) || !isTimestamp(value.nextAttemptAt)) fail();
   let report: RunnerDecisionReport;
-  try { report = { ...validateRunnerDecisionReport(value.report) }; } catch { return fail(); }
+  try { report = { ...validateRunnerDecisionReport(knownHoldReason(value.report)) }; } catch { return fail(); }
   return { serverAgentId: value.serverAgentId, bindingDigest: value.bindingDigest, report, attempts: value.attempts,
     enqueuedAt: value.enqueuedAt, nextAttemptAt: value.nextAttemptAt };
 }

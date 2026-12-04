@@ -288,7 +288,9 @@ export function recheckPrivateModelExit(snapshot: PrivateExitSnapshot, position:
 export const PRIVATE_MODEL_EXIT_REFUSALS = ["model_exits_off", "proposal_invalid", "position_not_reviewable"] as const;
 /** Proposal drops (the proposal is consumed and nothing is sold), and the ledger refusal `model_exit_limit` (PRIVATE_POSITION_ERRORS). */
 export const PRIVATE_MODEL_EXIT_DROPS = ["review_drifted", "review_expired", "review_changed", "code_exit_won", "ai_sells_paused", "price_unavailable",
-  "sell_refused", "model_exit_limit", "reviews_held"] as const;
+  "sell_refused", "model_exit_limit", "reviews_held", "agent_changed",
+  // Review I1: the standing chat exit the AI sell cited was withdrawn, or is no longer bound to the position (or could not be read).
+  "chat_exit_gone"] as const;
 /** The proposal reached the exit build and submission (the sell's own outcome is the position's, as for any exit). */
 export const PRIVATE_MODEL_EXIT_STARTED = "sell_started";
 export type PrivateModelExitRefusal = typeof PRIVATE_MODEL_EXIT_REFUSALS[number];
@@ -307,8 +309,27 @@ export const PRIVATE_MODEL_EXIT_TEXT: Readonly<Record<PrivateModelExitCode, stri
   sell_refused: "The AI sell could not be made, so AI sells of this position pause for 60 minutes. Your stop-loss and take-profit still act.",
   model_exit_limit: "No AI sell is left for this position: at most 4 per position and 8 per coin, and room is always kept for your stop-loss and take-profit.",
   reviews_held: "AI checks are held for this agent now (exits only, or held for your settings), so the AI sell was dropped. Your stop-loss and take-profit act.",
+  agent_changed: "The agent was disarmed, re-armed, paused or stopped since the AI check, or its state could not be read, so the AI sell was dropped.",
+  chat_exit_gone: "The AI sell cited your chat exit, but you withdrew it or it was no longer set for this position (or could not be read), so the sell was dropped.",
   sell_started: "An AI sell started, on your own sell rule.",
 } satisfies Record<PrivateModelExitCode, string>);
+
+/** Review B recheck N1 (D-20261202-08): whether position reviews, and the AI sells they propose, may go on for an agent now. `allowed`:
+ * live_armed, armed and idle (owner-paused entries included) and not held; `held`: the same, but arming holds reviews (the exits-only form of
+ * D-20261129-29 or entries held for unsealed owner settings), where the stop-loss and take-profit still act, so only `held` records
+ * `reviews_held` and its text; `stopped`: anything else (disarmed, stopped, not idle, or the state is unknown), recorded `agent_changed`, whose
+ * text promises nothing about exits (a disarmed or stopped agent sells nothing at all). `held()` is read only for an armed, idle agent; a
+ * throw from it propagates (the caller reads `stopped`). */
+export type PrivateReviewAllowance = "allowed" | "held" | "stopped";
+export function privateReviewAllowance(state: { readonly mode: string; readonly armed: boolean; readonly lifecycle: string } | undefined,
+  held: () => boolean): PrivateReviewAllowance {
+  if (state?.mode !== "live_armed" || state.armed !== true || state.lifecycle !== "idle") return "stopped";
+  return held() ? "held" : "allowed";
+}
+/** The AI sell code of an allowance that is not `allowed` (N1). */
+export function privateReviewAllowanceCode(allowance: Exclude<PrivateReviewAllowance, "allowed">): "reviews_held" | "agent_changed" {
+  return allowance === "held" ? "reviews_held" : "agent_changed";
+}
 
 /** L6: the smallest distance, in bps, between one valuation and a DOWNSIDE trigger of the position, measured like the evaluation
  * (norm against cost; the trailing stop against the high-water mark): the stop-loss, and the trailing stop while armed. Upside

@@ -16,10 +16,11 @@
  * DCA (decision): an add record binds the exit snapshot of the head at its creation (private-dca-store.ts, digest-bound), so FUTURE lots
  * of a campaign always follow the newest confirmed revision whatever the owner answers here; EXISTING lots are positions like any other
  * and follow this yes or no. An add in flight is never edited: its mint is skipped (`buy_in_flight`) and its lot opens with the exits it
- * was planned with. Local only: nothing is signed, sent or sold, and Balchemy never evaluates a trigger (rules stay local). */
+ * was planned with. L7: a one-off buy is treated the same way (a running one refuses `buy_preparing`, an unsettled one's mint is skipped). Local only: nothing is signed, sent or sold, and Balchemy never evaluates a trigger (rules stay local). */
 import { createHash } from "node:crypto";
 import { isPrivateSubmissionTerminal, type PrivateSubmissionAttempt } from "./private-submission-journal.js";
 import { privateDcaAddUnsettled, type PrivateDcaAdd } from "./private-dca-store.js";
+import { privateAdhocBuyUnsettled, type PrivateAdhocBuy } from "./private-adhoc-store.js";
 import type { PrivateExecutionIntent } from "./private-execution-intents.js";
 import { privateExitSnapshotValid, type PrivateExitSnapshot, type PrivateExitSnapshotWritable } from "./private-exit-triggers.js";
 import { privateExitRebindRefusal, privateExitSnapshotKey, PrivatePositionError, type PrivateExitRebindSkip, type PrivatePosition,
@@ -57,6 +58,9 @@ export interface PrivateExitRebindOptions {
   readIntents(agentId: string): readonly PrivateExecutionIntent[];
   /** DCA add records; absent when this build does not declare dca.v1 (no adds exist then). */
   readDcaAdds?(agentId: string): readonly PrivateDcaAdd[];
+  /** L7 one-off buy records (read whatever the switches, D-20261202-06): a running one is a buy being prepared, and an unsettled one's mint
+   * is in flight. Absent: no one-off buy exists. */
+  readAdhocBuys?(agentId: string): readonly PrivateAdhocBuy[];
   /** Delivery 3a-1 (M9): true when the agent's confirmed head is an AI judgment revision; checked first, so preview and apply both refuse
    * `rules_mode_mismatch` (a throw refuses state_unavailable). Absent: not checked here; a judgment head then still never re-binds, because
    * the production execution options do not declare `judgment.v1`, so readRules derives no exit binding for it (`rules_missing`). The
@@ -126,12 +130,13 @@ export class PrivateExitRebind {
     const attempts = this.#read(() => o.readAttempts(agentId));
     const intents = this.#read(() => o.readIntents(agentId));
     const adds = this.#read(() => o.readDcaAdds?.(agentId) ?? []);
-    if (intents.some((item) => item.state === "running")) refuse("buy_preparing");
+    const adhoc = this.#read(() => o.readAdhocBuys?.(agentId) ?? []);
+    if (intents.some((item) => item.state === "running") || adhoc.some((item) => item.state === "running")) refuse("buy_preparing");
     const open = attempts.filter((item) => !isPrivateSubmissionTerminal(item.state));
     const selling = new Set<string>([...open.filter((item) => item.swap.direction === "sell").map((item) => item.swap.inputMint),
       ...positions.filter((item) => item.pendingExit !== null || item.state === "held").map((item) => item.tokenMint)]);
     const buying = new Set<string>([...open.filter((item) => item.swap.direction === "buy").map((item) => item.swap.outputMint),
-      ...adds.filter(privateDcaAddUnsettled).map((item) => item.mint)]);
+      ...adds.filter(privateDcaAddUnsettled).map((item) => item.mint), ...adhoc.filter(privateAdhocBuyUnsettled).map((item) => item.mint)]);
     const snapshots: PrivateExitSnapshot[] = []; const keys: string[] = [];
     const items = positions.map((position: PrivatePosition): PrivateExitRebindItem => {
       const key = privateExitSnapshotKey(position.exit);

@@ -1,6 +1,6 @@
 {
   "name": "@balchemyai/agent-sdk",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "license": "MIT",
   "private": false,
   "description": "Balchemy local runner SDK: signed runner clients and local LLM adapters",

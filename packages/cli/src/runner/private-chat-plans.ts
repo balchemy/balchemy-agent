@@ -3,8 +3,10 @@
  * - the chat interpret call reads only the owner's current message (code-split by splitRuleStatements) and code-built closed lists, never
  *   the history, the working set, research or token text (2.9); the shared validator of @balchemyai/agent-rules checks it in chat scope,
  *   where each digit of the owner's message belongs to at most one reading, by position (D-20261130-06);
- * - the coin is resolved by code only: a Solana address the owner pasted, or a ticker of the well-known coins list below (D-20261129-26);
- *   a research-list symbol never resolves a coin, and anything else asks for the address;
+ * - the coin is resolved by code only: a Solana address the owner pasted, or a ticker of the well-known coins list below (D-20261129-26)
+ *   that is no unit word (sol, usdc; G0); a research-list symbol never resolves a coin, and anything else asks for the address; a step whose
+ *   coin words stand outside its own words is flagged on its row (G0);
+ * - G0 (D-20261130-02 gate items 5, 6, 7 and 10; D-20261202-11): a plan made with no confirmed strategy never runs when a step could trade;
  * - each step is one card row: the owner's own words beside a fixed code line and a closed status (now, needs your yes, waits for AI sells
  *   (3b), not available). D-20261130-06: a buy, a sell or a conditional exit row is never unmarked: it shows every number it uses with its
  *   code-built role beside the owner's words, and its status is always "needs your yes" or "waits for AI sells (3b)" (the owner's yes is still
@@ -34,11 +36,22 @@ import { privateDecisionDisplayText } from "./private-judgment.js";
 import { PRIVATE_READING_NEEDS_DATA_TEXT, PRIVATE_READING_SELL_TEXT, PRIVATE_READING_SIZE_TEXT, PRIVATE_READING_UNCLEAR_TEXT,
   PRIVATE_READING_WORDS_TEXT } from "./private-readings.js";
 import { setupCardLine, withoutSetupCardLines } from "./private-setup-card.js";
+import { PRIVATE_MAX_FEE_BPS } from "./private-fee-policy.js";
+import { PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS } from "./private-sizing.js";
 
 /** Off in production: no chat message is read as a plan, no plan is written and plan_read / plan_confirm are refused before any store,
  * model or budget is touched. Only a constructor test seam (PrivateBrainService `chatPlans`, cockpit `seams.chatPlans`) turns it on; never
  * an env var, file or IPC. Flipped only in an owner-authorised release step. */
 export const PRIVATE_CHAT_PLANS_ENABLED = false;
+/** D-20261202-09 (one-off buys get their own switch after chat plans), D-20261202-16: off in production. The owner's approval of one trading
+ * row (plan_approve) is refused before any store is touched unless this AND PRIVATE_CHAT_PLANS_ENABLED are on. Only a constructor test seam
+ * (PrivateBrainService `adhocBuys`, daemon `adhocBuys`) turns it on; never an env var, file or IPC. Nothing here builds, signs or sends a buy. */
+export const PRIVATE_ADHOC_BUYS_ENABLED = false;
+/** Agent language layer L8 (D-20261202-16): off in production. The owner's yes on a conditional exit row (plan_approve with the data choice)
+ * is taken only while this, PRIVATE_CHAT_PLANS_ENABLED and AI sells (PRIVATE_MODEL_EXITS_ENABLED) are on; only then does a new plan show
+ * its exit rows as needing the owner's yes (`chatExits`). Only a constructor test seam (PrivateBrainService `chatExits`, daemon `chatExits`)
+ * turns it on; never an env var, file or IPC. Reading a stored chat exit never depends on it (D-20261202-06). */
+export const PRIVATE_CHAT_EXITS_ENABLED = false;
 
 /* ----------------------------------------------------------------------------------------------------------------------------------- *
  * Coins by name (D-20261129-26).
@@ -55,16 +68,25 @@ export const PRIVATE_KNOWN_COINS: Readonly<Record<string, string>> = Object.free
 });
 export type PrivateChatPlanCoin = { readonly state: "resolved"; readonly mint: string; readonly source: "address" | "known_list"; readonly ticker: string | null }
   | { readonly state: "unresolved" };
+/** G0 gate item (7) of D-20261130-02: the unit words amounts are written in. An asset read as one of them ("jup al 0.5 sol" read as a SOL
+ * buy) is never resolved as the coin by name; only a pasted address resolves it. The known list itself stays pinned to the backend. */
+export const PRIVATE_CHAT_PLAN_UNIT_COINS: readonly string[] = Object.freeze(["sol", "usdc"]);
+function assetWords(asset: string): string[] { return behaviorRuleJudgmentCanonicalText(asset).split(" ").filter((word) => word !== "" && word !== "$"); }
+/** Whether a reading's asset words are exactly one unit word (sol or usdc, "$" allowed). */
+function privateChatPlanUnitAsset(asset: string): boolean {
+  const words = assetWords(asset);
+  return words.length === 1 && PRIVATE_CHAT_PLAN_UNIT_COINS.includes(words[0]!);
+}
 /** The coin of a reading's asset words, by code only: one Solana address (32 bytes) the owner wrote among those words (its original
- * spelling from the owner's text), else one word of the well-known list ("$" allowed). Two different addresses, an unknown name or a
- * research-list symbol are unresolved: the owner pastes the address. */
+ * spelling from the owner's text), else one word of the well-known list ("$" allowed) that is no unit word. Two different addresses, an
+ * unknown name, a unit word or a research-list symbol are unresolved: the owner pastes the address. */
 export function privateChatPlanCoin(ownerText: string, asset: string): PrivateChatPlanCoin {
-  const words = behaviorRuleJudgmentCanonicalText(asset).split(" ").filter((word) => word !== "" && word !== "$");
+  const words = assetWords(asset);
   const addresses = new Set((ownerText.match(/[A-Za-z0-9]+/g) ?? []).filter((token) => words.includes(token.toLowerCase()) && isSolanaAddress(token)));
   if (addresses.size === 1) return Object.freeze({ state: "resolved", mint: [...addresses][0]!, source: "address", ticker: null });
   if (addresses.size > 1) return Object.freeze({ state: "unresolved" });
   const ticker = words.length === 1 ? words[0]! : undefined;
-  if (ticker !== undefined && Object.hasOwn(PRIVATE_KNOWN_COINS, ticker)) {
+  if (ticker !== undefined && !PRIVATE_CHAT_PLAN_UNIT_COINS.includes(ticker) && Object.hasOwn(PRIVATE_KNOWN_COINS, ticker)) {
     return Object.freeze({ state: "resolved", mint: PRIVATE_KNOWN_COINS[ticker]!, source: "known_list", ticker: ticker.toUpperCase() });
   }
   return Object.freeze({ state: "unresolved" });
@@ -119,6 +141,81 @@ export interface PrivateChatPlanRecord {
   /** The owner's typed RUN for the read-only steps only; never an approval of a buy or a sell. */
   readonly readOnlyConfirmedAt: number | null;
   readonly run: PrivateChatPlanRun | null;
+  /** D-20261130-02 gate (0), D-20261202-16: the owner's approvals of single trading rows (plan_approve), present only once one was recorded
+   * (absent: the record's bytes are exactly the earlier shape). An older reader refuses the key (exact keys), so such a plan is unreadable
+   * there and never runs. Read here whatever the switches (D-20261202-06). */
+  readonly approvals?: readonly PrivateChatPlanApproval[];
+  /** Review AA-3: present (always `true`) only on a plan made while one-off buys are on (PRIVATE_ADHOC_BUYS_ENABLED or its test seam); its
+   * buy row then says what the owner's yes does (`buy_yes`) instead of that nothing is bought (`buy_unavailable`). Absent: the record's bytes
+   * and digest are exactly the earlier shape. An older reader refuses the key (exact keys). Read here whatever the switches (D-20261202-06). */
+  readonly oneOffBuys?: true;
+  /** L7 (review AA-7, design 2.7 row 2): present only on a plan made while one-off buys are on, beside `oneOffBuys`: the owner's per-buy amount
+   * (the setup sizing policy, in lamports; null when none could be read) the plan was made with. Each buy row turns its size into the SOL
+   * figure from it and shows that figure, so the owner's yes is given on the SOL amount (the approval digest binds the row's line); the buy
+   * recomputes the figure from the current per-buy amount and refuses when it moved. Absent: the record's bytes and digest are exactly the
+   * earlier shape. An older reader refuses the key (exact keys). Read here whatever the switches (D-20261202-06). */
+  readonly buyBasis?: PrivateChatPlanBuyBasis;
+  /** L8: present (always `true`) only on a plan made while chat exits are on (PRIVATE_CHAT_EXITS_ENABLED with chat plans and AI sells, or
+   * their test seams); its conditional exit rows then need the owner's yes now (`exit_numbers`, `exit_ai_yes`) instead of saying nothing
+   * sells. Absent: the record's bytes and digest are exactly the earlier shape. An older reader refuses the key (exact keys), so such a plan
+   * is unreadable there and never runs. Read here whatever the switches (D-20261202-06). */
+  readonly chatExits?: true;
+}
+/** L7 (review AA-7): what a buy row's SOL figure is computed from. Review R3-8: a plan made by this build also keeps the terms the row shows
+ * beside it: the setup slippage (null: it could not be read) and the owner's spend limits when the plan was made. Those three keys are present
+ * together or not at all (absent: the earlier shape, whose bytes and digest are unchanged; such a row shows no terms and is never bought,
+ * `adhoc_slippage_unbound`). An older reader refuses them (exact keys), so such a plan is unreadable there and never runs. */
+export interface PrivateChatPlanBuyBasis {
+  readonly perBuyLamports: string | null;
+  readonly slippageBps?: number | null;
+  readonly perTrade?: PrivateChatPlanBuyLimit;
+  readonly daily?: PrivateChatPlanBuyLimit;
+}
+/** Review R3-8: one spend limit as a buy row shows it: an amount, none, never answered, or not readable when the plan was made. */
+export type PrivateChatPlanBuyLimit = { readonly kind: "lamports"; readonly lamports: string } | { readonly kind: "none" } | { readonly kind: "unset" }
+  | { readonly kind: "unknown" };
+/** A spend limit as the ledger keeps it (private-spend-cap.ts PrivateCapSetting). */
+type PrivateChatPlanCapSetting = { readonly kind: "unset" } | { readonly kind: "none" } | { readonly kind: "lamports"; readonly lamports: string };
+/** L7 and review R3-8: a new plan's buy basis from one read of the owner's setup sizing and one of the spend limits now. A sizing read that
+ * throws or finds no policy gives no per-buy amount and no slippage (null: the row shows it and never buys); a limits read that throws, or no
+ * reader, shows each limit `unknown` (each limit is checked again when it buys). */
+export function privateChatPlanBuyBasisOf(readSizing: () => { readonly amountBaseUnits: string; readonly slippageBps: number } | null,
+  readLimits: (() => { readonly perTrade: PrivateChatPlanCapSetting; readonly daily: PrivateChatPlanCapSetting }) | undefined): PrivateChatPlanBuyBasis {
+  let sizing: { readonly amountBaseUnits: string; readonly slippageBps: number } | null;
+  try { sizing = readSizing(); } catch { sizing = null; }
+  let limits: { readonly perTrade: PrivateChatPlanCapSetting; readonly daily: PrivateChatPlanCapSetting } | undefined;
+  try { limits = readLimits?.(); } catch { limits = undefined; }
+  const limit = (setting: PrivateChatPlanCapSetting | undefined): PrivateChatPlanBuyLimit => setting === undefined ? { kind: "unknown" }
+    : setting.kind === "lamports" ? { kind: "lamports", lamports: setting.lamports } : { kind: setting.kind };
+  return { perBuyLamports: sizing?.amountBaseUnits ?? null, slippageBps: sizing?.slippageBps ?? null, perTrade: limit(limits?.perTrade),
+    daily: limit(limits?.daily) };
+}
+/** The closed data choices of a standing exit's row (the `exit_data` note): keep the AI judging the condition on the coin's price, liquidity,
+ * volume and holder numbers only, or remove the step. Writing a number is a new message (a new plan), never a stored choice. */
+export const PRIVATE_CHAT_PLAN_EXIT_DATA = Object.freeze(["keep_numbers", "remove"] as const);
+export type PrivateChatPlanExitData = (typeof PRIVATE_CHAT_PLAN_EXIT_DATA)[number];
+export const PRIVATE_CHAT_PLAN_EXIT_DATA_TEXT: Readonly<Record<PrivateChatPlanExitData, string>> = Object.freeze({
+  keep_numbers: "Keep it: the AI judges your condition only from this coin's price, liquidity, volume and holder numbers.",
+  remove: "Remove it: this step never sells.",
+});
+/** D-20261117-05 (review AA-2; design AJAN-DIL-KATMANI row 2 "expires 2 minutes after it is shown"): the 2 minutes run from when the row
+ * was shown, which the runner bounds by the plan's own `createdAt` (the card opens with the plan; the runner's clock, never a time the
+ * cockpit sends). A yes at or after that bound is not recorded, and a recorded yes ends there too: no answer within them means no buy. The
+ * sign-time check (privateChatPlanApprovalCheck) reads the same bound, and a process-monotonic deadline beside it (review AA-9). */
+export const PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS = 2 * 60_000;
+/** The word the owner types to approve one row (the cockpit asks it; the runner refuses any other text). */
+export const PRIVATE_CHAT_PLAN_APPROVAL_WORD = "YES";
+/** One recorded approval: the row (its index on the card and its step id), the approval digest of that row exactly as shown, the runner's
+ * time of the yes and its end (the plan's `createdAt` plus 2 minutes), and for a conditional exit the owner's data choice (null for a buy).
+ * Review AA-1: a stored approval only ever refuses (a replay of that step); it never grants. What grants is the daemon's in-memory
+ * PrivateChatPlanApprovalGrant, made only from the owner socket's verified proof and lost on a restart. */
+export interface PrivateChatPlanApproval {
+  readonly stepId: string;
+  readonly rowIndex: number;
+  readonly approvalDigest: `sha256:${string}`;
+  readonly approvedAt: number;
+  readonly expiresAt: number;
+  readonly exitData: PrivateChatPlanExitData | null;
 }
 
 function canonicalJson(value: unknown): string {
@@ -131,15 +228,25 @@ function canonicalJson(value: unknown): string {
  * of different builds that would show or research a different coin, or different rows, compute different digests, so the plan does not
  * read. Review R2 fix round N1: only closed codes and values are bound, never rendered copy (a row's line is built from its reading's value,
  * which the readings bind), so a later change of wording never makes stored plans unreadable. */
-export function privateChatPlanDigest(fields: Pick<PrivateChatPlanRecord, "planId" | "ownerText" | "readings" | "ruleRevisionId" | "createdAt" | "expiresAt">): `sha256:${string}` {
-  const derived = derivePlan(fields.ownerText, fields.readings);
+export function privateChatPlanDigest(fields: Pick<PrivateChatPlanRecord, "planId" | "ownerText" | "readings" | "ruleRevisionId" | "createdAt" | "expiresAt">
+  & Partial<Pick<PrivateChatPlanRecord, "oneOffBuys" | "buyBasis" | "chatExits">>): `sha256:${string}` {
+  const oneOffBuys = fields.oneOffBuys === true;
+  const derived = derivePlan(fields.ownerText, fields.readings, oneOffBuys, fields.buyBasis, fields.chatExits === true);
   // D-20261130-06: each trading row's number roles (role and the owner's written offsets, or null for words) and the unused digits are bound too.
   const bound = derived ? { coin: derived.coin ? { mint: derived.coin.mint, source: derived.coin.source } : null,
     steps: derived.steps.map((step) => [step.stepId, step.kind, step.status, [...step.notes],
       (step.numbers ?? []).map((number) => [number.role, number.at === null ? null : [...number.at]])]),
     unused: derived.unused.map((item) => [item.sentence, item.sliceStart, item.sliceEnd]) } : null;
+  // Review AA-3: the one-off buys key is bound only when present, so a record without it keeps exactly its earlier digest.
   return `sha256:${createHash("sha256").update(canonicalJson(["balchemy.chat-plan.digest.v4", fields.planId, fields.ownerText, fields.readings,
-    fields.ruleRevisionId, fields.createdAt, fields.expiresAt, bound]), "utf8").digest("hex")}`;
+    fields.ruleRevisionId, fields.createdAt, fields.expiresAt, bound, ...(oneOffBuys ? ["one_off_buys"] : []),
+    // L7 (review AA-7): the buy basis is bound only when present, so a record without it keeps exactly its earlier digest.
+    ...(fields.buyBasis !== undefined ? [["buy_basis", fields.buyBasis.perBuyLamports]] : []),
+    // Review R3-8: the buy terms (slippage and the spend limits shown) are bound only when present (the earlier basis keeps its digest).
+    ...(fields.buyBasis?.slippageBps !== undefined ? [["buy_terms", fields.buyBasis.slippageBps, fields.buyBasis.perTrade ?? null,
+      fields.buyBasis.daily ?? null]] : []),
+    // L8: the chat exits key is bound only when present, so a record without it keeps exactly its earlier digest.
+    ...(fields.chatExits === true ? ["chat_exits"] : [])]), "utf8").digest("hex")}`;
 }
 
 export const PRIVATE_CHAT_PLAN_STATUSES = Object.freeze(["now", "needs_yes", "waits_3b", "not_available"] as const);
@@ -151,7 +258,7 @@ export const PRIVATE_CHAT_PLAN_STATUS_TEXT: Readonly<Record<PrivateChatPlanStatu
  * OwnedJsonSnapshot import cycle. */
 export const PRIVATE_CHAT_PLAN_NOTES = Object.freeze(["coin_check", "coin_paste", "coin_one", "buy_unavailable", "buy_share_base", "buy_strategy",
   "exit_unavailable", "exit_data", "exit_yes", "sell_unavailable", "follow_up_line", "analysis_one", "follow_up_one", "words", "rewrite",
-  "sell_words_placement", "share_words", "share_is_condition"] as const);
+  "sell_words_placement", "share_words", "share_is_condition", "coin_unit", "coin_words", "size_words", "buy_yes", "exit_numbers", "exit_ai_yes"] as const);
 export type PrivateChatPlanNote = (typeof PRIVATE_CHAT_PLAN_NOTES)[number];
 export const PRIVATE_CHAT_PLAN_NOTE_TEXT: Readonly<Record<PrivateChatPlanNote, string>> = Object.freeze({
   coin_check: "Names can be copied: check the address before you type RUN.",
@@ -175,11 +282,37 @@ export const PRIVATE_CHAT_PLAN_NOTE_TEXT: Readonly<Record<PrivateChatPlanNote, s
   sell_words_placement: BEHAVIOR_RULE_READING_QUESTION_TEXT.sell_words_placement,
   share_words: BEHAVIOR_RULE_READING_QUESTION_TEXT.share_words,
   share_is_condition: BEHAVIOR_RULE_READING_QUESTION_TEXT.share_is_condition,
+  // G0 gate item (7): a unit word is never taken as the coin by name.
+  coin_unit: "SOL and USDC are the units amounts are written in, so the program never takes them as the coin by name: paste the coin's full address.",
+  // G0 gate item (6): the coin of this step was read from words outside this step's own words.
+  coin_words: "This step's coin was read from your words outside this step: check that this step is about the coin you mean.",
+  // G0 gate item (10), D-20261202-11: the buy's frozen share and multiple word list asks here instead of blocking the plan.
+  size_words: BEHAVIOR_RULE_READING_QUESTION_TEXT.size_words,
+  // Review AA-3, D-20261117-05, D-20261202-16 (D-20261203-02): what the owner's yes on a buy row does, on a plan made while one-off buys are on.
+  buy_yes: `Your typed ${PRIVATE_CHAT_PLAN_APPROVAL_WORD} on this row is your approval of this one-off buy: it buys this coin once at the size above, `
+    + "within your limits, and the position opens with your strategy's exits and your stop-loss. It counts only until 2 minutes after this card "
+    + "was shown; no answer means no buy.",
+  // L8 (D-20261202-16): an exit row of a plan made while chat exits are on: the data choice and what the owner's yes does.
+  exit_numbers: "The program has no news or X data: the AI judges your condition only from this coin's price, liquidity, volume and holder "
+    + "numbers. With your yes choose: keep it on those numbers, or remove it. To make it a code stop instead, write a number in a new message.",
+  exit_ai_yes: `Your typed ${PRIVATE_CHAT_PLAN_APPROVAL_WORD} on this row with "keep" sets this exit on the AI-bought position the row names `
+    + "(after the buy: the position this plan's buy opens; while you hold it: the AI-bought positions of this coin you hold now) for as long "
+    + "as it is open. About every 10 minutes the AI checks your condition and may sell the share above of what is left; your stop-loss and "
+    + "take-profit always act first, and the AI sells at most 4 times per position. It counts only until 2 minutes after this card was shown; "
+    + "no answer means no exit.",
 });
+/** Review AA-3: the notes that say a row trades nothing. A row carrying one is never approved: the owner's yes is never taken on text that
+ * says nothing is bought or sold. */
+export const PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES: readonly PrivateChatPlanNote[] = Object.freeze(["buy_unavailable", "exit_unavailable", "exit_yes",
+  "sell_unavailable"]);
 /** Why RUN is not offered, each with its fixed owner text. */
-export const PRIVATE_CHAT_PLAN_BLOCKERS = Object.freeze(["conflict", "unclear", "nothing_now", "expired", "confirmed"] as const);
+export const PRIVATE_CHAT_PLAN_BLOCKERS = Object.freeze(["no_strategy", "conflict", "unclear", "nothing_now", "expired", "confirmed"] as const);
 export type PrivateChatPlanBlocker = (typeof PRIVATE_CHAT_PLAN_BLOCKERS)[number];
 export const PRIVATE_CHAT_PLAN_BLOCKER_TEXT: Readonly<Record<PrivateChatPlanBlocker, string>> = Object.freeze({
+  // G0 gate item (5) of D-20261130-02: a plan made with no confirmed strategy never runs when a step could trade.
+  // A head that could not be read is bound as null too (R2 finding 1 (d)), so the text never says the owner has no strategy.
+  no_strategy: "No confirmed strategy could be read when this plan was made, and the plan has a buy, sell or exit step, so nothing can run. "
+    + "Send your message again once your strategy is confirmed.",
   conflict: "Parts of your message were read in conflicting ways, so nothing can run. Send it again in clearer words.",
   unclear: "A part of your message could not be read, so nothing can run. Rewrite that part and send the message again.",
   nothing_now: "No step of this plan can run now.",
@@ -248,14 +381,69 @@ function coinLine(coin: PrivateChatPlanCoin): string {
   return coin.source === "known_list" ? `Coin: ${coin.ticker}, address ${coin.mint} (from the program's list of well-known coins).`
     : `Coin: address ${coin.mint} (from your message).`;
 }
-/** The fixed code line of one chat step (design 2.7 table; closed English text with code-built values only). */
-export function privateChatPlanStepLine(reading: BehaviorRuleReadingBody): string {
+/** L7 (review AA-7): the SOL figure of one buy size, in lamports: an amount in SOL is the owner's own; the per-buy amount or a share or multiple
+ * of it is computed from the plan's buy basis (floor). Null when it cannot be told (no per-buy amount, below one lamport or above u64). */
+export function privateChatPlanBuyLamports(size: Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]["size"],
+  basis: PrivateChatPlanBuyBasis | undefined): string | null {
+  const lamportsOf = (sol: string): bigint | null => {
+    const match = /^(0|[1-9][0-9]{0,10})(?:\.([0-9]{1,9}))?$/.exec(sol);
+    return match ? BigInt(match[1]!) * 1_000_000_000n + BigInt((match[2] ?? "").padEnd(9, "0")) : null;
+  };
+  let value: bigint | null;
+  if (typeof size === "object" && "sol" in size) value = lamportsOf(size.sol);
+  else {
+    const base = basis?.perBuyLamports ?? null;
+    if (base === null || !/^[1-9][0-9]{0,19}$/.test(base)) return null;
+    value = size === "per_buy" ? BigInt(base) : BigInt(base) * BigInt(size.bps) / 10_000n;
+  }
+  return value === null || value < 1n || value > 18_446_744_073_709_551_615n ? null : value.toString();
+}
+function solText(lamports: string): string {
+  const value = BigInt(lamports); const fraction = (value % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
+  return `${value / 1_000_000_000n}${fraction ? `.${fraction}` : ""}`;
+}
+/** Basis points as a percentage (50 -> "0.5%"), exact for whole basis points. */
+function bpsText(bps: number): string {
+  const fraction = (bps % 100).toString().padStart(2, "0").replace(/0+$/, "");
+  return `${Math.trunc(bps / 100)}${fraction ? `.${fraction}` : ""}%`;
+}
+function limitText(name: string, limit: PrivateChatPlanBuyLimit | undefined): string {
+  if (!limit || limit.kind === "unknown") return `${name}: could not be read now`;
+  return limit.kind === "lamports" ? `${name}: ${solText(limit.lamports)} SOL` : limit.kind === "none" ? `${name}: none` : `${name}: not set (no buy until you set it)`;
+}
+/** Review M4: whether a buy basis keeps a slippage above what any buy may use (the reader stays lenient: 1..10000 reads; such a row shows it
+ * buys nothing and takes no yes, `row_slippage_high`). */
+export function privateChatPlanSlippageTooHigh(basis: PrivateChatPlanBuyBasis | undefined): boolean {
+  return typeof basis?.slippageBps === "number" && basis.slippageBps > PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS;
+}
+/** Review R3-8: the terms a buy row of a plan made by this build shows beside its amount (closed text; values from the record's basis): the
+ * setup slippage, the owner's spend limits when the plan was made (each checked again when it buys), and the fee basis known offline: Balchemy's
+ * swap fee comes out of the amount shown and the runner refuses a rate above PRIVATE_MAX_FEE_BPS; the network fee is paid on top and only
+ * estimated when the swap is signed. */
+export function privateChatPlanBuyTerms(basis: PrivateChatPlanBuyBasis): string {
+  const slippage = basis.slippageBps === null || basis.slippageBps === undefined
+    ? "Slippage: your setup's slippage could not be read, so this buys nothing."
+    // Review M4: a stored slippage above what a buy may use (PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS) is shown as buying nothing; the row takes no yes.
+    : privateChatPlanSlippageTooHigh(basis) ? `Slippage: your setup's ${bpsText(basis.slippageBps)} is above the ${bpsText(PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS)} `
+      + "a buy may use, so this buys nothing."
+    : `Slippage: up to ${bpsText(basis.slippageBps)} (your setup's slippage; a change before it buys stops it).`;
+  return `${slippage} Your limits now: ${limitText("most per buy", basis.perTrade)}, ${limitText("daily limit", basis.daily)} `
+    + `(each is checked again when it buys). Fee: Balchemy's swap fee comes out of the amount above (at most ${bpsText(PRIVATE_MAX_FEE_BPS)}: `
+    + "your runner refuses more); the Solana network fee is paid on top and is only estimated when the swap is signed.";
+}
+/** The fixed code line of one chat step (design 2.7 table; closed English text with code-built values only). `buy` (L7, a buy row of a plan
+ * with a buy basis): its SOL figure (privateChatPlanBuyLamports), shown beside a size that is not already in SOL; review R3-8: with the terms
+ * of a basis that keeps them (privateChatPlanBuyTerms). */
+export function privateChatPlanStepLine(reading: BehaviorRuleReadingBody, buy?: { readonly lamports: string | null; readonly basis?: PrivateChatPlanBuyBasis }): string {
   switch (reading.kind) {
     case "adhoc_buy": {
       const { size, strategyExits, strategyFilters } = reading.value;
-      const amount = size === "per_buy" ? "your per-buy amount" : "bps" in size ? PRIVATE_READING_SIZE_TEXT[size.bps] : `${size.sol} SOL`;
+      const words = size === "per_buy" ? "your per-buy amount" : "bps" in size ? PRIVATE_READING_SIZE_TEXT[size.bps] : `${size.sol} SOL`;
+      const amount = buy === undefined || (typeof size === "object" && "sol" in size) ? words
+        : buy.lamports === null ? `${words} (no SOL amount: your per-buy amount could not be read, so this buys nothing)` : `${words} = ${solText(buy.lamports)} SOL`;
+      const terms = buy?.basis !== undefined && buy.basis.slippageBps !== undefined ? ` ${privateChatPlanBuyTerms(buy.basis)}` : "";
       return `One-off buy of this coin: ${amount}${strategyExits ? ", with your strategy's exits" : ""}`
-        + `${strategyFilters ? ", only if it passes your strategy's filters" : ""}. Not part of your strategy's signals.`;
+        + `${strategyFilters ? ", only if it passes your strategy's filters" : ""}. Not part of your strategy's signals.${terms}`;
     }
     case "adhoc_sell": return `Sell ${PRIVATE_READING_SELL_TEXT[reading.value.sellBps]} of this coin.`;
     case "analysis": return `Reports now for this coin: ${reading.value.reports.map((report) => (report === "candidate" ? "candidate report" : "risk report")).join(" and ")}.`;
@@ -290,7 +478,18 @@ function numberLine(reading: BehaviorRuleReading, role: BehaviorRuleReadingNumbe
   return "number";
 }
 const QUESTION_NOTES: Readonly<Record<BehaviorRuleReadingQuestion, PrivateChatPlanNote>> = Object.freeze({
-  sell_words_placement: "sell_words_placement", share_words: "share_words", share_is_condition: "share_is_condition" });
+  sell_words_placement: "sell_words_placement", share_words: "share_words", share_is_condition: "share_is_condition", size_words: "size_words" });
+/** G0 gate item (6) of D-20261130-02 (review D2): true when the owner's words naming a reading's coin stand inside the reading's own span, or
+ * a conditional exit's own condition words ("bonk alma; jup al 0.5 sol" read as a BONK buy is not). */
+function assetNamedInside(statements: readonly string[], reading: BehaviorRuleReading): boolean {
+  const ranges = [{ tokenStart: reading.tokenStart, tokenEnd: reading.tokenEnd, sliceStart: reading.sliceStart, sliceEnd: reading.sliceEnd },
+    ...(reading.condition !== undefined ? [reading.condition] : [])];
+  return ranges.some((range) => {
+    const named = behaviorRuleReadingAssetSlice(statements, { value: reading.value, sentence: reading.sentence, tokenStart: range.tokenStart,
+      tokenEnd: range.tokenEnd });
+    return named !== null && named.sentence === reading.sentence && range.sliceStart <= named.sliceStart && named.sliceEnd <= range.sliceEnd;
+  });
+}
 
 interface DerivedPlan {
   readonly checked: NonNullable<ReturnType<typeof validated>>;
@@ -303,7 +502,8 @@ interface DerivedPlan {
 }
 /** What code derives from the owner text and the readings (pure): the coin and every row before any run state. Undefined when the readings
  * no longer validate against the owner text. */
-function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading[]): DerivedPlan | undefined {
+function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading[], oneOffBuys: boolean,
+  basis?: PrivateChatPlanBuyBasis, chatExits = false): DerivedPlan | undefined {
   const checked = validated(ownerText, readings);
   if (!checked) return undefined;
   const display = (reading: BehaviorRuleReading, start: number, end: number): string => privateDecisionDisplayText(checked.statements[reading.sentence]!.slice(start, end));
@@ -319,7 +519,7 @@ function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading
     if (!named) return undefined;
     steps.push({ stepId: "c1", kind: "coin", status: coin ? "needs_yes" : "not_available",
       quote: privateDecisionDisplayText(checked.statements[named.sentence]!.slice(named.sliceStart, named.sliceEnd)),
-      line: coinLine(coinOf), notes: [coin ? "coin_check" : "coin_paste"], state: "not_run" });
+      line: coinLine(coinOf), notes: [coin ? "coin_check" : privateChatPlanUnitAsset(assetOf(first)!) ? "coin_unit" : "coin_paste"], state: "not_run" });
   }
   let analysis: readonly PrivateChatPlanReport[] | undefined; let analysisStep: string | undefined; let followStep: string | undefined;
   for (const [index, reading] of checked.readings.entries()) {
@@ -327,7 +527,10 @@ function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading
     const asset = assetOf(reading);
     const own = asset === null ? null : privateChatPlanCoin(ownerText, asset);
     const same = own !== null && own.state === "resolved" && coin !== null && own.mint === coin.mint;
-    const elsewhere: PrivateChatPlanNote[] = asset === null || same ? [] : [own?.state === "resolved" ? "coin_one" : "coin_paste"];
+    const elsewhere: PrivateChatPlanNote[] = asset === null || same ? []
+      : [own?.state === "resolved" ? "coin_one" : privateChatPlanUnitAsset(asset) ? "coin_unit" : "coin_paste"];
+    // G0 gate item (6): a step whose coin words stand outside its own words is flagged on its row, whatever its kind (shown, never refused).
+    const flagged: PrivateChatPlanNote[] = asset !== null && !assetNamedInside(checked.statements, reading) ? ["coin_words"] : [];
     const words: PrivateChatPlanNote[] = reading.wordNumber ? ["words"] : [];
     const questions: PrivateChatPlanNote[] = (reading.questions ?? []).map((question) => QUESTION_NOTES[question]);
     // D-20261130-06: a trading step is never unmarked. It carries every number it uses with its role, or the plan does not read.
@@ -344,14 +547,17 @@ function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading
       case "adhoc_buy": {
         const size = reading.value.size;
         status = "needs_yes";
-        notes = ["buy_unavailable", ...(typeof size === "object" && "bps" in size ? ["buy_share_base" as const] : []),
-          ...(reading.value.strategyExits || reading.value.strategyFilters ? ["buy_strategy" as const] : []), ...words, ...elsewhere];
+        // G0 gate item (10), D-20261202-11: the buy's own word-list question (`size_words`) is a note here, never a blocker.
+        // Review AA-3: a plan made while one-off buys are on says what the yes does; any other says nothing is bought.
+        notes = [oneOffBuys ? "buy_yes" : "buy_unavailable", ...(typeof size === "object" && "bps" in size ? ["buy_share_base" as const] : []),
+          ...(reading.value.strategyExits || reading.value.strategyFilters ? ["buy_strategy" as const] : []), ...words, ...questions, ...elsewhere];
         break;
       }
       case "adhoc_sell": status = "needs_yes"; notes = ["sell_unavailable", ...words, ...questions, ...elsewhere]; break;
       case "conditional_exit":
-        status = "waits_3b";
-        notes = ["exit_unavailable", "exit_data", "exit_yes", ...words, ...questions, ...elsewhere];
+        // L8: a plan made while chat exits are on asks the owner's yes and data choice now; any other says nothing sells.
+        status = chatExits ? "needs_yes" : "waits_3b";
+        notes = [...(chatExits ? ["exit_numbers", "exit_ai_yes"] as const : ["exit_unavailable", "exit_data", "exit_yes"] as const), ...words, ...questions, ...elsewhere];
         break;
       case "analysis":
         if (same && analysis === undefined) { status = "now"; analysis = reading.value.reports; analysisStep = stepId; }
@@ -364,9 +570,12 @@ function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading
       case "unclear": notes = ["rewrite"]; break;
       default: break;
     }
+    notes = [...notes, ...flagged];
     // D-20261130-05: a conditional exit shows its condition words and its sell words apart, each the owner's own slice.
     const condition = reading.condition === undefined ? {} : { condition: display(reading, reading.condition.sliceStart, reading.condition.sliceEnd) };
-    steps.push({ stepId, kind: reading.kind as ChatKind, status, quote: quote(reading), ...condition, line: privateChatPlanStepLine(reading), ...numbers,
+    // L7 (review AA-7): a buy row of a plan with a buy basis shows its SOL figure.
+    const figure = reading.kind === "adhoc_buy" && basis !== undefined ? { lamports: privateChatPlanBuyLamports(reading.value.size, basis), basis } : undefined;
+    steps.push({ stepId, kind: reading.kind as ChatKind, status, quote: quote(reading), ...condition, line: privateChatPlanStepLine(reading, figure), ...numbers,
       notes, state: "not_run" });
   }
   const unused = behaviorRuleReadingsUnusedNumbers(checked.statements, checked.readings);
@@ -376,7 +585,7 @@ function derivePlan(ownerText: string, readings: readonly PrivateChatPlanReading
 /** The view of a record (pure; the cockpit and the daemon derive the same one): null when the readings no longer validate against the owner
  * text, or the digest (which binds the derived coin and rows), a key or the run does not match. `nowMs` decides expiry only. */
 export function privateChatPlanView(record: PrivateChatPlanRecord, nowMs: number): PrivateChatPlanView | null {
-  const derived = derivePlan(record.ownerText, record.readings);
+  const derived = derivePlan(record.ownerText, record.readings, record.oneOffBuys === true, record.buyBasis, record.chatExits === true);
   if (!derived || record.planDigest !== privateChatPlanDigest(record)) return null;
   const { checked, coin, steps, unused, analysis, analysisStep, followStep } = derived;
   const reports: readonly PrivateChatPlanReport[] = analysis ?? (followStep !== undefined ? ["candidate"] : []);
@@ -384,6 +593,10 @@ export function privateChatPlanView(record: PrivateChatPlanRecord, nowMs: number
   if ((run === null) !== (record.readOnlyConfirmedAt === null)) return null;
   if (run && canonicalJson(run.reports.map((item) => item.report)) !== canonicalJson(reports)) return null;
   const blockers: PrivateChatPlanBlocker[] = [];
+  // G0 gate item (5) of D-20261130-02: derived from the record, so the cockpit and the daemon agree; any later approval reads it too.
+  if (record.ruleRevisionId === null && checked.readings.some((reading) => PRIVATE_CHAT_PLAN_TRADING_KINDS[reading.kind as ChatKind])) {
+    blockers.push("no_strategy");
+  }
   if (checked.conflicts.length > 0) blockers.push("conflict");
   if (checked.readings.some((reading) => reading.kind === "unclear")) blockers.push("unclear");
   if (reports.length === 0) blockers.push("nothing_now");
@@ -402,6 +615,138 @@ export function privateChatPlanView(record: PrivateChatPlanRecord, nowMs: number
 }
 /** The owner text of a conflict code (the validator's fixed sentence). */
 export function privateChatPlanConflictText(code: BehaviorRuleReadingConflictCode): string { return BEHAVIOR_RULE_READING_CONFLICT_TEXT[code]; }
+
+/* ----------------------------------------------------------------------------------------------------------------------------------- *
+ * The owner's approval of one trading row (D-20261130-02 gate (0), D-20261202-13, D-20261202-16, D-20261203-02).
+ * ----------------------------------------------------------------------------------------------------------------------------------- */
+
+/** The digest of one row exactly as the card shows it (both sides derive it from the same view): the plan digest, the row's index and step
+ * id, its kind and status, the owner's quoted words (and condition words), the code line, every number with its role, value line and the
+ * owner's own digits, each note (card question) with its text, the coin row as shown, every unused digit of the message, and the exit data
+ * choice. Unlike the plan digest it binds rendered copy: a cockpit and a runner that would show this row in other words do not agree, and
+ * the yes is refused (the owner approves only what was shown). Undefined when the row does not exist. */
+export function privateChatPlanApprovalDigest(view: PrivateChatPlanView, rowIndex: number, exitData: PrivateChatPlanExitData | null): `sha256:${string}` | undefined {
+  const step = Number.isSafeInteger(rowIndex) ? view.steps[rowIndex] : undefined;
+  if (!step) return undefined;
+  const coinRow = view.steps.find((item) => item.kind === "coin");
+  // v2 (review AA-3): a buy row of a plan made while one-off buys are on shows `buy_yes`; a v1 yes was given on rows that said nothing trades.
+  // v3 (L8): a plan made while chat exits are on; its exit rows say what the owner's yes does (a v2 yes never was on such a row).
+  // v4 (review R3-8): a plan whose buy basis keeps the buy terms (slippage, limits, fee basis) shown on its buy row; no earlier yes was on one.
+  const version = view.record.buyBasis?.slippageBps !== undefined ? "balchemy.chat-plan.approval.v4"
+    : view.record.chatExits === true ? "balchemy.chat-plan.approval.v3" : "balchemy.chat-plan.approval.v2";
+  const shown = [version, view.record.planId, view.record.planDigest, rowIndex, step.stepId, step.kind, step.status,
+    step.quote, step.condition ?? null, step.line,
+    (step.numbers ?? []).map((number) => [number.role, number.line, number.written, number.at === null ? null : [...number.at]]),
+    step.notes.map((note) => [note, PRIVATE_CHAT_PLAN_NOTE_TEXT[note]]),
+    view.coin ? [view.coin.mint, view.coin.source, view.coin.ticker] : null,
+    coinRow ? [coinRow.quote, coinRow.line, coinRow.notes.map((note) => [note, PRIVATE_CHAT_PLAN_NOTE_TEXT[note]])] : null,
+    [...view.unused], exitData];
+  return `sha256:${createHash("sha256").update(canonicalJson(shown), "utf8").digest("hex")}`;
+}
+/** Why one row cannot be approved (pure, from the view and its record), or undefined. Only a one-off buy and a conditional exit of the
+ * plan's own resolved coin are approvable; the coin row, a read-only step, a sell from chat (no trigger exists for it) and a step of another
+ * or unresolved coin are not. A plan made with no confirmed strategy, or read in conflicting or unclear ways, approves nothing. A buy that
+ * asks for the strategy's filters is not available (D-20261202-16). A conditional exit needs the owner's data choice and nothing else
+ * carries one. `waits_3b` is a status, never an approval: the exit's own yes is this action (D-20261202-16). A one-off buy is approvable only
+ * on an AI-mode head (`headAi`, D-20261202-16, D-20261203-02; review AA-5). Review AA-3: a row whose shown notes say it trades nothing
+ * (PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES) is never approved, so in this version every exit row and every buy row of a plan made without one-off
+ * buys refuses `row_unavailable`. */
+export function privateChatPlanApprovalRefusal(view: PrivateChatPlanView, rowIndex: number, stepId: string,
+  exitData: PrivateChatPlanExitData | null, headAi: boolean): PrivateChatPlanRefusal | undefined {
+  const step = Number.isSafeInteger(rowIndex) ? view.steps[rowIndex] : undefined;
+  if (!step || step.stepId !== stepId) return "row_mismatch";
+  if (step.kind !== "adhoc_buy" && step.kind !== "conditional_exit") return "row_not_approvable";
+  if (!view.coin || step.notes.some((note) => note === "coin_one" || note === "coin_paste" || note === "coin_unit")) return "row_not_approvable";
+  if (view.blockers.includes("no_strategy")) return "plan_no_strategy";
+  if (view.blockers.includes("conflict") || view.blockers.includes("unclear")) return "plan_blocked";
+  const reading = view.record.readings[Number(stepId.slice(1)) - 1];
+  if (!reading || reading.kind !== step.kind) return "row_mismatch";
+  if (step.kind === "adhoc_buy" && headAi !== true) return "row_head_not_ai";
+  if (step.kind === "adhoc_buy" && (reading.value as Record<string, unknown>).strategyFilters === true) return "row_filters";
+  if ((step.kind === "conditional_exit") !== (exitData !== null)) return "exit_choice";
+  if (step.notes.some((note) => PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES.includes(note))) return "row_unavailable";
+  // L8: an exit after the buy is set on the lot this plan's own buy opens, so the plan must have a buy of its coin.
+  if (step.kind === "conditional_exit" && (reading.value as Record<string, unknown>).after === "this_buy"
+    && !view.steps.some((item) => item.kind === "adhoc_buy" && !item.notes.some((note) => note === "coin_one" || note === "coin_paste" || note === "coin_unit"
+      || PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES.includes(note)))) {
+    return "row_not_approvable";
+  }
+  // L7 (review AA-7): a plan with a buy basis shows each buy's SOL amount; a buy row whose amount could not be told takes no yes.
+  if (step.kind === "adhoc_buy" && view.record.buyBasis !== undefined
+    && privateChatPlanBuyLamports((reading.value as Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]).size, view.record.buyBasis) === null) {
+    return "row_amount_unknown";
+  }
+  // Review M4: a buy row whose shown slippage is above what a buy may use takes no yes (the build would refuse it).
+  if (step.kind === "adhoc_buy" && privateChatPlanSlippageTooHigh(view.record.buyBasis)) return "row_slippage_high";
+  return undefined;
+}
+/** Review AA-1 (option b), AA-4, AA-6, AA-9: what grants an approval. The service makes one only when the daemon's owner-socket gate verified
+ * the trading-wallet passphrase for that plan_approve frame and the store recorded the yes; it lives only in that daemon's memory (a restart
+ * loses it, so a yes never outlives the process that proved it), and the service hands it out at most once (takePlanApproval). It binds the
+ * approval exactly as stored, the head and the agent's runtime version at the yes, and a process-monotonic deadline (a wall-clock step back
+ * never reopens the window). Nothing in a plan file can make one. */
+export interface PrivateChatPlanApprovalGrant {
+  readonly agentId: string;
+  readonly planId: string;
+  readonly stepId: string;
+  readonly approval: PrivateChatPlanApproval;
+  readonly head: string;
+  readonly version: number;
+  readonly deadlineMonoMs: number;
+}
+/** What the sign-time check reads now: the confirmed head (null: none) and whether it is an AI-mode head, the agent's runtime version (null:
+ * unreadable), the runner's wall clock and the process-monotonic clock (performance.now()). */
+export interface PrivateChatPlanApprovalNow {
+  readonly head: string | null;
+  readonly headAi: boolean;
+  readonly version: number | null;
+  readonly wallMs: number;
+  readonly monoMs: number;
+}
+/** The check of one approval (D-20261117-05; L7 runs it when it takes the yes and again in the sign-time callback, as privateExecutionExpiry):
+ * a grant of this plan (never the file alone, review AA-1) whose approval is exactly the stored one, inside the 2 minutes from when the row
+ * was shown by both the runner's wall clock and the monotonic deadline (a clock behind the yes fails closed), the plan itself unexpired, the
+ * agent's runtime version unchanged since the yes (review AA-6: a disarm, stop or re-arm ends it), the plan still built against the current
+ * head, the row still approvable (an AI-mode head for a buy; nothing that says it trades nothing), the row as shown now still the row the
+ * owner approved (its approval digest recomputed), and an exit not removed by the owner's own choice. Never ok from a record alone. */
+export function privateChatPlanApprovalCheck(record: PrivateChatPlanRecord, grant: PrivateChatPlanApprovalGrant | undefined,
+  now: PrivateChatPlanApprovalNow): { ok: true; approval: PrivateChatPlanApproval } | { ok: false; code: PrivateChatPlanRefusal } {
+  if (!grant || grant.planId !== record.planId) return { ok: false, code: "approval_unproven" };
+  const approval = record.approvals?.find((item) => item.stepId === grant.stepId);
+  if (!approval) return { ok: false, code: "approval_missing" };
+  if (canonicalJson(approval) !== canonicalJson(grant.approval)) return { ok: false, code: "approval_unproven" };
+  if (!Number.isFinite(now.wallMs) || !Number.isFinite(now.monoMs) || now.wallMs < approval.approvedAt || now.wallMs >= approval.expiresAt
+    || now.monoMs >= grant.deadlineMonoMs) return { ok: false, code: "approval_expired" };
+  if (now.wallMs >= record.expiresAt) return { ok: false, code: "plan_expired" };
+  if (now.version === null || now.version !== grant.version) return { ok: false, code: "approval_agent_changed" };
+  if (record.ruleRevisionId !== now.head || grant.head !== now.head) return { ok: false, code: "plan_changed" };
+  const view = privateChatPlanView(record, now.wallMs);
+  if (!view) return { ok: false, code: "approval_mismatch" };
+  const refusal = privateChatPlanApprovalRefusal(view, approval.rowIndex, approval.stepId, approval.exitData, now.headAi);
+  if (refusal) return { ok: false, code: refusal };
+  if (privateChatPlanApprovalDigest(view, approval.rowIndex, approval.exitData) !== approval.approvalDigest) return { ok: false, code: "approval_mismatch" };
+  // Review AA-6: the owner's own "remove" is never an approval to sell (unreachable while exit rows refuse `row_unavailable`; kept for L8).
+  if (approval.exitData === "remove") return { ok: false, code: "exit_removed" };
+  return { ok: true, approval };
+}
+
+/** L8 (D-20261202-16): one standing chat exit instruction bound to an open position, read-only (the reviewer cites its `cx_` id). It lives
+ * in the standing chat exit store (private-chat-exits.ts), never in this plan store. */
+export type { PrivateChatPositionInstruction } from "./private-chat-exits.js";
+/** L7: the approved buy row of a stored plan as the one-off buy worker reads it (pure): the plan's own resolved coin, the size the owner
+ * wrote, the SOL figure the row showed (privateChatPlanBuyLamports over the plan's buy basis; null when it could not be told, or the plan has
+ * no basis) and whether it asks for the strategy's filters. Undefined when the step is not a buy row of the plan's coin. */
+export function privateChatPlanBuyRow(record: PrivateChatPlanRecord, stepId: string): { mint: string; lamports: string | null;
+  size: Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]["size"]; strategyFilters: boolean } | undefined {
+  const view = privateChatPlanView(record, record.createdAt);
+  const step = view?.steps.find((item) => item.stepId === stepId);
+  const reading = record.readings[Number(stepId.slice(1)) - 1];
+  if (!view || !view.coin || !step || step.kind !== "adhoc_buy" || !reading || reading.kind !== "adhoc_buy"
+    || step.notes.some((note) => note === "coin_one" || note === "coin_paste" || note === "coin_unit")) return undefined;
+  const value = reading.value as Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"];
+  return { mint: view.coin.mint, size: value.size, strategyFilters: value.strategyFilters === true,
+    lamports: record.buyBasis === undefined ? null : privateChatPlanBuyLamports(value.size, record.buyBasis) };
+}
 
 const SUMMARY_CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/;
 /** A summary as stored and shown: agent text within the bound, no control characters, never a card line. */
@@ -429,11 +774,65 @@ function parseRun(value: unknown): PrivateChatPlanRun | undefined {
   if (summary.state !== "pending" && summary.state !== "interrupted" && reports.some((item) => item.state === "pending" || item.state === "running")) return undefined;
   return { startedAt: value.startedAt, reports, summary: { state: summary.state as PrivateChatPlanWorkState, text: summary.text as string | null } };
 }
+/** The stored approvals of one record (shape only; the sign-time check recomputes each approval digest and never grants from these alone):
+ * a non-empty list, one per step, each on an approvable kind of its own row, given within 2 minutes of the plan's `createdAt` and ending
+ * exactly there (review AA-2), and a data choice exactly for a conditional exit. */
+function parseApprovals(value: unknown, view: PrivateChatPlanView): PrivateChatPlanApproval[] | undefined {
+  if (!Array.isArray(value) || value.length < 1 || value.length > view.steps.length) return undefined;
+  const approvals: PrivateChatPlanApproval[] = [];
+  for (const item of value as unknown[]) {
+    if (!isRecord(item) || !exact(item, ["stepId", "rowIndex", "approvalDigest", "approvedAt", "expiresAt", "exitData"]) || typeof item.stepId !== "string"
+      || !/^s(?:[1-9]|1[0-2])$/.test(item.stepId) || !Number.isSafeInteger(item.rowIndex) || !isPrivateChatPlanDigest(item.approvalDigest)
+      || !isTimestamp(item.approvedAt) || !isTimestamp(item.expiresAt)) return undefined;
+    const step = view.steps[item.rowIndex as number];
+    const approvedAt = item.approvedAt as number;
+    if (!step || step.stepId !== item.stepId || (step.kind !== "adhoc_buy" && step.kind !== "conditional_exit")
+      || approvedAt < view.record.createdAt || approvedAt >= view.record.createdAt + PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS
+      || item.expiresAt !== view.record.createdAt + PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS
+      || (step.kind === "conditional_exit" ? !(PRIVATE_CHAT_PLAN_EXIT_DATA as readonly unknown[]).includes(item.exitData) : item.exitData !== null)
+      || approvals.some((other) => other.stepId === item.stepId)) return undefined;
+    approvals.push({ stepId: item.stepId, rowIndex: item.rowIndex as number, approvalDigest: item.approvalDigest, approvedAt,
+      expiresAt: item.expiresAt as number, exitData: item.exitData as PrivateChatPlanExitData | null });
+  }
+  return approvals;
+}
+function u64Lamports(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18_446_744_073_709_551_615n;
+}
+/** Review R3-8: one stored spend limit of the buy terms (exact keys). */
+function parseBuyLimit(value: unknown): PrivateChatPlanBuyLimit | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.kind === "lamports") return exact(value, ["kind", "lamports"]) && u64Lamports(value.lamports) ? { kind: "lamports", lamports: value.lamports } : undefined;
+  return (value.kind === "none" || value.kind === "unset" || value.kind === "unknown") && exact(value, ["kind"]) ? { kind: value.kind } : undefined;
+}
+/** L7: a stored buy basis (exact keys; a positive u64 per-buy amount in lamports, or null). Review R3-8: or with the buy terms (the setup
+ * slippage, 1..10000 bps or null, and the two spend limits), all three present together. */
+function parseBuyBasis(value: unknown): PrivateChatPlanBuyBasis | undefined {
+  if (!isRecord(value)) return undefined;
+  const terms = Object.hasOwn(value, "slippageBps");
+  if (!exact(value, ["perBuyLamports", ...(terms ? ["slippageBps", "perTrade", "daily"] : [])])) return undefined;
+  const lamports = value.perBuyLamports;
+  if (lamports !== null && !u64Lamports(lamports)) return undefined;
+  if (!terms) return { perBuyLamports: lamports };
+  const slippage = value.slippageBps;
+  if (slippage !== null && (!Number.isSafeInteger(slippage) || (slippage as number) < 1 || (slippage as number) > 10_000)) return undefined;
+  const perTrade = parseBuyLimit(value.perTrade); const daily = parseBuyLimit(value.daily);
+  if (!perTrade || !daily) return undefined;
+  return { perBuyLamports: lamports, slippageBps: slippage as number | null, perTrade, daily };
+}
 /** One record in its strict shape (tolerant callers keep what this refuses, unread): undefined when any key, type, the digest or the
  * re-validation does not match. Never depends on the switch (D-20261127-18: the reader ships first). */
 export function parsePrivateChatPlanRecord(value: unknown): PrivateChatPlanRecord | undefined {
+  const approved = isRecord(value) && Object.hasOwn(value, "approvals");
+  const oneOff = isRecord(value) && Object.hasOwn(value, "oneOffBuys");
+  const based = isRecord(value) && Object.hasOwn(value, "buyBasis");
+  const basis = based ? parseBuyBasis((value as Record<string, unknown>).buyBasis) : undefined;
+  const exits = isRecord(value) && Object.hasOwn(value, "chatExits");
   if (!isRecord(value) || !exact(value, ["v", "planId", "ownerText", "readings", "ruleRevisionId", "createdAt", "expiresAt", "planDigest",
-    "readOnlyConfirmedAt", "run"]) || value.v !== 1 || !isPrivateChatPlanId(value.planId) || typeof value.ownerText !== "string"
+    "readOnlyConfirmedAt", "run", ...(approved ? ["approvals"] : []), ...(oneOff ? ["oneOffBuys"] : []), ...(based ? ["buyBasis"] : []),
+    ...(exits ? ["chatExits"] : [])])
+    || (oneOff && value.oneOffBuys !== true) || (based && (!oneOff || basis === undefined)) || (exits && value.chatExits !== true)
+    || value.v !== 1 || !isPrivateChatPlanId(value.planId) || typeof value.ownerText !== "string"
     || value.ownerText.trim() === "" || Buffer.byteLength(value.ownerText, "utf8") > PRIVATE_CHAT_PLAN_MAX_TEXT_BYTES
     || !Array.isArray(value.readings) || value.readings.length < 1 || value.readings.length > PRIVATE_CHAT_PLAN_MAX_READINGS
     || (value.ruleRevisionId !== null && (typeof value.ruleRevisionId !== "string" || !REVISION.test(value.ruleRevisionId)))
@@ -452,21 +851,31 @@ export function parsePrivateChatPlanRecord(value: unknown): PrivateChatPlanRecor
   if (run === undefined) return undefined;
   const confirmed = value.readOnlyConfirmedAt as number | null;
   if (confirmed !== null && (confirmed < (value.createdAt as number) || confirmed >= (value.expiresAt as number) || run === null || run.startedAt !== confirmed)) return undefined;
-  const record: PrivateChatPlanRecord = { v: 1, planId: value.planId, ownerText: value.ownerText, readings, ruleRevisionId: value.ruleRevisionId as string | null,
-    createdAt: value.createdAt as number, expiresAt: value.expiresAt as number, planDigest: value.planDigest, readOnlyConfirmedAt: confirmed, run };
-  if (privateChatPlanView(record, record.createdAt) === null) return undefined;
+  const base: PrivateChatPlanRecord = { v: 1, planId: value.planId, ownerText: value.ownerText, readings, ruleRevisionId: value.ruleRevisionId as string | null,
+    createdAt: value.createdAt as number, expiresAt: value.expiresAt as number, planDigest: value.planDigest, readOnlyConfirmedAt: confirmed, run,
+    ...(oneOff ? { oneOffBuys: true as const } : {}), ...(basis !== undefined ? { buyBasis: basis } : {}), ...(exits ? { chatExits: true as const } : {}) };
+  const view = privateChatPlanView(base, base.createdAt);
+  if (view === null) return undefined;
+  let record = base;
+  if (approved) {
+    const approvals = parseApprovals(value.approvals, view);
+    if (!approvals) return undefined;
+    record = { ...base, approvals };
+  }
   if (Buffer.byteLength(JSON.stringify({ ...record, run: run ? { ...run, summary: { ...run.summary, text: null } } : null }), "utf8") > MAX_RECORD_BYTES) return undefined;
   return record;
 }
 /** A new, unconfirmed record from validated chat readings (their spans become the owner's own slices). Undefined when it would not fit one
  * IPC frame or does not re-validate. */
 export function privateChatPlanRecord(input: { planId: string; ownerText: string; statements: readonly string[]; readings: readonly BehaviorRuleReading[];
-  ruleRevisionId: string | null; createdAt: number }): PrivateChatPlanRecord | undefined {
+  ruleRevisionId: string | null; createdAt: number; oneOffBuys?: boolean; buyBasis?: PrivateChatPlanBuyBasis; chatExits?: boolean }): PrivateChatPlanRecord | undefined {
   const readings: PrivateChatPlanReading[] = input.readings.map((reading) => ({ id: reading.id, sentence: reading.sentence,
     span: input.statements[reading.sentence]!.slice(reading.sliceStart, reading.sliceEnd), kind: reading.kind as ChatKind, value: structuredClone(reading.value),
     ...(reading.condition !== undefined ? { condition: input.statements[reading.sentence]!.slice(reading.condition.sliceStart, reading.condition.sliceEnd) } : {}) }));
   const base = { v: 1 as const, planId: input.planId, ownerText: input.ownerText, readings, ruleRevisionId: input.ruleRevisionId,
-    createdAt: input.createdAt, expiresAt: input.createdAt + PRIVATE_CHAT_PLAN_TTL_MS };
+    createdAt: input.createdAt, expiresAt: input.createdAt + PRIVATE_CHAT_PLAN_TTL_MS, ...(input.oneOffBuys === true ? { oneOffBuys: true as const } : {}),
+    ...(input.oneOffBuys === true && input.buyBasis !== undefined ? { buyBasis: structuredClone(input.buyBasis) } : {}),
+    ...(input.chatExits === true ? { chatExits: true as const } : {}) };
   return parsePrivateChatPlanRecord({ ...base, planDigest: privateChatPlanDigest(base), readOnlyConfirmedAt: null, run: null });
 }
 
@@ -543,7 +952,8 @@ export function privateChatPlanReply(view: PrivateChatPlanView): string {
 /** The interpret step of a chat message (design 2.7 "Gate"): read, validate, build, save, reply with the code-built card line. Every outcome
  * is a code-built reply; a budget refusal is rethrown (the conversation's own budget answer). */
 export async function runPrivateChatInterpret(options: { adapter: LlmAdapter; signal: AbortSignal; text: string; planId: string; nowMs(): number;
-  ruleRevisionId: string | null; save(record: PrivateChatPlanRecord): void }): Promise<string> {
+  ruleRevisionId: string | null; save(record: PrivateChatPlanRecord): void; oneOffBuys?: boolean; buyBasis?: PrivateChatPlanBuyBasis;
+  chatExits?: boolean }): Promise<string> {
   if (Buffer.byteLength(options.text, "utf8") > PRIVATE_CHAT_PLAN_MAX_TEXT_BYTES) return PRIVATE_CHAT_PLAN_FAILURE_TEXT.too_long;
   const statements = splitRuleStatements(options.text);
   if (statements.length === 0) return PRIVATE_CHAT_PLAN_FAILURE_TEXT.no_steps;
@@ -555,7 +965,8 @@ export async function runPrivateChatInterpret(options: { adapter: LlmAdapter; si
   if (result.readings.length > PRIVATE_CHAT_PLAN_MAX_READINGS) return PRIVATE_CHAT_PLAN_FAILURE_TEXT.too_long;
   const now = options.nowMs();
   const record = privateChatPlanRecord({ planId: options.planId, ownerText: options.text, statements, readings: result.readings,
-    ruleRevisionId: options.ruleRevisionId, createdAt: now });
+    ruleRevisionId: options.ruleRevisionId, createdAt: now, oneOffBuys: options.oneOffBuys === true,
+    ...(options.buyBasis !== undefined ? { buyBasis: options.buyBasis } : {}), ...(options.chatExits === true ? { chatExits: true } : {}) });
   const view = record ? privateChatPlanView(record, now) : null;
   if (!record || !view) return PRIVATE_CHAT_PLAN_FAILURE_TEXT.too_long;
   try { options.save(record); } catch (error: unknown) {
@@ -606,7 +1017,20 @@ export async function requestPrivateChatPlanSummary(options: { adapter: LlmAdapt
 
 /** Plan outcomes the owner sees, each with its fixed text (carried inside an ok answer, as the interpret refusals are). */
 export const PRIVATE_CHAT_PLAN_REFUSALS = Object.freeze(["plan_not_found", "plan_unreadable", "plan_expired", "plan_changed", "plan_confirmed",
-  "plan_blocked", "digest_mismatch", "rules_unreadable", "clock_behind"] as const);
+  "plan_blocked", "digest_mismatch", "rules_unreadable", "clock_behind", "plan_no_strategy",
+  // The owner's approval of one trading row (plan_approve) and its sign-time check.
+  "approval_not_typed", "row_mismatch", "row_not_approvable", "row_filters", "exit_choice", "approval_mismatch", "approval_replayed",
+  "approval_missing", "approval_expired",
+  // The security review fix round of the approval action (AA-1, AA-2, AA-3, AA-5, AA-6).
+  "approval_unproven", "approval_late", "approval_agent_changed", "agent_unreadable", "row_head_not_ai", "row_unavailable", "exit_removed",
+  // L7 (review AA-7): a buy row whose SOL amount could not be shown.
+  "row_amount_unknown",
+  // Review M4: a buy row whose slippage is above what a buy may use.
+  "row_slippage_high",
+  // L8: the owner's yes on a standing chat exit (held_position: the coin's lots at the yes; the record that keeps the exit).
+  "exit_no_position", "exit_position_not_ai", "exit_position_count", "exit_positions_unreadable", "exit_not_saved",
+  // Review R3: a kept exit needs the unlocked trading wallet (its tag, R3-1) and a position the AI reviews (D-20261202-08, R3-4).
+  "exit_wallet_locked", "exit_not_reviewed"] as const);
 export type PrivateChatPlanRefusal = (typeof PRIVATE_CHAT_PLAN_REFUSALS)[number];
 export const PRIVATE_CHAT_PLAN_REFUSAL_TEXT: Readonly<Record<PrivateChatPlanRefusal, string>> = Object.freeze({
   plan_not_found: "This plan is not on this runner any more. Send your message again for a new plan. Nothing was done.",
@@ -620,7 +1044,81 @@ export const PRIVATE_CHAT_PLAN_REFUSAL_TEXT: Readonly<Record<PrivateChatPlanRefu
   rules_unreadable: "Your strategy could not be read just now, so the plan does not run. Try again in a moment. Nothing was done.",
   // Review R2 finding 7: the computer's clock is behind the time the plan store last saw.
   clock_behind: "Your computer's clock is behind the time this runner last saved a plan, so the plan does not run. Check the clock, then try again. Nothing was done.",
+  // G0 gate item (5): a plan made with no confirmed strategy that has a buy, sell or exit step.
+  plan_no_strategy: "No confirmed strategy could be read when this plan was made, and the plan has a buy, sell or exit step, so it does not run. "
+    + "Send your message again once your strategy is confirmed. Nothing was done.",
+  approval_not_typed: `Your yes was not recorded: type ${PRIVATE_CHAT_PLAN_APPROVAL_WORD} to approve this step. Nothing was done.`,
+  row_mismatch: "The step on the runner is not the step on your screen, so your yes was not recorded. Nothing was done.",
+  row_not_approvable: "This step cannot be approved: only a one-off buy or an exit of this plan's own coin takes your yes, and selling from chat "
+    + "is not available. Nothing was done.",
+  row_filters: "A one-off buy that must also pass your strategy's filters is not available, so your yes was not recorded. Send your message "
+    + "again without the filters. Nothing was done.",
+  exit_choice: "This exit needs your choice first: keep it on the coin's price, liquidity, volume and holder numbers, or remove it (to write a "
+    + "number, send your message again with it). Only an exit takes that choice. Nothing was done.",
+  approval_mismatch: "This step on the runner is not shown the way it was on your screen, so your yes does not count. Read the plan again. "
+    + "Nothing was done.",
+  approval_replayed: "This step was already approved once. A yes is used at most once: send your message again for a new plan. Nothing was done.",
+  approval_missing: "This step has no yes from you, so it does not run. Nothing was done.",
+  approval_expired: "Your yes for this step ended 2 minutes after the plan was shown (or your computer's clock moved back), so it does not "
+    + "count and nothing is bought. Send your message again for a new plan. Nothing was done.",
+  // Review AA-1: only a yes proven on this runner since it last started grants anything.
+  approval_unproven: "This yes was not given with your passphrase on this runner since it last started, or it was already used once, so it "
+    + "does not count. Send your message again for a new plan. Nothing was done.",
+  // Review AA-2, D-20261117-05: the 2 minutes run from when the row was shown.
+  approval_late: "This plan was shown more than 2 minutes ago, and no answer within 2 minutes means no buy, so your yes was not recorded. Send "
+    + "your message again for a new plan. Nothing was done.",
+  // Review AA-6: the agent was armed, disarmed or stopped after the yes.
+  approval_agent_changed: "Your agent was armed, disarmed or stopped after your yes, so your yes does not count. Send your message again for "
+    + "a new plan. Nothing was done.",
+  agent_unreadable: "Your agent's state could not be read just now, so your yes was not recorded. Try again in a moment. Nothing was done.",
+  // Review AA-5, D-20261202-16 (D-20261203-02).
+  row_head_not_ai: "A one-off buy from chat is available only while your confirmed strategy is in AI mode, so your yes was not recorded. "
+    + "Nothing was done.",
+  // Review AA-3: the row's own text says it trades nothing, so a yes on it is never taken.
+  row_unavailable: "This step's own text says it is not available in this version, so your yes was not recorded: nothing is bought or sold. "
+    + "Nothing was done.",
+  exit_removed: "You chose to remove this exit, so it never sells. Nothing was done.",
+  row_amount_unknown: "This buy step shows no SOL amount (your per-buy amount could not be read when the plan was made), so your yes was not "
+    + "recorded: nothing is bought without its amount on the card. Set your per-buy amount, then send your message again. Nothing was done.",
+  row_slippage_high: `This buy step shows a slippage above the ${PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS / 100}% a buy may use, so your yes was not recorded: `
+    + "it would never be bought. Lower your slippage (balchemy runner sizing), then send your message again. Nothing was done.",
+  exit_no_position: "You hold no AI-bought position of this coin now, so this exit has nothing to sell and your yes was not recorded. Nothing was done.",
+  exit_position_not_ai: "You hold a position of this coin that the AI did not buy, and a chat exit sells only AI-bought positions, so your yes "
+    + "was not recorded: use your own stop-loss and take-profit there. Nothing was done.",
+  exit_position_count: "You hold more than 8 AI-bought positions of this coin; a chat exit is set on at most 8, so your yes was not recorded. "
+    + "Nothing was done.",
+  exit_positions_unreadable: "Your positions could not be read on this runner, so your yes was not recorded. Nothing was done.",
+  exit_wallet_locked: "Your trading wallet is locked, and a kept exit is sealed with its key, so your yes was not recorded. Unlock the "
+    + "wallet, then send your message again. Nothing was done.",
+  exit_not_reviewed: "The strategy this position is bought under has no confirmed sell rule, so the AI never reviews it and only its "
+    + "stop-loss and take-profit sell it; a chat exit cannot be kept there, so your yes was not recorded. Nothing was done.",
+  exit_not_saved: "Your yes was recorded, but this exit could not be saved on this runner, so it never sells; your stop-loss and take-profit "
+    + "still act. Send your message again for a new plan. Nothing was done.",
 });
+/** Review R3-6: the owner text of a recorded approval (plan_approve answered with the plan), one per outcome: a buy row's yes (only on a plan
+ * made while one-off buys are on), an exit row's kept or removed exit (only on a plan made while chat exits are on), and `none` for any
+ * other recorded yes (it buys and sells nothing). privateChatPlanApprovedText picks one from the stored plan. */
+export const PRIVATE_CHAT_PLAN_APPROVED_TEXT = Object.freeze({
+  buy: "Your yes for this buy is recorded. It counts only until 2 minutes after the plan was shown, and only on this runner until it "
+    + "restarts. The runner now tries this one buy under every limit and gate; runner status shows the outcome. Do not send the message again "
+    + "for the same buy: a new plan is a new buy.",
+  exit_kept: "Your yes for this exit is recorded and kept for the life of the position. The program sells the share shown only when a review "
+    + "by your own model finds your condition holds, inside every limit; your stop-loss and take-profit always act first.",
+  exit_removed: "Your choice is recorded: this exit is removed and never sells. Your stop-loss and take-profit still act.",
+  none: "Your yes for this step is recorded. It counts only until 2 minutes after the plan was shown, and only on this runner until it "
+    + "restarts. One-off buys and AI sells from chat are not available in this version: nothing is bought or sold.",
+} as const);
+export type PrivateChatPlanApprovedOutcome = keyof typeof PRIVATE_CHAT_PLAN_APPROVED_TEXT;
+/** Review R3-6: which approved text a recorded yes of `stepId` reads as (pure, from the stored plan alone): `buy` for a buy row of a plan made
+ * while one-off buys are on, `exit_kept` or `exit_removed` for an exit row of a plan made while chat exits are on, `none` otherwise (also
+ * when the step has no recorded yes). */
+export function privateChatPlanApprovedOutcome(record: PrivateChatPlanRecord, stepId: string): PrivateChatPlanApprovedOutcome {
+  const approval = record.approvals?.find((item) => item.stepId === stepId);
+  if (!approval) return "none";
+  if (approval.exitData === null) return record.oneOffBuys === true ? "buy" : "none";
+  if (record.chatExits !== true) return "none";
+  return approval.exitData === "keep_numbers" ? "exit_kept" : "exit_removed";
+}
 export const PRIVATE_CHAT_PLAN_STORE_ERRORS = ["invalid_request", "unknown_agent", "plan_conflict", "clock_rollback", "capacity_exhausted",
   "state_unavailable", "closing"] as const;
 export class PrivateChatPlanStoreError extends Error {
@@ -685,7 +1183,7 @@ export class PrivateChatPlanStore {
    * so an upgrade that cannot read older plans never leaves the store full. An unreadable entry without such a time is kept and counts. */
   create(agentId: string, input: PrivateChatPlanRecord, nowMs: number): PrivateChatPlanRecord {
     const record = parsePrivateChatPlanRecord(structuredClone(input));
-    if (!record || record.readOnlyConfirmedAt !== null || record.run !== null || record.createdAt !== nowMs) fail();
+    if (!record || record.readOnlyConfirmedAt !== null || record.run !== null || record.approvals !== undefined || record.createdAt !== nowMs) fail();
     return this.#mutate(agentId, nowMs, false, (snapshot, at) => {
       if (snapshot.plans.some((item) => entryId(item) === record.planId)) fail("plan_conflict");
       let plans = [...snapshot.plans];
@@ -720,9 +1218,49 @@ export class PrivateChatPlanStore {
       if (at >= record.expiresAt) return { next: undefined, result: { kind: "refused", code: "plan_expired" } };
       if (record.ruleRevisionId !== input.ruleRevisionId) return { next: undefined, result: { kind: "refused", code: "plan_changed" } };
       const view = privateChatPlanView(record, at);
-      if (!view || !view.confirmable) return { next: undefined, result: { kind: "refused", code: "plan_blocked" } };
+      if (!view || !view.confirmable) {
+        return { next: undefined, result: { kind: "refused", code: view?.blockers.includes("no_strategy") ? "plan_no_strategy" : "plan_blocked" } };
+      }
       const next = parsePrivateChatPlanRecord({ ...record, readOnlyConfirmedAt: at, run: { startedAt: at,
         reports: view.reports.map((report) => ({ report, state: "pending" })), summary: { state: "pending", text: null } } });
+      if (!next) fail();
+      const plans = [...snapshot.plans]; plans[index] = next;
+      return { next: { ...snapshot, plans }, result: { kind: "plan", record: next } };
+    });
+  }
+  /** The owner's yes on one trading row (D-20261130-02 gate (0); compare-and-set): the plan must be readable, unexpired, the one on screen
+   * (plan digest), built against the current head, the row approvable and shown exactly as approved (approval digest recomputed here from
+   * this runner's own view), and that step never approved before (one yes per step, ever: a replay is refused). Review AA-2: a yes at or
+   * after 2 minutes from the plan's `createdAt` (when the card was shown) is refused `approval_late`, and a recorded yes ends there. Records
+   * the yes with the runner's clock. The stored yes grants nothing by itself (review AA-1: the service's in-memory grant does). Builds,
+   * reserves, signs and sends nothing. */
+  approve(agentId: string, planId: string, input: { planDigest: string; rowIndex: number; stepId: string; approvalDigest: string;
+    exitData: PrivateChatPlanExitData | null; ruleRevisionId: string | null; headAi: boolean;
+    /** Which rows the switches let this runner approve now (absent: buys only, as before L8); any other row refuses row_unavailable. */
+    kinds?: { readonly buys: boolean; readonly exits: boolean } }, nowMs: number): PrivateChatPlanConfirm {
+    return this.#mutate<PrivateChatPlanConfirm>(agentId, nowMs, false, (snapshot, at) => {
+      const refused = (code: PrivateChatPlanRefusal) => ({ next: undefined, result: { kind: "refused" as const, code } });
+      const index = snapshot.plans.findIndex((item) => entryId(item) === planId);
+      if (index < 0) return refused("plan_not_found");
+      const record = parsePrivateChatPlanRecord(snapshot.plans[index]);
+      if (!record) return refused("plan_unreadable");
+      if (record.planDigest !== input.planDigest) return refused("digest_mismatch");
+      if (record.approvals?.some((item) => item.stepId === input.stepId)) return refused("approval_replayed");
+      if (at >= record.expiresAt) return refused("plan_expired");
+      if (at >= record.createdAt + PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS) return refused("approval_late");
+      if (record.ruleRevisionId !== input.ruleRevisionId) return refused("plan_changed");
+      const view = privateChatPlanView(record, at);
+      if (!view) return refused("plan_unreadable");
+      const refusal = privateChatPlanApprovalRefusal(view, input.rowIndex, input.stepId, input.exitData, input.headAi);
+      if (refusal) return refused(refusal);
+      // L8: a row whose kind the switches do not take now (a plan made under other switches, then a restart) is not approved.
+      const kinds = input.kinds ?? { buys: true, exits: false };
+      const row = view.steps[input.rowIndex]!;
+      if ((row.kind === "adhoc_buy" && !kinds.buys) || (row.kind === "conditional_exit" && !kinds.exits)) return refused("row_unavailable");
+      if (privateChatPlanApprovalDigest(view, input.rowIndex, input.exitData) !== input.approvalDigest) return refused("approval_mismatch");
+      const approval: PrivateChatPlanApproval = { stepId: input.stepId, rowIndex: input.rowIndex, approvalDigest: input.approvalDigest as `sha256:${string}`,
+        approvedAt: at, expiresAt: record.createdAt + PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS, exitData: input.exitData };
+      const next = parsePrivateChatPlanRecord(structuredClone({ ...record, approvals: [...(record.approvals ?? []), approval] }));
       if (!next) fail();
       const plans = [...snapshot.plans]; plans[index] = next;
       return { next: { ...snapshot, plans }, result: { kind: "plan", record: next } };

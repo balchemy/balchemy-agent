@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { decisionOutboxFiles } from "./private-decision-outbox.js";
 import { privateDcaStoreFiles } from "./private-dca-store.js";
+import { privateAdhocStoreFiles } from "./private-adhoc-store.js";
 import { privateChatPlanFiles } from "./private-chat-plans.js";
+import { privateChatExitFiles, privateChatExitMarkFiles } from "./private-chat-exits.js";
 import { privateExecutionIntentFiles } from "./private-execution-intents.js";
 import { PRIVATE_BRAIN_INITIALIZED_FILE, PRIVATE_BRAIN_SNAPSHOT_FILE } from "./private-brain-store.js";
 import { PRIVATE_INTENT_FILE, PRIVATE_INTENT_MARKER } from "./private-intent-service.js";
@@ -45,6 +47,13 @@ export function perAgentStoreFiles(): ReadonlyArray<(agentId: string) => { snaps
     privateChatPlanFiles,
     // Stage K (D-20261202-02): the daily loss stop's day record, written only while the agent's limits carry `dailyLoss`.
     privateKernelDayLossFiles,
+    // Agent language layer L7 (D-20261202-16): the one-off buy records, read whatever the switches (D-20261202-06).
+    privateAdhocStoreFiles,
+    // Agent language layer L8 (D-20261202-16): the standing chat exits, read whatever the switches (D-20261202-06).
+    privateChatExitFiles,
+    // Review B2 (D-20261203-16): the chat exit mark (the anti-rollback anchor naming the current seal), written by every proven chat exit
+    // write of this reader release on; listed here so `runner recover` of this release accepts a folder a later release wrote.
+    privateChatExitMarkFiles,
   ];
 }
 

@@ -9,6 +9,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-03
+
+### Changed
+
+- `RUNNER_DECISION_HOLD_REASONS` (and so `RunnerDecisionHoldReason`) gains `daily_loss_stop`, `review_capacity`, `reviews_unavailable` and `review_budget_reserved` (D-20261202-18), before `other`, matching the backend list. An exhaustive `switch` over `RunnerDecisionHoldReason` in an outside consumer needs four new cases. An older backend answers 400 to these reasons, so deploy the backend first; do not release this SDK or a CLI that depends on it before that backend is live.
+- `RUNNER_DECISION_HOLD_REASONS` (and so `RunnerDecisionHoldReason`) gains `chat_exits_locked` and `chat_exits_unverified` (R3 recheck N2, the second reader release D-20261203-05), and `approval_before_trade` (D-20261203-16), before `other`, matching the backend list. An exhaustive `switch` over `RunnerDecisionHoldReason` in an outside consumer needs three new cases. An older backend answers 400 to these reasons, so deploy the backend first.
+
+### Added
+
+- Ad-hoc buy request (D-20261202-10): `RunnerExecutionAdhocRequest` (a one-off buy the owner approved on a chat plan row; purpose `balchemy.local-agent.execution.adhoc-request.v1`; it carries `adhoc: RunnerAdhocPlan` (`planId`, `planDigest`, `approvalDigest`, `ruleRevisionId`, `rulesDigest`, all audit bindings, digests as plain 64-hex) in place of the signal provenance and a required `dailyCap`, like the DCA add), the closed parser and digest purpose in `runnerExecutionRequestDigest`, `isRunnerAdhocRequest`, and the refusal `adhoc_daily_cap_required` in `RUNNER_EXECUTION_REFUSALS` (the owner's signed daily cap must be an amount). `RunnerExecutionBuyRequest` now includes the ad-hoc variant: narrow with `isRunnerDcaRequest` / `isRunnerAdhocRequest` before reading the signal keys. Nothing sends it yet and no switch changed. The backend must be deployed first: an older backend answers 400 to the unknown key.
+
 ## [0.10.0] — 2026-12-03
 
 ### Changed

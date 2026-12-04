@@ -16,7 +16,7 @@ import { OwnedJsonSnapshot } from "./owned-json-snapshot.js";
 import { isId, isRecord, isTimestamp } from "./protocol.js";
 import { addRunnerAgent } from "./agent-roster.js";
 import { parsePrivateCapSetting, privateLamportsToSol, type PrivateCapChoice } from "./private-spend-cap.js";
-import type { PrivatePosition } from "./private-positions.js";
+import type { PrivatePosition, PrivatePositionLedger } from "./private-positions.js";
 import type { PrivateSubmissionAttempt } from "./private-submission-journal.js";
 
 /** A kernel limit as stored: an amount only (absent = no such limit). */
@@ -32,6 +32,13 @@ export type PrivateKernelLimitKey = typeof PRIVATE_KERNEL_LIMIT_KEYS[number];
 export const PRIVATE_KERNEL_LIMITS_ENABLED = false;
 /** The owner text of a kernel limit amount refused while PRIVATE_KERNEL_LIMITS_ENABLED is off. */
 export const PRIVATE_KERNEL_LIMITS_OFF_TEXT = "The most in open trades and the daily loss stop cannot be set in this version yet. Nothing was changed.";
+/** Stage K note (handoff block 8h): while the switch is off the cockpit asks no kernel question, so a limit still stored (a rollback from a
+ * build with the switch on) is removed with the CLI flags this text names; null when none is stored. */
+export function privateKernelLimitsRemoveText(agentId: string, caps: PrivateKernelLimits): string | null {
+  const flags = [...(caps.openTotal ? ["--open-total none"] : []), ...(caps.dailyLoss ? ["--daily-loss none"] : [])];
+  if (!flags.length) return null;
+  return `To remove a saved one: balchemy runner wallet ${agentId} limits ${flags.join(" ")} (removing one needs your trading wallet passphrase).`;
+}
 /** True when `frame` sets (not clears) a kernel limit: the writes D-20261202-04 holds back while the switch is off. */
 export function privateKernelLimitsSetting(frame: { openTotal?: { kind: string }; dailyLoss?: { kind: string } }): boolean {
   return frame.openTotal?.kind === "lamports" || frame.dailyLoss?.kind === "lamports";
@@ -239,6 +246,31 @@ export interface PrivateKernelReaders {
   outside(): ReadonlySet<string> | null;
   /** The day's record folded from `positions` (PrivateKernelDayLossStore.fold); throws when the day cannot be counted. */
   day(positions: readonly PrivatePosition[]): PrivateKernelDayLoss;
+}
+/** Where the daemon reads the kernel decisions from (daemon.ts wires its stores; the DCA end-to-end spec wires the same store classes). */
+export interface PrivateKernelSources {
+  /** The agent's spend limits at `nowMs` (the spend ledger's status). */
+  limits(agentId: string, nowMs: number): PrivateKernelLimits;
+  /** The position ledger; undefined or null when none exists. */
+  positions(): Pick<PrivatePositionLedger, "positions" | "managedFrom" | "evicted"> | null | undefined;
+  /** The agent's submission journal attempts (a throw is state_unavailable to the caller). */
+  attempts(agentId: string): readonly PrivateSubmissionAttempt[];
+  /** The day-loss store (its fold is the only writer). */
+  days(): Pick<PrivateKernelDayLossStore, "fold">;
+}
+/** The kernel decisions' readers of one agent at `nowMs`: the outside buys are the evicted ones, the pre-enable buys and the owner-unmanaged
+ * ones of the watermark (null while no watermark exists); the day is folded on the buy side only, never by an exit. */
+export function privateKernelReadersOf(sources: PrivateKernelSources, agentId: string, nowMs: number): PrivateKernelReaders {
+  return {
+    limits: () => sources.limits(agentId, nowMs),
+    positions: () => sources.positions()?.positions(agentId) ?? null,
+    attempts: () => sources.attempts(agentId),
+    outside: () => {
+      const ledger = sources.positions(); const managed = ledger?.managedFrom(agentId);
+      return ledger && managed ? new Set([...ledger.evicted(agentId), ...managed.preEnable, ...(managed.ownerUnmanaged ?? []).map((item) => item.reservationId)]) : null;
+    },
+    day: (list) => sources.days().fold(agentId, list, nowMs),
+  };
 }
 /** One new buy of `amountLamports` against the kernel limits, in the A2 order (open trades, then the loss): null passes; `kernel_open_total:*`,
  * `kernel_daily_loss:*`, `kernel_daily_loss_unknown` (the day's record cannot be read, folded or written) or `state_unavailable` (no position

@@ -200,6 +200,8 @@ ${exitsAvailable
     balchemy runner positions <id>   Local positions, holds and reasons; changes nothing
       resolve <position-id>          Resolve a held position from a proven chain readback (typed confirmation)
       unmanage <reservation-id>      Take a completed buy whose position cannot open off automatic management for good (typed confirmation)
+    balchemy runner chat-exits <id>  Standing chat exits (their cx_ ids); changes nothing. Off in this version
+      withdraw <cx_id|all>           Withdraw one chat exit, or all of them (passphrase); it only stops AI sells on them
     balchemy runner intent <id> solana preview   Preview an exact owner-entered buy
       show <intent-id>                Read a stored preview; never submit it
 
@@ -258,6 +260,7 @@ const KNOWN_COMMANDS = [
   "runner guardrails",
   "runner trades",
   "runner positions",
+  "runner chat-exits",
   "init",
   "doctor",
   "version",
@@ -579,6 +582,17 @@ async function main(): Promise<void> {
       const result = await runPrivatePositionCommand({ args, flags: parsed.flags, directory: runnerDirectory() });
       if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION, data: result as unknown as JsonValue }));
       else reporter.write(formatPrivatePositionResult(result));
+      return;
+    }
+    case "runner chat-exits": {
+      const { runPrivateChatExitCommand, formatPrivateChatExitResult } = await import("./runner/private-chat-exit-ui.js");
+      const { runnerDirectory } = await import("./runner/lifecycle.js");
+      const { terminalSocketProofSecret } = await import("./runner/private-socket-proof-client.js");
+      // Review I3: a withdrawal asks the trading wallet passphrase (raw-mode hidden prompt, only in a real terminal); the list asks nothing.
+      const result = await runPrivateChatExitCommand({ args, flags: parsed.flags, directory: runnerDirectory(),
+        proofSecret: terminalSocketProofSecret(Boolean(process.stdin.isTTY && process.stdout.isTTY) && !parsed.flags.json && !parsed.flags.ci) });
+      if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION, data: result as unknown as JsonValue }));
+      else reporter.write(formatPrivateChatExitResult(result));
       return;
     }
     case "runner signals": {

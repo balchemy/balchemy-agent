@@ -49,7 +49,7 @@ export async function requestPrivateBrain(socketPath: string, input: PrivateBrai
     const fail = (): void => {
       if (settled) return;
       settled = true; socket.destroy();
-      reject(new PrivateBrainTransportError(sent && request.action !== "chat_read" && request.action !== "model_status"
+      reject(new PrivateBrainTransportError(sent && request.action !== "chat_read" && request.action !== "model_status" && request.action !== "chat_exit_list"
         ? "outcome_unknown" : "connection_unavailable", request.id));
     };
     // A2a: a model change that carries the trading-wallet proof waits for the daemon's proof deadline. L4: a setup interpret call waits for
@@ -65,9 +65,11 @@ export async function requestPrivateBrain(socketPath: string, input: PrivateBrai
       try {
         const response = parsePrivateBrainResponse(reader.finish());
         const modelRequest = request.action.startsWith("model_");
+        // Review I3: a chat exit request is answered with `chatExits`, never a job.
+        const chatExitRequest = request.action === "chat_exit_withdraw" || request.action === "chat_exit_list";
         if (response.id !== request.id || response.agentId !== request.agentId
           || response.localProfileId !== request.localProfileId || response.instanceId !== request.instanceId
-          || (response.ok && (modelRequest ? !("model" in response) : !("job" in response)))
+          || (response.ok && (modelRequest ? !("model" in response) : chatExitRequest ? !("chatExits" in response) : !("job" in response)))
           || (response.ok && "job" in response && response.job && (modelRequest || !("jobId" in request) || response.job.jobId !== request.jobId))) {
           fail(); return;
         }

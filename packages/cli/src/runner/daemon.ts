@@ -1,7 +1,7 @@
 import { RunnerRpcAccessClient, RunnerRpcGatewayAccessClient, type RunnerBrainObservation, type RunnerGuardrailsLimits,
   type RunnerKeystoreObservation } from "@balchemyai/agent-sdk";
 import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExecutionBinding } from "@balchemyai/agent-rules";
-import { PRIVATE_DCA_ENABLED, privateBuildEntryRefusal, privateBuildEntryRulesApply, privateHeldMints,
+import { PRIVATE_DCA_ENABLED, privateBuildEntryRefusal, privateBuildEntryRulesApply, privateDailyTradeCount, privateHeldMints, privateTokenBuyCount,
   privateResearchEntryCreator, privateResearchTokenFactsWanted, privateRuleExecutionOptions, privateSignEntryAgeRefusal, privateSignEntryCurveRefusal,
   privateStatedMaxPositions, type PrivateMaxPositions } from "./private-typed-rules.js";
 import type { PrivateResearchTokenFacts } from "./private-research-evidence.js";
@@ -28,6 +28,7 @@ import { RunnerControlBridge } from "./control-bridge.js";
 import { RunnerSignalsBridge } from "./signals-bridge.js";
 import { PrivateDecisionOutbox, RunnerDecisionReportBridge } from "./private-decision-outbox.js";
 import { PrivateBrainService } from "./private-brain-service.js";
+import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_EXITS_ENABLED, PRIVATE_CHAT_PLANS_ENABLED, type PrivateChatPlanApprovalGrant } from "./private-chat-plans.js";
 import { parsePrivateBrainRequest, privateBrainFailure, type PrivateBrainResponse } from "./private-brain-protocol.js";
 import { queryPrivateResearchReceipt } from "./private-research.js";
 import { PrivateAssessmentPacer, queryPrivateAssessmentReceipt } from "./private-assessment.js";
@@ -63,7 +64,7 @@ import { PrivateVerifiedAccounts } from "./private-solana-verified-accounts.js";
 import { privateRpcRouting, privateRpcSealCovers, privateRpcSealProbe } from "./private-rpc-routing.js";
 import { PrivateSpendLedger, privateSpendKernelNext, type PrivateSpendGuardrailsState, type PrivateSpendUsageHoldings } from "./private-spend-ledger.js";
 import { PRIVATE_KERNEL_LIMIT_KEYS, PRIVATE_KERNEL_LIMITS_ENABLED, PrivateKernelDayLossStore, privateKernelEntryRefusal, privateKernelHold,
-  privateKernelLimitsSetting, type PrivateKernelLimitKey, type PrivateKernelReaders } from "./private-kernel-limits.js";
+  privateKernelLimitsSetting, privateKernelReadersOf, type PrivateKernelLimitKey, type PrivateKernelReaders, type PrivateKernelSources } from "./private-kernel-limits.js";
 import { privateProceedsEventClass, privateProceedsHandoutClass, privateProceedsReadClass, type PrivateProceedsClass, type PrivateUsageLatch } from "./private-guardrail-usage.js";
 import { PrivateSubmissionJournal } from "./private-submission-journal.js";
 import { privateBuyAwaitingPosition, PrivateSubmissions, type PrivateSubmissionCloseOut } from "./private-submission.js";
@@ -93,15 +94,19 @@ import { PRIVATE_EXECUTION_CAPABILITIES, privateDaemonCapabilitySeam, privateExe
   type PrivateExecutionLiveFacts } from "./private-execution-gate.js";
 import { PrivateExecutionIntents, PrivateExecutionWorker } from "./private-execution-intents.js";
 import { buildPrivateExitCandidate, type PrivateExitBuildOutcome } from "./private-exit-build.js";
-import { PrivateExitWorker, queryPrivateSellAssessment, type PrivateExitDcaHooks } from "./private-exit-worker.js";
+import { PrivateExitWorker, queryPrivateSellAssessment, type PrivateExitAdhocHooks, type PrivateExitDcaHooks } from "./private-exit-worker.js";
 import { PrivateDcaStore, privateDcaAddUnsettled } from "./private-dca-store.js";
 import { PRIVATE_JUDGMENT_CAPABILITIES, privateJudgmentArmed, privateJudgmentReadingsOn, privateJudgmentRevision, privateJudgmentSwitchRefusal,
   type PrivateJudgmentCapabilities } from "./private-judgment.js";
 import { PrivateDcaWorker, type PrivateDcaRules } from "./private-dca-worker.js";
+import { PrivateAdhocStore } from "./private-adhoc-store.js";
+import { PrivateAdhocWorker, privateAdhocPlanFrom, type PrivateAdhocPlan } from "./private-adhoc-worker.js";
+import { buildPrivateAdhocCandidate } from "./private-adhoc-build.js";
 import { buildPrivateDcaCandidate } from "./private-dca-build.js";
 import { PrivatePositionLedger, type PrivatePositionSettledEvent } from "./private-positions.js";
 import { PrivatePositionRecovery } from "./private-position-recovery.js";
 import { PrivatePositionReviewer, privatePositionReviewsOn, privateReviewFacts } from "./private-position-review.js";
+import { privateReviewAllowance, type PrivateReviewAllowance } from "./private-exit-triggers.js";
 import { PrivateExitRebind, PrivateExitRebindRefused, type PrivateExitRebindRules } from "./private-exit-rebind.js";
 import { parsePrivateExitRebindRequest, privateExitRebindFailure, privateExitRebindSuccess,
   type PrivateExitRebindResponse } from "./private-exit-rebind-protocol.js";
@@ -229,6 +234,14 @@ export async function startRunnerDaemon(options: {
   /** D-20261202-04 test-only seam: turns PRIVATE_KERNEL_LIMITS_ENABLED on for this daemon (a `limits_set` may then set a kernel limit amount).
    * host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   kernelLimits?: true;
+  /** Agent language layer test-only seams (PRIVATE_CHAT_PLANS_ENABLED, PRIVATE_ADHOC_BUYS_ENABLED, both off): passed to the brain service only
+   * when a test set them, so the owner-socket gate of plan_approve can be exercised. host.ts never passes them, and nothing at runtime (no
+   * env var, file or IPC) can set them. */
+  chatPlans?: true;
+  adhocBuys?: true;
+  /** L8 test-only seam (PRIVATE_CHAT_EXITS_ENABLED, off): with `chatPlans` and the model-exits seam, the owner's yes on a standing chat exit
+   * is taken. host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
+  chatExits?: true;
 }): Promise<RunnerDaemonHandle> {
   requireUnixPlatform();
   const instanceId = options.instanceId ?? randomUUID();
@@ -292,6 +305,10 @@ export async function startRunnerDaemon(options: {
   // K1b DCA: constructed only when this build declares dca.v1 (PRIVATE_DCA_ENABLED) and exits are available.
   let dcaStore: PrivateDcaStore | undefined;
   let dcaWorker: PrivateDcaWorker | undefined;
+  // Agent language layer L7 (D-20261202-16): the one-off buy records and worker, constructed whenever exits are available (their readers are
+  // unconditional, D-20261202-06); only taking an approval reads the switches.
+  let adhocStore: PrivateAdhocStore | undefined;
+  let adhocWorker: PrivateAdhocWorker | undefined;
   // Stage K (D-20261202-02): the daily loss stop's day record, constructed on the first buy-side read of an agent whose limits carry dailyLoss.
   let kernelDayLossStore: PrivateKernelDayLossStore | undefined;
   // P3-2: per-agent owner-config guard shared by arming and every rules/RPC/sizing/limits change. `busy` counts changes in
@@ -581,17 +598,15 @@ export async function startRunnerDaemon(options: {
       assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); } });
     return kernelDayLossStore;
   };
-  /** The kernel decisions' readers of one agent at `nowMs` (private-kernel-limits.ts); the day is folded on the buy side only, never by an exit. */
-  const kernelReaders = (agentId: string, nowMs: number): PrivateKernelReaders => ({
-    limits: () => ledger().status(agentId, nowMs).limits,
-    positions: () => positions()?.positions(agentId) ?? null,
-    attempts: () => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal.list(agentId); },
-    outside: () => {
-      const ledgerPositions = positions(); const managed = ledgerPositions?.managedFrom(agentId);
-      return ledgerPositions && managed ? new Set([...ledgerPositions.evicted(agentId), ...managed.preEnable, ...(managed.ownerUnmanaged ?? []).map((item) => item.reservationId)]) : null;
-    },
-    day: (list) => kernelDays().fold(agentId, list, nowMs),
-  });
+  /** The kernel decisions' sources (private-kernel-limits.ts privateKernelReadersOf, which the DCA end-to-end spec wires over the same
+   * stores); the day is folded on the buy side only, never by an exit. */
+  const kernelSources: PrivateKernelSources = {
+    limits: (agentId, nowMs) => ledger().status(agentId, nowMs).limits,
+    positions: () => positions(),
+    attempts: (agentId) => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal.list(agentId); },
+    days: () => kernelDays(),
+  };
+  const kernelReaders = (agentId: string, nowMs: number): PrivateKernelReaders => privateKernelReadersOf(kernelSources, agentId, nowMs);
   /** The kernel entry check of one new buy (the shared entry gate and the sign-time callback), only while the entry state is legacy
    * (D-20261202-01: guardrails mode applies its own limits; a refused state is refused by the gate). A throw is state_unavailable to the caller. */
   const kernelEntry = (agentId: string, amountLamports: bigint, nowMs: number): string | null => {
@@ -1031,6 +1046,93 @@ export async function startRunnerDaemon(options: {
       protectiveExit: (agentId, mint, trigger) => { records.end(agentId, mint, trigger, Date.now()); },
       running: (agentId) => records.read(agentId).adds.some((item) => item.state === "running") };
   };
+  // Agent language layer L7 (design 2.4; D-20261202-16, D-20261203-02): one-off buys from a confirmed chat plan. The records, their recovery,
+  // the exit worker's opening branch, the sell hold, the start gate and the re-bind read them whatever the switches (D-20261202-06); a yes
+  // is taken only while PRIVATE_ADHOC_BUYS_ENABLED and PRIVATE_CHAT_PLANS_ENABLED are on (or their test seams). Never on the exits-off build.
+  const adhocBuysOn = (options.chatPlans === true || PRIVATE_CHAT_PLANS_ENABLED) && (options.adhocBuys === true || PRIVATE_ADHOC_BUYS_ENABLED);
+  const adhocRecords = (): PrivateAdhocStore | undefined => {
+    if (!exitsAvailable) return undefined;
+    adhocStore ??= new PrivateAdhocStore({ directory: store.directory, localProfileId: options.ownerId, agentIds: store.agentIds() ?? [],
+      assertAvailable: () => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); } });
+    return adhocStore;
+  };
+  /** The plan facts of a taken yes: the stored plan, the confirmed head derived exactly as arming and DCA derive it (its effective exit under
+   * the sealed guardrail), the current sizing and the most per buy (the effective maxTrade under the guardrails). */
+  const adhocPlan = (agentId: string, grant: PrivateChatPlanApprovalGrant): PrivateAdhocPlan | string => {
+    const record = brain().chatPlanRecord(agentId, grant.planId);
+    if (typeof record === "string") return `approval:${record}`;
+    const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
+    if (head.state !== "compiled" || !revision || revision.revisionId !== head.revisionId) return "approval:plan_changed";
+    const policy = deriveBehaviorRuleExecutionPolicy(revision, liveOptions);
+    const binding = policy ? toBehaviorRuleExecutionBinding(policy) : null;
+    if (!policy || !binding) return "adhoc_rules_not_executable";
+    const guardrails = entryGuardrails(agentId);
+    if (guardrails.mode === "refused") return guardrails.code;
+    const perTrade = guardrails.mode === "guardrails" ? guardrails.guardrails.limits.maxTrade : ledger().status(agentId, Date.now()).limits.perTrade;
+    const sizing = brain().sizingPolicy(agentId);
+    // Review R3-5: the owner's typed risk limits count the current holding of the mint and the rolling 24-hour trades, as a signal buy does
+    // (read only when the head states the limit; a journal that cannot be read refuses).
+    const journal = (): PrivateSubmissionJournal => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal; };
+    const counts = {
+      buysOfToken: (mint: string) => privateTokenBuyCount(positions()?.positions(agentId) ?? null, journal().list(agentId), mint),
+      tradesInLastDay: () => { const attempts = journal(); return privateDailyTradeCount(attempts.list(agentId), attempts.evictedRecentAt(agentId), Date.now()); } };
+    return privateAdhocPlanFrom({ record, grant, perTrade, counts, sizing: sizing ? { amountBaseUnits: sizing.amountBaseUnits, slippageBps: sizing.slippageBps } : null,
+      head: { revisionId: revision.revisionId, ai: privateJudgmentRevision(revision), rulesDigest: binding.rulesDigest.replace(/^sha256:/, ""),
+        exit: privateEffectiveExit(binding.exitSnapshot, guardrailStop(agentId, revision.revisionId)), risks: policy.approval,
+        maxPositions: privateStatedMaxPositions(revision), avoidMints: [...(revision.rules.avoid?.mints ?? [])], rules: revision.rules } });
+  };
+  const adhocBuys = (): PrivateAdhocWorker | undefined => {
+    const records = adhocRecords(); const ledgerPositions = positions();
+    if (!records || !ledgerPositions) return undefined;
+    adhocWorker ??= new PrivateAdhocWorker({ localProfileId: options.ownerId, store: records, enabled: adhocBuysOn,
+      approvals: {
+        pending: (agentId) => brain().pendingPlanApprovals(agentId),
+        take: (agentId, planId, stepId) => { const taken = brain().takePlanApproval(agentId, planId, stepId); return taken.ok ? { ok: true, grant: taken.grant } : taken; },
+        check: (grant) => { const checked = brain().checkPlanApproval(grant); return checked.ok ? { ok: true } : checked; } },
+      readPlan: adhocPlan, readRuntime: readRuntimeState, readWallet: (agentId) => tradingWallets().status(agentId),
+      readPositions: (agentId) => ledgerPositions.positions(agentId), readEvicted: (agentId) => ledgerPositions.evicted(agentId),
+      readAttempts: (agentId) => { submissions(); if (!submissionJournal) throw new Error("journal unavailable"); return submissionJournal.list(agentId); },
+      ledger: ledger(),
+      readEvidence: (agentId, mint, signal) => brain().dcaEvidence(agentId, mint, signal),
+      build: async (agentId, input, signal) => {
+        // A2a entry choke point: a one-off buy is a new buy, so it needs the sealed settings too (before any reservation).
+        const unsealed = await entryAuthorityRefusal(agentId, signal);
+        if (unsealed) {
+          const refused: PrivateExecutionBuildOutcome = { outcome: "refused", stage: "local", reason: unsealed, reservation: "none", reassessed: false };
+          return refused;
+        }
+        const rpc = rpcReader(agentId, "entry");
+        if (!rpc) {
+          const refused: PrivateExecutionBuildOutcome = { outcome: "refused", stage: "local", reason: "rpc_missing", reservation: "none", reassessed: false };
+          return refused;
+        }
+        return buildPrivateAdhocCandidate({ directory: store.directory, localProfileId: options.ownerId, instanceId, ...capabilitySeam,
+          // D-20261202-16: only an AI-mode head (a failed read refuses).
+          readJudgmentRevision: (id, revisionId) => privateJudgmentRevision(rules().readRevision(id, "solana", revisionId)),
+          readLease: (id) => runtimeBridge.activeLease(id), readRuntime: readRuntimeState, readFacts: executionFacts,
+          readWallet: (id) => tradingWallets().status(id), readBinding: (id) => bindings().record(id), ledger: ledger(),
+          readKeptReservations: (id) => {
+            submissions(); if (!submissionJournal) throw new Error("journal unavailable");
+            return privateSubmissionKeptReservations(submissionJournal.list(id));
+          },
+          readGuardrails: entryGuardrails,
+          rpc, assess: (id, request, abort) => queryPrivateAssessmentReceipt({ directory: store.directory, localProfileId: options.ownerId,
+            instanceId, readLease: (agent) => runtimeBridge.activeLease(agent), pacer: assessmentPacer }, id, request, abort) }, agentId, input, signal);
+      },
+      readGuardrails: entryGuardrails,
+      // Delivery 3b T10: a one-off buy opens a reviewable AI-mode position, so the review holds apply (only while model exits are on).
+      ...(reviewsOn ? { reviewHold: (agentId: string) => { const service = reviewer(); return service ? service.hold(agentId) : "reviews_unavailable" as const; } } : {}),
+      submit: (agentId, built, signal, expiry) => submissions().submit(agentId, built, signal, expiry) });
+    return adhocWorker;
+  };
+  /** The exit worker's one-off buy hooks (absent only on the exits-off build). */
+  const adhocExitHooks = (): PrivateExitAdhocHooks | undefined => {
+    const records = adhocRecords();
+    if (!records) return undefined;
+    return { buy: (agentId, reservationId) => records.buy(agentId, reservationId),
+      opened: (agentId, reservationId, units) => { records.update(agentId, reservationId, "submitted", { state: "opened", units }, Date.now()); },
+      running: (agentId) => records.read(agentId).some((item) => item.state === "running") };
+  };
   // S8b: the autonomous execution queue. Completed buy decisions are admitted by the brain's completion hook; one worker
   // drain per agent runs choke point -> build -> the one signature (submission) -> relay; S4 owns settlement.
   const execution = (): PrivateExecutionWorker => {
@@ -1082,7 +1184,9 @@ export async function startRunnerDaemon(options: {
           const worker = exits(); return worker ? worker.entryHold(agentId) : "unavailable";
         } } : {}),
         // K1b DCA adds run in this drain after the signal queue (only when dca.v1 is declared).
-        ...((): { dca?: PrivateDcaWorker } => { const worker = dcaAdds(); return worker ? { dca: worker } : {}; })() });
+        ...((): { dca?: PrivateDcaWorker } => { const worker = dcaAdds(); return worker ? { dca: worker } : {}; })(),
+        // L7 one-off buys run in this drain after the signal queue, before the DCA adds (absent only on the exits-off build).
+        ...((): { adhoc?: PrivateAdhocWorker } => { const worker = adhocBuys(); return worker ? { adhoc: worker } : {}; })() });
     }
     // Started exactly once, lazily retried: a start that threw (or never ran) is repeated on the next use, including the
     // resolution of interrupted `running` intents (the worker also re-runs that resolution before each agent's drain).
@@ -1091,12 +1195,10 @@ export async function startRunnerDaemon(options: {
   };
   /** Delivery 3b T10 (D-20261202-08): the review allowance. Position reviews, and the AI sells they propose (Review B RB-1: the exit worker
    * re-reads it at propose() and right before an AI sell begins), go on only while the agent is live_armed (owner-paused entries included)
-   * and idle, never while arming holds them (reviewsHeld: unsealed owner settings or the D-20261129-29 exits-only form). A throw is false. */
-  const reviewsAllowed = (agentId: string): boolean => {
-    try {
-      const state = readRuntimeState(agentId);
-      return state?.mode === "live_armed" && state.armed === true && state.lifecycle === "idle" && !arming().reviewsHeld(agentId);
-    } catch { return false; }
+   * and idle, never while arming holds them (reviewsHeld: unsealed owner settings or the D-20261129-29 exits-only form: `held`, review B
+   * recheck N1, where only the stop-loss and take-profit act). Anything else, and a throw, is `stopped`. */
+  const reviewAllowance = (agentId: string): PrivateReviewAllowance => {
+    try { return privateReviewAllowance(readRuntimeState(agentId), () => arming().reviewsHeld(agentId)); } catch { return "stopped"; }
   };
   // S5c: the exit worker (gate -> position opening -> valuation -> trigger -> exit build -> the one exit signature -> relay).
   // Undefined, and never constructed, on the exits-off rollback build.
@@ -1139,10 +1241,15 @@ export async function startRunnerDaemon(options: {
         // it; `admitted` re-checks the gate before every commit.
         settleHeld: async (agentId, signal, admitted) => { await recovery()?.settleHeld(agentId, signal, admitted); },
         // Review B RB-1: AI sells follow the review allowance (code exits never read it).
-        modelSellAllowed: reviewsAllowed,
+        modelSellAllowance: reviewAllowance,
+        // Review I1: an AI sell citing a standing chat exit re-reads it right before it acts (withdrawn, unbound or unreadable: dropped).
+        chatExitStanding: (agentId, positionId, exitId, sellBps) => brain().positionInstructions(agentId)
+          .some((item) => item.id === exitId && item.positionId === positionId && item.sellBps === sellBps),
         // Delivery 3b T9/T10: the model-exits seam reaches propose() (absent in production: PRIVATE_MODEL_EXITS_ENABLED, off).
         ...(judgment.modelExits === true ? { modelExits: true } : {}),
-        ...((): { dca?: PrivateExitDcaHooks } => { const hooks = dcaExitHooks(); return hooks ? { dca: hooks } : {}; })() });
+        ...((): { dca?: PrivateExitDcaHooks } => { const hooks = dcaExitHooks(); return hooks ? { dca: hooks } : {}; })(),
+        // L7: a landed one-off buy opens its position (with its stop-loss) from its record, whatever the switches (D-20261202-06).
+        ...((): { adhoc?: PrivateExitAdhocHooks } => { const hooks = adhocExitHooks(); return hooks ? { adhoc: hooks } : {}; })() });
     }
     if (!exitStarted) { exitWorker.start(); exitStarted = true; }
     return exitWorker;
@@ -1166,8 +1273,10 @@ export async function startRunnerDaemon(options: {
     submissions();
     const journal = submissionJournal;
     if (!journal) throw new Error("journal unavailable");
-    const intents = intentStore(); const records = dcaRecords();
+    const intents = intentStore(); const records = dcaRecords(); const adhoc = adhocRecords();
     return new PrivateExitRebind({ positions: ledgerPositions, readRules: exitRebindRules, readAttempts: (agentId) => journal.list(agentId),
+      // L7: a running one-off buy refuses buy_preparing; an unsettled one's mint is in flight.
+      ...(adhoc ? { readAdhocBuys: (agentId: string) => adhoc.read(agentId) } : {}),
       // Delivery 3a-1 (M9, audit F1): a judgment head refuses rules_mode_mismatch before anything else (a failed read refuses).
       readJudgmentHead: (agentId) => privateJudgmentRevision(rules().readConfirmedRevision(agentId, "solana").revision),
       readIntents: (agentId) => intents.list(agentId), ...(records ? { readDcaAdds: (agentId: string) => records.read(agentId).adds } : {}) });
@@ -1221,11 +1330,20 @@ export async function startRunnerDaemon(options: {
           const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
           return head.state === "compiled" && revision && revision.revisionId === head.revisionId ? revision : null;
         },
-        reviewsAllowed,
+        reviewAllowance,
         modelReady: (agentId) => service.modelReady(agentId),
         valuation: (agentId, positionId) => worker.valuation(agentId, positionId),
-        propose: (agentId, proposal) => worker.propose(agentId, proposal),
+        // Review A A1-O1: a review's proposal carries the runtime version the review started under; the exit worker refuses it once moved.
+        propose: (agentId, proposal, reviewedUnder) => worker.propose(agentId, proposal, reviewedUnder),
+        runtimeVersion: (agentId) => {
+          const version = readRuntimeState(agentId)?.version;
+          return typeof version === "number" && Number.isSafeInteger(version) ? version : null;
+        },
         modelExitOutcome: (agentId, positionId) => worker.modelExitOutcome(agentId, positionId),
+        // Review B recheck O2: a position whose AI sells are paused is not reviewed (read-only).
+        paused: (agentId, positionId) => worker.modelSellsPaused(agentId, positionId),
+        // L8: the standing chat exits bound to the agent's open AI positions, read only through the brain's export.
+        instructions: (agentId) => service.positionInstructions(agentId),
         review: (agentId, messages, signal) => service.reviewPosition(agentId, messages, signal),
         capacity: (agentId, messages) => service.reviewCapacity(agentId, messages),
         // Numbers only (privateReviewFacts): never the reports' symbol, verdict or any text.
@@ -1274,7 +1392,13 @@ export async function startRunnerDaemon(options: {
         dca = { reason: status.reason, holds: status.holds.slice(0, RUNNER_DCA_STATUS_MAX_HOLDS).map((item) => ({ mint: item.mint, reason: item.reason })) };
       }
     } catch { dca = undefined; }
-    return { keystore, limits, queue, ...(exitsSummary ? { exits: exitsSummary } : {}), ...(dca ? { dca } : {}) };
+    // Review R3-6: why the one-off buy worker refused or waits, only while one-off buys are on (absent otherwise: the status bytes of a
+    // switch-off build are unchanged; omitted when it cannot be read).
+    let adhoc: RunnerExecutionStatus["adhoc"];
+    if (adhocBuysOn) {
+      try { const worker = adhocBuys(); if (worker) adhoc = { reason: worker.status(agentId).reason }; } catch { adhoc = undefined; }
+    }
+    return { keystore, limits, queue, ...(exitsSummary ? { exits: exitsSummary } : {}), ...(dca ? { dca } : {}), ...(adhoc ? { adhoc } : {}) };
   };
   const rules = (): PrivateRuleService => {
     privateRules ??= new PrivateRuleService({ directory: store.directory, localProfileId: options.ownerId,
@@ -1307,6 +1431,26 @@ export async function startRunnerDaemon(options: {
         reviewKeep: (agentId: string) => { const service = reviewer(); return service ? service.keepNeeded(agentId) : true; },
       } : {}),
       judgment,
+      // The chat plan and one-off buy test seams, only when a test set them (absent: the production switches, both off).
+      ...(options.chatPlans === true ? { chatPlans: true } : {}), ...(options.adhocBuys === true ? { adhocBuys: true } : {}),
+      ...(options.chatExits === true ? { chatExits: true } : {}),
+      // Agent language layer L8 (D-20261202-16): the ledger and the one-off buy records a standing chat exit binds through (read-only, whatever
+      // the switches, D-20261202-06). Never on the exits-off build (no exit can sell there).
+      ...(exitsAvailable ? { chatExitBindings: {
+        positions: (agentId: string) => { const ledgerPositions = positions(); if (!ledgerPositions) throw new Error("positions unavailable"); return ledgerPositions.positions(agentId); },
+        adhocBuys: (agentId: string) => { const records = adhocRecords(); if (!records) throw new Error("one-off buys unavailable"); return records.read(agentId); },
+        // Review R3-4: a lot's opening revision (a chat exit is kept only where a review may act, D-20261202-08).
+        readRevision: (agentId: string, revisionId: string) => rules().readRevision(agentId, "solana", revisionId),
+        // Review R3-1: each standing exit is tagged with the trading wallet's key at the proven yes and verified before any is offered.
+        // Review I1: a withdrawal drops every AI sell proposal citing a withdrawn exit (process-local; nothing stored or reported).
+        dropProposals: (agentId: string, exitIds: readonly string[] | "all") => { exits()?.dropChatExitProposals(agentId, exitIds); },
+        keys: {
+          unlocked: (agentId: string) => { const wallet = tradingWallets().status(agentId); return wallet.state === "unlocked" && wallet.addressVerified; },
+          // Review M2: only a genuinely locked wallet is `chat_exits_locked` (absent, held or unreadable: `chat_exits_unverified`).
+          isLocked: (agentId: string) => tradingWallets().status(agentId).state === "locked",
+          tag: (agentId: string, fields: readonly string[]) => tradingWallets().authorityTag(agentId, "chat_exit", fields),
+          verify: (agentId: string, fields: readonly string[], tag: string) => tradingWallets().verifyAuthorityTag(agentId, "chat_exit", fields, tag),
+        } } } : {}),
       // K1: the top-N holder share reads (version 1: two Balchemy-provided sources must agree; version 2: the gateway alone, F7).
       readEntryRpc: (agentId) => holderShareReader(agentId),
       // Data phase 0a: the token-fact read of a tax filter or a creator list (owner endpoint alone, else both Balchemy sources).
@@ -1556,7 +1700,8 @@ export async function startRunnerDaemon(options: {
    * Review K-2b: a looser `caps` field is re-sealed after a proven frame only when no kernel limit the frame did NOT set or clear
    * (`kernelKeys`: the keys the frame named) is removed or higher than its sealed value, so a limit dropped from the ledger outside Balchemy
    * is never sealed away by an unrelated per-buy or daily raise: the hold stays for the owner's seal card and the result is `kernel_held`
-   * (the caller's reply says so). */
+   * (the caller's reply says so). A key the frame named was compared with its sealed value at the gate too (review K-2b-R1), so a named
+   * value looser than the seal is re-sealed only on a proof that key itself asked for. */
   const resealAuthority = async (agentId: string, fields: readonly PrivateAuthoritySealField[], proof: SocketProofPass,
     proven?: { launchpadIds: readonly string[] }, guardrailsLimits?: RunnerGuardrailsLimits,
     kernelKeys: readonly PrivateKernelLimitKey[] = []): Promise<"kernel_held" | undefined> => {
@@ -1949,7 +2094,7 @@ export async function startRunnerDaemon(options: {
     // Stores first, then the services over them, then the workers (the exit and execution workers run the new agent's first pass at
     // once, reading the stores above), then the Hub bridges.
     const extended: ReadonlyArray<{ addAgent(agentId: string): void } | undefined> = [decisionOutbox, solanaRpcSettings, balchemyRpc,
-      tradingKeystore, ownerPinStore, authoritySealStore, guardrailsStore, tradingBindings, spendLedger, positionLedger, submissionJournal, executionIntents, dcaStore, spendCapProposalStore, ownerApprovalStore, launchpadStore,
+      tradingKeystore, ownerPinStore, authoritySealStore, guardrailsStore, tradingBindings, spendLedger, positionLedger, submissionJournal, executionIntents, dcaStore, adhocStore, spendCapProposalStore, ownerApprovalStore, launchpadStore,
       kernelDayLossStore,
       privateRules, privateBrain, privateIntents, submissionService, armingService, positionRecovery, executionWorker, exitWorker, positionReviewer,
       autoBind, ceilingWorker, runtimeBridge, controlBridge, signalsBridge, decisionReports];
@@ -2139,11 +2284,23 @@ export async function startRunnerDaemon(options: {
           const proof = request.action === "limits_set" || request.action === "entries_resume" ? request.passphrase : undefined;
           // Stage K (D-20261202-02): the kernel limits are compared as the save would store them (an omitted key keeps the stored value, a
           // clear removes it), the same merge the ledger writes under its revision CAS.
+          // Review K-2b-R1: a kernel limit the frame names (set or cleared) is also compared with its sealed value, so a value looser than the
+          // seal needs the proof for itself even where a ledger changed outside Balchemy already holds it (the re-seal then follows that proof).
+          // The seal is read only for a frame that names one and only while a seal record exists; `sealedCaps` is present exactly while the
+          // caps are looser than the seal (in every other state the ledger is not looser than the seal, or no looser re-seal can follow).
+          // Review A A2-R1-live (accepted, fail closed): this read also runs with the switch off, for a `none` clear D-20261202-04 lets
+          // through. Only a throw (the seal or the model vault unreadable) counts as raising and asks for the proof; a seal status without
+          // sealedCaps (invalid, held, sealed_locked) reads as not raising. It never writes, loosens or re-seals without a proof.
           const caps = request.action === "limits_set" ? request : undefined;
           gated({ channel: "private_arming", action: request.action, agentId: request.agentId, passphrase: proof,
-            ...(caps ? { raises: () => {
+            ...(caps ? { raises: async () => {
               const stored = ledger().status(request.agentId, Date.now()).limits;
-              return capsRaise(stored, { perTrade: caps.perTrade, daily: caps.daily, ...privateSpendKernelNext(stored, caps) });
+              const next = { perTrade: caps.perTrade, daily: caps.daily, ...privateSpendKernelNext(stored, caps) };
+              if (capsRaise(stored, next)) return true;
+              const named = PRIVATE_KERNEL_LIMIT_KEYS.filter((key) => caps[key] !== undefined);
+              if (!named.length || !seals().exists(request.agentId)) return false;
+              const sealedCaps = seals().status(request.agentId, await authorityCurrent(request.agentId)).sealedCaps;
+              return sealedCaps !== undefined && named.some((key) => kernelCapRaise(sealedCaps[key], next[key]));
             } } : {}) },
           (code) => reply(privateArmingFailure(request, code)), (gate) => {
             const active = proof === undefined ? request : parsePrivateArmingRequest(withoutProof(request, "passphrase"));
@@ -2532,10 +2689,27 @@ export async function startRunnerDaemon(options: {
           if (request.localProfileId !== options.ownerId) { reply(privateBrainFailure(request, "profile_conflict")); return; }
           if (request.instanceId !== instanceId) { reply(privateBrainFailure(request, "instance_conflict")); return; }
           if (!store.agentIds()?.includes(request.agentId)) { reply(privateBrainFailure(request, "unknown_agent")); return; }
+          // Review AA-8: with chat plans or one-off buys off (production), plan_approve is refused here, before the socket gate reads the
+          // wallet or runs any passphrase proof (the switches as the service reads them; the brain is not opened for it).
+          // L8: or chat exits on (with AI sells, never on the exits-off build).
+          if (request.action === "plan_approve" && !((options.chatPlans === true || PRIVATE_CHAT_PLANS_ENABLED)
+            && ((options.adhocBuys === true || PRIVATE_ADHOC_BUYS_ENABLED)
+              || ((options.chatExits === true || PRIVATE_CHAT_EXITS_ENABLED) && reviewsOn && exitsAvailable)))) {
+            reply(privateBrainFailure(request, "invalid_request")); return;
+          }
+          // Review I8 (D-20261203-17): with chat exits off (production), a withdrawal or the list is refused here too, before the socket gate
+          // reads the wallet or runs any passphrase proof, and the brain is not opened for it (no build with the switch off writes an exit).
+          if ((request.action === "chat_exit_withdraw" || request.action === "chat_exit_list") && !(options.chatExits === true || PRIVATE_CHAT_EXITS_ENABLED)) {
+            reply(privateBrainFailure(request, "invalid_request")); return;
+          }
           // A2a gate: configure, save and reselect change the model (raising); their proof is `walletPassphrase` (the trading wallet's).
           // `passphrase` stays the model vault's own and is never stripped; model_unlock proves the vault passphrase itself.
+          // plan_approve (gate (0), D-20261202-16) is raising one-shot: its proof is `walletPassphrase` too, and the service records the yes
+          // only with this gate's `proven` outcome.
+          // Review R3-9: chat_exit_withdraw (one exit, or `all`: the recover) is raising one-shot too, and the service writes only with this
+          // gate's `proven` outcome. Review I8: it is behind the chat exits switch (above). chat_exit_list is read-only and carries no proof.
           const proof = request.action === "model_configure" || request.action === "model_save" || request.action === "model_reselect"
-            ? request.walletPassphrase : undefined;
+            || request.action === "plan_approve" || request.action === "chat_exit_withdraw" ? request.walletPassphrase : undefined;
           gated({ channel: "private_brain", action: request.action, agentId: request.agentId, passphrase: proof },
           (code) => reply(privateBrainFailure(request, code)), (gate) => {
             const active = proof === undefined ? request : parsePrivateBrainRequest(withoutProof(request, "walletPassphrase"));
@@ -2564,6 +2738,16 @@ export async function startRunnerDaemon(options: {
                 // L5: chat plans (refused by the service while PRIVATE_CHAT_PLANS_ENABLED is off); the read-only work runs in the service.
                 void activeBrain.handlePlan(active).then(reply,
                   () => reply(privateBrainFailure(active, "state_unavailable")));
+              } else if (active.action === "plan_approve") {
+                // Gate (0): the service records the owner's yes only with this owner-socket gate's verified proof. L7: the execution drain then
+                // runs at once, so a recorded yes of a one-off buy row is taken while it counts (the worker takes only a proven grant).
+                void activeBrain.handlePlan(active, { proven: gate.proven }).then((response) => {
+                  reply(response);
+                  try { if (!closing) execution().poke(active.agentId); } catch { /* The next drain takes it while the yes still counts. */ }
+                }, () => reply(privateBrainFailure(active, "state_unavailable")));
+              } else if (active.action === "chat_exit_withdraw" || active.action === "chat_exit_list") {
+                // Review I1: a withdrawal drops the AI sell proposals citing it (the service calls the exit worker through its bindings).
+                reply(activeBrain.handleChatExit(active, { proven: gate.proven }));
               } else settle(activeBrain.handle(active));
             } catch { reply(privateBrainFailure(active, "state_unavailable")); }
           });
@@ -2776,6 +2960,7 @@ export async function startRunnerDaemon(options: {
       await submissionService?.close();
       executionIntents?.close();
       dcaStore?.close();
+      adhocStore?.close();
       kernelDayLossStore?.close();
       positionLedger?.close();
       submissionJournal?.close();

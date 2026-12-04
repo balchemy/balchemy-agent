@@ -327,6 +327,11 @@ export async function formatRunnerStatus(action: string, data: JsonValue, option
         const line = formatPrivateDcaStatus(execution.dca as unknown as Parameters<typeof formatPrivateDcaStatus>[0]);
         if (line) lines.push(`    ${line}.`);
       }
+      if (execution.adhoc !== undefined) {
+        const { formatPrivateAdhocStatus } = await import("./private-adhoc-worker.js");
+        const line = formatPrivateAdhocStatus(execution.adhoc as unknown as Parameters<typeof formatPrivateAdhocStatus>[0]);
+        if (line) lines.push(`    ${line}`);
+      }
     }
     const observation = record(agent.brainObservation);
     if (observation) {

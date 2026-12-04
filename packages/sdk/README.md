@@ -1,6 +1,6 @@
 # @balchemyai/agent-sdk
 
-To run an agent, install the `balchemy` CLI (`npm install -g balchemy@0.10.0`, then `balchemy`); this package is for developers building their own tooling on the runner protocol.
+To run an agent, install the `balchemy` CLI (`npm install -g balchemy@0.11.0`, then `balchemy`); this package is for developers building their own tooling on the runner protocol.
 
 TypeScript SDK for the Balchemy local runner. It holds the signed runner
 protocol clients (pairing, control, runtime, research, assessment, execution,

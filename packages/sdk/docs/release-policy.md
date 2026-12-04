@@ -19,8 +19,8 @@
 4. Backward compatibility review complete for public exports.
 5. Package build output resolves every exported path and CLI bin.
 6. `npm pack --dry-run --json` or equivalent package preview passes.
-7. Clean install/import smoke passes in an approved container, VPS, or CI
-   context.
+7. Clean install/import smoke passes in an approved isolated container or on
+   the approved build host.
 
 Publishing is not complete until the npm publish goal succeeds and the registry
 serves the intended versions. Release-prep commits must not claim publish

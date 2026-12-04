@@ -102,10 +102,18 @@ export const PRIVATE_SIGNAL_HOLD_REASONS = [
   // (review_budget_reserved). Each holds before any model call. Read by every build from the reader release on, whatever its switches
   // (D-20261202-06); an older reader refuses a stored job with one of them.
   "review_capacity", "reviews_unavailable", "review_budget_reserved",
+  // R3 recheck N2: the standing chat exits cannot be checked: the trading wallet cannot verify them (chat_exits_locked), or a stored record,
+  // withdrawal or the seal does not verify (chat_exits_unverified, until the owner's recover). Each holds before any model call. Read by every
+  // build from this reader release on, whatever its switches (D-20261202-06); an older reader refuses a stored job with one of them.
+  "chat_exits_locked", "chat_exits_unverified",
+  // D-20261203-16 (review B1 of L7): a head that asks for the owner's approval before a trade holds its signals before any model call, if the
+  // flip release lets such a head arm for one-off buys (D-20261203-15 option B). Nothing writes it in this build (arming still refuses an
+  // approval head); it is read here, whatever the switches, so a rollback from that release does not fail the brain store closed.
+  "approval_before_trade",
 ] as const satisfies readonly (PrivateOuterHoldReason | "model_locked" | "source_stale" | "lease_unavailable" | "admission_unavailable"
   | "daily_call_limit" | "token_cooldown" | "legacy_usage_unknown" | "clock_rollback" | "call_allowance_unavailable" | "sizing_policy_changed"
   | "model_budget_exhausted" | "spend_limits_changed" | "launchpad_unavailable" | "daily_loss_stop"
-  | "review_capacity" | "reviews_unavailable" | "review_budget_reserved")[];
+  | "review_capacity" | "reviews_unavailable" | "review_budget_reserved" | "chat_exits_locked" | "chat_exits_unverified" | "approval_before_trade")[];
 export type PrivateSignalHoldReason = typeof PRIVATE_SIGNAL_HOLD_REASONS[number];
 export type PrivateSignalFailure = "provider_unavailable" | "research_unavailable" | "invalid_result";
 export type PrivateSignalJobState = "received" | "running" | "completed" | "held" | "failed" | "cancelled" | "interrupted";

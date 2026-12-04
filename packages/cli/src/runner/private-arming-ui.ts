@@ -365,7 +365,10 @@ export function formatPrivateSpendLimitsResult(result: PrivateSpendLimitsResult)
   if (result.kind === "outcome_unknown") return [`Spend limits update outcome unknown for ${result.agentId}. Nothing was retried.`,
     `Read the current limits: balchemy runner wallet ${result.agentId} limits`, PRIVATE_CHANGE_UNSAVED_TEXT, ""].join("\n");
   return [`Spend limits for ${result.limits.agentId}${result.kind === "updated" ? " saved." : ""}`, ...limitLines(result.limits),
-    ...(result.kind === "updated" ? privateChangeEntriesLines(result.entries, result.limits.agentId) : []),
+    // Review K-2b-R2: with the seal held, new buys stay refused until the owner seals again, so "are on again" would contradict the held
+    // text below (the runtime's entries are on, the buy builds refuse authority_unsealed): the held text alone is the owner's outcome.
+    ...(result.kind === "updated" && !(result.kernelSealHeld && result.entries?.state === "resumed")
+      ? privateChangeEntriesLines(result.entries, result.limits.agentId) : []),
     ...(result.kind === "updated" && result.kernelSealHeld ? [PRIVATE_KERNEL_SEAL_HELD_TEXT.replace(/<agent>/g, result.limits.agentId)] : []),
     "Limits never arm the agent or grant trading by themselves.", ""].join("\n");
 }
