@@ -115,6 +115,12 @@ export interface PrivateExecutionGatePlan {
 export interface PrivateExecutionLiveFacts {
   /** Current confirmed Solana rules head; shadowMode from its execution policy (null when not executable). */
   ruleRevisionId: string | null; rulesShadowMode: boolean | null;
+  /** 0.13.0 security review finding 2: whether that head trades without asking the owner, by the predicate arming uses (no approval
+   * requirement in its execution policy and isBehaviorRuleApprovalAutomatic under the daemon's live execution options); null when the rules
+   * cannot be read. Memory only, read with the head in the same rules read. `entry_build` refuses `owner_approval_required` unless it is true
+   * or the plan carries the owner's own yes on that one buy (`ownerApprovedBuy`), so an approval head armed under option B (D-20261204-03)
+   * never builds a signal or DCA buy even when its rules fields read all off. */
+  approvalAutomatic: boolean | null;
   /** Class of the RPC the agent executes on, null when none: the owner's own endpoint, a public shadow-only one, or (owner decision
    * of 17 Nov 2026) the two Balchemy-provided sources. */
   rpcClass: "owner_configured" | "public_shadow_only" | "balchemy_provided" | null;
@@ -129,12 +135,14 @@ export interface PrivateExecutionLiveFacts {
  * unreadable: the owner close-out proof (private-submission.ts), the F2/stall releases, the proof that a buy did not land (`#buyReadable`),
  * and the exit worker's balance settlement and position opening (private-exit-worker.ts). None of them signs or relays. */
 export function privateExecutionLiveFacts(assertAvailable: () => void,
-  readRules: () => Pick<PrivateExecutionLiveFacts, "ruleRevisionId" | "rulesShadowMode">,
+  readRules: () => Pick<PrivateExecutionLiveFacts, "ruleRevisionId" | "rulesShadowMode" | "approvalAutomatic">,
   readRpcClass: () => PrivateExecutionLiveFacts["rpcClass"]): PrivateExecutionLiveFacts {
   assertAvailable();
-  let rules: Pick<PrivateExecutionLiveFacts, "ruleRevisionId" | "rulesShadowMode">;
-  try { const read = readRules(); rules = { ruleRevisionId: read.ruleRevisionId, rulesShadowMode: read.rulesShadowMode }; }
-  catch { rules = { ruleRevisionId: null, rulesShadowMode: null }; }
+  let rules: Pick<PrivateExecutionLiveFacts, "ruleRevisionId" | "rulesShadowMode" | "approvalAutomatic">;
+  try {
+    const read = readRules();
+    rules = { ruleRevisionId: read.ruleRevisionId, rulesShadowMode: read.rulesShadowMode, approvalAutomatic: read.approvalAutomatic };
+  } catch { rules = { ruleRevisionId: null, rulesShadowMode: null, approvalAutomatic: null }; }
   return { ...rules, rpcClass: readRpcClass() };
 }
 export type PrivateExecutionGateInput =
@@ -186,5 +194,10 @@ export function privateExecutionGate(state: RunnerAgentState | undefined, input:
   const stopLossBps = plan.exit.stopLossBps;
   if (stopLossBps === null || !Number.isSafeInteger(stopLossBps) || stopLossBps <= 0) return "stop_loss_missing";
   if (privateApprovalRequired(plan.risks) && plan.ownerApprovedBuy !== true) return "owner_approval_required";
-  return liveFacts(input.facts, plan.ruleRevisionId);
+  const live = liveFacts(input.facts, plan.ruleRevisionId);
+  if (live !== null) return live;
+  // Security review finding 2: the live head (the plan's own revision, checked just above) must also trade without asking by the compiled
+  // predicate arming uses; only the owner's own yes on a one-off buy stands for it. `entry_sign` signs only a build that passed here.
+  if (input.facts!.approvalAutomatic !== true && plan.ownerApprovedBuy !== true) return "owner_approval_required";
+  return null;
 }

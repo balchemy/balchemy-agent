@@ -316,8 +316,9 @@ export const PRIVATE_TRIPWIRE_ABSENCE_TEXT = Object.freeze({
   sell: (stopLossPct: string): string => `No AI sell rule found: only your stop-loss ${stopLossPct}% and take-profit numbers sell.`,
   needsData: "No condition the program cannot see.",
   /** Said beside the absence lines: a missed reading becomes the larger default, so these lines are the owner's check. */
-  check: "A size the AI missed becomes your per-buy amount, and a sell it missed becomes no AI sell: check these lines against your text. "
-    + "The AI decides when a condition holds; the program only applies the size you confirmed.",
+  // UX recheck M4 (glossary 8): "your buy size", not "per-buy amount".
+  check: "A size the AI missed becomes your buy size, and a sell it missed becomes no AI sell: check these lines against your text. "
+    + "Your AI model judges when a condition holds, inside the hard limits the program enforces; the program only applies the size you confirmed.",
 });
 /** Review R1 I2 (second round) and R-a: the tripwire's line for a number of a sentence with a size reading that no size reading proved with
  * its own digits (a size read from words proves none). The number may be the owner's own size, so the line never calls it "besides" the size. */

@@ -130,7 +130,9 @@ const TABLE: SocketProofTable = {
   private_positions: { list: READ, verify: READ, unmanage_check: READ, resolve: ONE_SHOT, unmanage: ONE_SHOT },
   private_exit_rebind: { preview: READ, apply: ONE_SHOT },
   // No order exists between two endpoints: every set is raising.
-  private_solana_rpc: { status: READ, set: { kind: "raising", authority: ["rpc"] } },
+  // 0.13.0 E5 I1: remove deletes the endpoint file an older version stored (gateway mode only). It changes the sealed `rpc` value (which then
+  // reads looser until the owner re-seals), so it is raising one-shot: never exempt without a wallet, only the trading-wallet passphrase.
+  private_solana_rpc: { status: READ, set: { kind: "raising", authority: ["rpc"] }, remove: ONE_SHOT },
   private_sizing: { status: READ, update: { kind: "compare", authority: ["sizing"] } },
   private_model_budget: { status: READ, update: { kind: "compare", authority: ["budget"] }, price: { kind: "compare", authority: ["modelPrice"] } },
   private_autonomy: { status: READ, update: { kind: "compare", authority: ["autonomy"] } },
@@ -141,7 +143,7 @@ const TABLE: SocketProofTable = {
   private_rules: { head: READ, proposal_read: READ, revision_read: READ, receipt: READ, history: READ, propose: NEUTRAL, rollback: NEUTRAL,
     approval: NEUTRAL, confirm: { kind: "compare", authority: ["rules"] } },
   // chat_create: the brain's only writes are proposals (daemon.ts:761-764); model_unlock proves the vault passphrase itself.
-  private_brain: { model_status: READ, chat_read: READ, chat_create: NEUTRAL, chat_cancel: NEUTRAL, model_lock: TIGHTENING,
+  private_brain: { model_status: READ, engine_status: READ, chat_read: READ, chat_create: NEUTRAL, chat_cancel: NEUTRAL, model_lock: TIGHTENING,
     model_unlock: SELF_PROVING, model_configure: { kind: "raising", authority: ["model"] }, model_save: { kind: "raising", authority: ["model"] },
     model_reselect: { kind: "raising", authority: ["model"] },
     // L3: setup_interpret reads the owner's own text with the model and stores nothing (the owner confirms on the setup card).
@@ -158,7 +160,9 @@ const TABLE: SocketProofTable = {
     // authority, but it is written with the wallet key's tag, so only the trading-wallet passphrase over the owner's local socket proves it.
     chat_exit_withdraw: ONE_SHOT,
     // Review I3: the owner's list of standing chat exits (read only; it changes nothing).
-    chat_exit_list: READ },
+    chat_exit_list: READ,
+    // 0.13.0 B3: the per-row outcome of a plan's approved one-off buys (read only; it changes nothing).
+    adhoc_outcomes: READ },
   private_owner_pin: { status: READ, seal: { kind: "raising", authority: "seal" } },
   // A2 guardrails (plan A2 section 2.7). request: neutral when every requested limit is equal to or tighter than the SEALED signed one,
   // raising when any is looser or nothing signed is sealed yet (the first request). poll: the owner's wallet signature is the proof (the

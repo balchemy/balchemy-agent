@@ -7,9 +7,14 @@
  * sanitised, so no sanitised text can carry a mark; only code that writes one on purpose does. The marks only ever reach the cockpit's
  * card host (card-host.ts reads them). A runner command writes them only when the cockpit passes `CARD_OWNER_TEXT` as its `ownerText`
  * option; on the plain terminal that option is absent and the command's text is unchanged. */
-export type OwnerTextRole = "type" | "warn" | "ok";
+/* 0.13.0 U5 (UX spec 1.9): the five roles plus `type`. `err`: failed or refused, nothing happened (failure colour, `× ` / ASCII `x `);
+ * `info`: an explanation or fact (default text, no mark); `choice`: an option number or label, the next-step chip (control colour, no mark,
+ * its number is the mark). The card draws the marks of `warn` (`! `), `ok` (`✓ ` / `ok `) and `err` before the line with colour on or off,
+ * so no meaning is carried by colour alone (A-18); a writer never adds its own mark. */
+export type OwnerTextRole = "type" | "warn" | "ok" | "err" | "info" | "choice";
+const OWNER_TEXT_ROLES: readonly OwnerTextRole[] = Object.freeze(["type", "warn", "ok", "err", "info", "choice"]);
 export const OWNER_TEXT_MARKS: Readonly<Record<OwnerTextRole, string>> = Object.freeze({
-  type: "\u0001type\u0001", warn: "\u0001warn\u0001", ok: "\u0001ok\u0001",
+  type: "\u0001type\u0001", warn: "\u0001warn\u0001", ok: "\u0001ok\u0001", err: "\u0001err\u0001", info: "\u0001info\u0001", choice: "\u0001choice\u0001",
 });
 /** How a command marks its lines for the cockpit card. */
 export interface OwnerTextStyle { line(role: OwnerTextRole, text: string): string }
@@ -27,7 +32,7 @@ export function ownerTextQr(rows: readonly string[]): string {
 }
 /** The role a raw (unsanitised) line starts with, and the line without it. */
 export function readOwnerTextMark(line: string): { role?: OwnerTextRole; text: string } {
-  for (const role of ["type", "warn", "ok"] as const) {
+  for (const role of OWNER_TEXT_ROLES) {
     if (line.startsWith(OWNER_TEXT_MARKS[role])) return { role, text: line.slice(OWNER_TEXT_MARKS[role].length) };
   }
   return { text: line };

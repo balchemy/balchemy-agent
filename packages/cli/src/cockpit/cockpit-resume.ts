@@ -61,7 +61,7 @@ const RESUME_TEXT: Readonly<Partial<Record<PrivateArmingChannelError, string>>> 
   passphrase_rejected: "Wrong trading wallet passphrase.",
   wallet_locked: "The trading wallet is locked and was not unlocked here. Unlock it, then /resume again.",
   // D-20261129-29 (review A F-1, N1): the agent is armed for selling only; never "signed" (the mode may come from an unreadable or unsealed record).
-  judgment_guardrails_unsupported: "This agent uses AI mode and runs under safety limits (guardrails), and the two cannot be combined yet, so its new "
+  judgment_guardrails_unsupported: "This agent uses AI mode and runs under Hub limits (guardrails), and the two cannot be combined yet, so its new "
     + "buys cannot be turned on again; it stays armed for selling only (exits). To buy again, change the strategy with /strategy to a rules-only "
     + "one, or remove the guardrails.",
 });
@@ -85,8 +85,8 @@ async function resumeCard(deps: CockpitResumeDeps, io: CockpitResumeDeps["io"]):
   if (!state) { await io.write("The agent's state could not be read. Nothing was changed.\n"); return; }
   if (state.mode === "live_armed") {
     if (state.entries !== "paused") { await io.write(`${agentId} is armed and buying normally. Nothing to resume.\n`); return; }
-    await io.write(`Resume new buys of ${agentId}: it stays armed, and new buys start again within your rules, spend limits and buy size. `
-      + "Nothing else changes: no new arming, the same caps, rules and exits; stop-loss and take-profit exits keep running either way. "
+    await io.write(`Resume new buys of ${agentId}: it stays armed, and new buys start again within your rules, limits and buy size. `
+      + "Nothing else changes: no new arming, the same limits, rules and exits; stop-loss and take-profit exits keep running either way. "
       + "The runner refuses if it paused new buys itself (a settings change not saved yet, an unresolved trade) or if anything changed since this card.\n"
       + `Type exactly ${phrase} to resume new buys; any other answer changes nothing.\n${ownerTextLine("type", phrase)}\n`);
     const answer = await io.ask("> ");
@@ -101,7 +101,7 @@ async function resumeCard(deps: CockpitResumeDeps, io: CockpitResumeDeps["io"]):
     return;
   }
   if (state.lifecycle !== "stopped" && state.mode !== "paused") { await io.write(`${agentId} is not paused or stopped (${cockpitModeText(state)}). Nothing to resume.\n`); return; }
-  await io.write(`Resume ${agentId}: it returns to NOT ARMED: it researches signals but cannot trade. Arming stays separate (/arm).\n`
+  await io.write(`Resume ${agentId}: it returns to NOT ARMED: it checks new tokens from your sources but cannot trade. Arming stays separate (/arm).\n`
     + `Type exactly ${phrase} to resume; any other answer changes nothing.\n${ownerTextLine("type", phrase)}\n`);
   const answer = await io.ask("> ");
   if (answer?.trim() !== phrase) { await io.write("Not confirmed. Nothing was changed.\n"); return; }

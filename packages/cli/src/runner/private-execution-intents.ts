@@ -360,6 +360,9 @@ export interface PrivateExecutionAdhocStep {
   step(agentId: string, gates: PrivateExecutionSharedGates, signal: AbortSignal): Promise<void>;
   /** True while the agent has an approved buy taken or waiting, or a record running or held: the drain polls again after `pollMs`. */
   wanted(agentId: string): boolean;
+  /** 0.13.0 B1 (D-20261205-04): true only while an owner's yes is taken or waiting to be taken (never for a running or held record): the drain
+   * then runs the one-off buy step before the queued signal intents. Absent or throwing: false (the step runs after them, as before). */
+  approvalWaiting?(agentId: string): boolean;
   readonly pollMs: number;
 }
 export interface PrivateExecutionWorkerOptions {
@@ -482,8 +485,15 @@ export class PrivateExecutionWorker {
   /** Called once a signal job completes. Idempotent; throws only when the store cannot record the admission. */
   enqueue(job: PrivateSignalJob): PrivateExecutionIntent | undefined {
     if (this.#closed || !this.#options.agentIds.includes(job.agentId)) return undefined;
-    const admission = privateExecutionAdmission(job);
+    let admission = privateExecutionAdmission(job);
     if (!admission) return undefined;
+    // Security review finding 2: a head that the live facts read as asking the owner (an approval head armed under option B, D-20261204-03)
+    // admits no signal buy; the entry gate refuses it again at every start. A facts read that fails here leaves that to the gate.
+    if (admission.state === "queued") {
+      let automatic: boolean | null | undefined;
+      try { automatic = this.#options.readFacts(job.agentId).approvalAutomatic; } catch { automatic = undefined; }
+      if (automatic === false) admission = { state: "not_executed", reason: "owner_approval_required" };
+    }
     const { intent } = this.#options.intents.admit(job.agentId, { jobId: job.jobId, state: admission.state, reason: admission.reason,
       observedAt: Date.parse(job.receipt.signal.observedAt), planDigest: job.result?.plan?.digest ?? null }, this.#now());
     if (intent.state === "queued") this.#kick(job.agentId);
@@ -549,11 +559,20 @@ export class PrivateExecutionWorker {
   async #drain(agentId: string): Promise<void> {
     // No intent starts before this agent's interrupted `running` intents are resolved (retried here when start failed).
     if (!this.#recover(agentId)) return;
+    // 0.13.0 B1 (D-20261205-04): the owner's yes on a one-off buy row (inside its 2-minute window) goes before the queued signal intents, so a
+    // signal intent never takes the shared 30 s start slot ahead of it. Stepped once per drain (the tail then skips it).
+    const adhoc = this.#options.adhoc;
+    let adhocStepped = false;
+    if (adhoc?.approvalWaiting) {
+      let waiting = false;
+      try { waiting = adhoc.approvalWaiting(agentId); } catch { waiting = false; }
+      if (waiting) { await adhoc.step(agentId, this.#gates(agentId), this.#abort.signal); adhocStepped = true; }
+    }
     for (;;) {
       if (this.#closed) return;
       let next: PrivateExecutionIntent | undefined;
       try { next = this.#options.intents.list(agentId).filter((item) => item.state === "queued").sort((a, b) => a.createdAt - b.createdAt)[0]; } catch { return; }
-      if (!next) { await this.#tail(agentId); return; }
+      if (!next) { await this.#tail(agentId, adhocStepped); return; }
       const step = await this.#process(agentId, next);
       if (step === "stop") return;
       if (step === "wait") {
@@ -566,10 +585,10 @@ export class PrivateExecutionWorker {
 
   /** After the signal queue: L7 at most one one-off buy, then K1b at most one add, each through the shared gates; then the next poll is
    * scheduled (an earlier wait timer is kept): the DCA poll, or the one-off buy poll while a buy is wanted, whichever comes first. */
-  async #tail(agentId: string): Promise<void> {
+  async #tail(agentId: string, adhocStepped = false): Promise<void> {
     const { adhoc, dca } = this.#options;
     if (this.#closed) return;
-    if (adhoc) await adhoc.step(agentId, this.#gates(agentId), this.#abort.signal);
+    if (adhoc && !adhocStepped) await adhoc.step(agentId, this.#gates(agentId), this.#abort.signal);
     if (this.#closed) return;
     if (dca) await dca.step(agentId, this.#gates(agentId), this.#abort.signal);
     if (this.#closed || this.#timers.has(agentId)) return;

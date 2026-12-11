@@ -7,7 +7,9 @@
  * - no other change of the same agent is still being saved, and
  * - every entry prerequisite still holds on the NEW facts (`check`: the confirmed rules are executable with a stop-loss, not shadow
  *   mode and without a per-trade approval requirement, and the stored owner wallet approval still covers the caps; the same checks
- *   arming runs, private-arming.ts `entriesResumeRefusal`).
+ *   arming runs, private-arming.ts `entriesResumeRefusal`). D-20261204-03 (option B): with chat plans and one-off buys on, an AI-mode head
+ *   that requires the owner's approval resumes too (it trades only owner-approved one-off buys); `owner_approval_required` stays on the
+ *   closed list below for every other approval head and for an older daemon's replies.
  * A failed or unknown save keeps entries paused; the marker stays, so the next successful change resumes them.
  *
  * The marker (agentId -> hold version) lives in daemon memory only: every restart lands live_unarmed (state.ts), so no stale

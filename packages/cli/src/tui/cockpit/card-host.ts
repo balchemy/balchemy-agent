@@ -1,16 +1,23 @@
 /** A1 one screen: the in-screen card host. Every setup step and every card runs the owner's existing command through the injected
  * `write`/`createPrompt`/`guardSignals` seam; this host is that seam's screen side, so nothing leaves the alternate screen for readline.
  * - One card at a time (a step card may host its command's card: the newest is shown; closing it shows the step again).
- * - While a card is open it owns the input: chat and slash commands are not read. Esc (or Ctrl+C) answers the pending prompt with
- *   null, exactly what the commands already treat as "cancelled, nothing changed", and stops any wait of the card (its abort signal and
- *   the commands' signal cleanups).
+ * - While a card is open it owns the input: chat and slash commands are not read. Esc answers a command's pending prompt with null,
+ *   exactly what the commands already treat as "cancelled, nothing changed", and stops any wait of the card (its abort signal and the
+ *   commands' signal cleanups). 0.13.0 U1: a setup question asked with `io.question` is not cancelled by Esc: Esc answers it "back" (the
+ *   previous question) and Ctrl+E answers it "pause" (the chat takes the input), each with what was typed, so the caller keeps its draft.
+ *   Ctrl+C and Ctrl+Q are not card keys: the screen asks before leaving (the leave confirmation), so `key` reports them as not handled.
+ * - 0.13.0 U2: `?` on the empty input of a visible setup question shows or hides the details block ("More about this step"), as Tab does.
+ * - Keys typed while the card works (no prompt) are kept (at most 256 bytes) and placed only on the next `io.question` that asks a plain
+ *   value with no default and no prefill; Enter is never kept, and any other prompt drops them. Broad review 2: none are kept while a secret
+ *   card is on top, from a hidden answer until the next prompt is asked, or for EARLY_SECRET_QUIET_MS after a hidden answer (a passphrase
+ *   typed again while the card works never lands in a visible field), and a hidden answer drops any kept keys.
  * - Answers are returned verbatim (no trim, no case change); `confirm` compares the exact phrase, so every typed phrase is unchanged.
  * - Card text is code-built and sanitized (ANSI, control and bidi characters removed). It never enters the conversation, the model,
  *   memory or export: only the explicit result (or, for a non-secret card, its last line) becomes one `Balchemy` row when it closes.
  * - Secret cards (a wallet key, a passphrase, an API key) are modal: only their own command or Esc closes them, a feed update or a
  *   model reply never does; hidden fields echo `•`; the keystore's clear-screen request drops the body; everything is discarded on close.
  * No React here: the screens subscribe to `snapshot()`. */
-import type { CockpitIo } from "../../cockpit/cockpit-flow.js";
+import type { CockpitIo, StepQuestion, StepReply } from "../../cockpit/cockpit-flow.js";
 import { CLEAR_SCREEN } from "../../runner/private-trading-keystore-ui.js";
 import { typedConfirmation, type ConfirmOptions } from "../../runner/private-rule-commands.js";
 import type { CockpitCardMeta } from "../../cockpit/cockpit-cards.js";
@@ -19,7 +26,17 @@ import { OWNER_TEXT_QR, readOwnerTextMark, type OwnerTextRole } from "../../runn
 export interface CardKey {
   return?: boolean; escape?: boolean; backspace?: boolean; delete?: boolean; ctrl?: boolean; meta?: boolean;
   pageUp?: boolean; pageDown?: boolean; upArrow?: boolean; downArrow?: boolean; tab?: boolean;
+  leftArrow?: boolean; rightArrow?: boolean; home?: boolean; end?: boolean;
 }
+export type { StepReply, StepQuestion };
+/** U1: the notices of the card keys. */
+export const CARD_SECRET_MODAL = "This card takes a secret, so the chat is closed while it is open. Finish it or press Esc.";
+export const CARD_NOT_PAUSABLE = "This card cannot wait while you chat. Finish it, or press Esc to go back to the chat.";
+export const CARD_TYPED_EARLY = "Typed while waiting. Check it, then press Enter.";
+/** U1: at most this many bytes typed while a card works are kept for its next plain question. */
+const EARLY_BYTES = 256;
+/** Broad review 2: after a hidden answer, keys typed while the card works are not kept for this long (and not until the next prompt). */
+export const EARLY_SECRET_QUIET_MS = 3000;
 /** Cockpit UX T3: a written line that starts with this mark is a technical line (an id, a revision, a digest, a raw setting): it stays in
  * the card's `details` block, hidden until Tab shows it (Tab, so no letter lands in a text field). A C0 control character: card text loses
  * every control character, so no sanitised text can carry the mark; only code that writes it on purpose does. */
@@ -35,6 +52,10 @@ export interface CardInputView {
   shown: string;
   /** A rule text read line by line (ends with :done). */
   multi: boolean;
+  /** U1: the cursor's place in `shown` (characters); absent: at the end. */
+  cursor?: number;
+  /** U1: a setup question (`io.question`): Esc goes back one question, Ctrl+E switches to the chat. */
+  step?: true;
 }
 export interface CardView {
   id: number; meta: CockpitCardMeta;
@@ -60,6 +81,8 @@ export interface CardView {
   /** Finding 29, review F1: the card's marked QR code is its last block and its step is still on (nothing was written or asked after it,
    * its wait runs, Enter was not pressed on its view): a renderer that cannot show the code whole draws the dedicated QR view. */
   qrOffer?: true;
+  /** U1: one line above the input (keys typed early, Ctrl+E on a card that cannot pause); cleared by the next key or question. */
+  notice?: string;
 }
 /** T9: single-letter keys a wait offers while nothing is asked (the pairing link's `o` and `c`); Enter never runs one. */
 export interface WaitKeys { readonly keys: Readonly<Record<string, () => void>>; readonly hint: string }
@@ -77,7 +100,7 @@ export interface CardScope {
   /** Closes the card. `result`: the Balchemy row that records it (default: the last line of a non-secret card). */
   close(result?: string): void;
 }
-/** One prompt object that satisfies every command's prompt type (WalletPrompt, RulePrompt, SizingPrompt, BudgetPrompt, RpcPrompt). */
+/** One prompt object that satisfies every command's prompt type (WalletPrompt, RulePrompt, SizingPrompt, BudgetPrompt). */
 export interface CardPrompt {
   readonly closed: boolean;
   line(label: string): Promise<string | null>;
@@ -87,8 +110,9 @@ export interface CardPrompt {
   close(): void;
 }
 /** `card` and `edit` are replaced (not intersected): a call resolves to one signature, and the host always offers both. */
-export type CardIo = Omit<CockpitIo, "card" | "edit" | "agent" | "review"> & { card(meta: CockpitCardMeta): CardScope; edit(question: string, initial: string): Promise<string | null>;
-  agent(agentId: string): void; review(text: string, question: string): Promise<string | null> };
+export type CardIo = Omit<CockpitIo, "card" | "edit" | "agent" | "review" | "question" | "step"> & { card(meta: CockpitCardMeta): CardScope;
+  edit(question: string, initial: string): Promise<string | null>; agent(agentId: string): void; review(text: string, question: string): Promise<string | null>;
+  question(label: string, options?: StepQuestion): Promise<StepReply | null>; step(step: number): void };
 /** T7: what a renderer drew of a gated review: the largest first row it can show, and whether the last body row is on screen. */
 export interface CardViewport { maxStart: number; minStart: number; endVisible: boolean
   /** Review F4: the body rows the drawn page shows (at least 1); PgDn/PgUp move by it, so a short terminal never skips a row. */
@@ -105,9 +129,14 @@ interface Frame {
   /** The keys a wait offers (T9), by wait. */
   waitKeys: Map<AbortController, WaitKeys>;
 }
+type StepSignal = { kind: "back" | "pause"; typed: string };
 interface Pending {
   frame: Frame; field: string; hidden: boolean; question?: string; multi: boolean; lines: string[];
-  value: string; owner?: object; resolve(value: string | null): void;
+  value: string; owner?: object; resolve(value: string | null | StepSignal): void;
+  /** U1: the cursor's place in `value` (characters). */
+  cursor: number;
+  /** U1: a setup question (`io.question`): Esc and Ctrl+E answer it with a signal instead of null. */
+  step?: true;
   /** T7: a review answer: typed keys are dropped until the review's last row was drawn. */
   gate?: { top: number; from: number; reached: boolean; maxStart?: number; minStart?: number; page?: number };
 }
@@ -168,23 +197,35 @@ export class CardHost {
   private seq = 0;
   private closedCount = 0;
   private lastEscaped = false;
+  /** U1: keys typed while the open card works (no prompt), for its next plain question. */
+  private early = "";
+  /** Broad review 2: a hidden answer was given and no prompt was asked since (no key is kept meanwhile), and when it was given. */
+  private afterSecret = false;
+  private secretAt = Number.NEGATIVE_INFINITY;
+  /** U1: the open card's one notice line. */
+  private noticeText: string | undefined;
   private readonly listeners = new Set<() => void>();
   private snap: CardHostSnapshot = { rows: [], closed: 0, escaped: false };
+  /** `now`: the clock of the quiet time after a hidden answer (a spec passes its own). */
+  constructor(private readonly now: () => number = Date.now) {}
 
   readonly io: CardIo = {
     write: async (text) => { this.write(text); },
     ask: (question) => this.ask(question, false, false),
     secret: (question) => this.ask(question, true, false),
     edit: (question, initial) => this.ask(question, false, false, undefined, initial),
-    review: (text, question) => {
-      // The review starts at the first line it writes (lines cut from the top of a long body move it up with them).
-      const start = this.top()?.body.length ?? 0;
-      this.cut = 0;
-      this.write(text);
-      const body = this.top()?.body ?? [];
-      let top = Math.max(0, start - this.cut);
-      while (top < body.length - 1 && body[top]!.text === "") top++;
-      return this.ask(question, false, false, undefined, "", top);
+    review: (text, question) => this.ask(question, false, false, undefined, "", this.reviewTop(text)),
+    step: (step) => {
+      const frame = this.top();
+      if (!frame || frame.meta.step === step) return;
+      frame.meta = { ...frame.meta, step }; this.publish();
+    },
+    question: async (label, options = {}) => {
+      const gated = options.review !== undefined ? this.reviewTop(options.review) : undefined;
+      const answer = await new Promise<string | null | StepSignal>((resolve) => {
+        this.askAny(label, options.hidden === true, false, undefined, options.initial ?? "", gated, true, resolve);
+      });
+      return answer === null ? null : typeof answer === "string" ? { kind: "answer", text: answer } : answer;
     },
     agent: (agentId) => { this.setAgent(agentId); },
     card: (meta) => this.open(meta),
@@ -220,13 +261,20 @@ export class CardHost {
     this.agent = agentId;
     this.publish();
   }
-  /** A process signal (SIGINT, SIGTERM, SIGHUP): every open card stops as with Esc, so the commands' cleanups run (a shown key is
-   * dropped and the keystore clears its screen) before the terminal is restored. */
+  /** A process signal (SIGINT, SIGTERM, SIGHUP) or the confirmed leave: every open card stops as with Esc on a command, so the commands'
+   * cleanups run (a shown key is dropped and the keystore clears its screen) before the terminal is restored. A setup question is closed
+   * too (null), never answered "back". */
   stopAll(): void {
     if (!this.frames.length) return;
     // Waits are aborted first, so the escape below always takes its full path (every card's cleanups run), never "stop one wait".
     for (const frame of this.frames) for (const wait of frame.waits.splice(0)) wait.abort();
-    this.escape();
+    this.escape(true);
+  }
+  /** U1: one notice line in the open card (nothing happens while no card is open). */
+  notify(text: string): void {
+    if (!this.frames.length) return;
+    this.noticeText = cardText(text);
+    this.publish();
   }
   /** T9: the countdown of the open card's wait (undefined clears it); nothing happens while no card is open. */
   progress(text: string | undefined): void {
@@ -353,10 +401,14 @@ export class CardHost {
     return true;
   }
 
-  /** One key from the screen. Returns false when no card is open (the chat handles it). */
+  /** One key from the screen. Returns false when no card is open (the chat handles it), and for Ctrl+C and Ctrl+Q (the screen's leave
+   * confirmation). */
   key(input: string, key: CardKey): boolean {
     if (!this.frames.length) return false;
-    if (key.escape || (key.ctrl && input === "c")) { this.escape(); return true; }
+    if (key.ctrl && (input === "c" || input === "q")) return false;
+    if (this.noticeText !== undefined) { this.noticeText = undefined; this.publish(); }
+    if (key.escape) { this.escape(); return true; }
+    if (key.ctrl && input === "e") { this.pauseKey(); return true; }
     // Finding 29, review F1: while the dedicated QR view is drawn it owns the keys. Enter there continues to the card (the wait goes on,
     // its balance in the title): it is always consumed and published, never an answer to a pending prompt (the hold under the wallet
     // card's code takes its own, later Enter). Every other key is dropped (nothing is typed into a field the view covers). The view stays
@@ -366,8 +418,11 @@ export class CardHost {
       if (key.return || /[\r\n]/.test(input)) { this.endQr(qr); qr.qrShown = false; this.publish(); }
       return true;
     }
-    // T3: Tab shows or hides the open card's details block (never typed into a field).
-    if (key.tab || input === "\t") {
+    // T3: Tab shows or hides the open card's details block (never typed into a field). 0.13.0 U2 (spec 1.4): so does `?` on the empty input
+    // of a visible setup question ("More about this step"); on a secret question `?` is a normal character (Tab is the key there).
+    const helpKey = input === "?" && this.pending?.step === true && !this.pending.hidden && this.pending.value === ""
+      && this.pending.frame === this.top() && this.top()!.body.some((line) => line.details);
+    if (key.tab || input === "\t" || helpKey) {
       if (this.top()?.body.some((line) => line.details)) { this.detailsShown = !this.detailsShown; this.publish(); }
       return true;
     }
@@ -384,14 +439,32 @@ export class CardHost {
     if (key.pageDown) { this.offset = Math.max(0, this.offset - 5); this.publish(); return true; }
     const pending = this.pending;
     // Ctrl+U clears the input (a prefilled example included).
-    if (pending && key.ctrl && input === "u") { pending.value = ""; this.publish(); return true; }
-    // T9: while nothing is asked, a wait's own letter key (o, c) runs its action; any other key is ignored, as before.
-    if (!pending && !key.ctrl && !key.meta && !key.return && input.length === 1 && !this.escaped) {
-      const action = this.waitKeys(this.top())?.keys[input];
+    if (pending && key.ctrl && input === "u") { pending.value = ""; pending.cursor = 0; this.publish(); return true; }
+    // T9: while nothing is asked, a wait's own letter key (o, c) runs its action. U1: any other printable key (and Backspace) is kept for
+    // the next plain question; Enter never is.
+    if (!pending && !key.ctrl && !key.meta && !key.return && !this.escaped) {
+      const action = input.length === 1 ? this.waitKeys(this.top())?.keys[input] : undefined;
       if (action) { try { action(); } catch { /* A key action never breaks the card. */ } return true; }
+      // Broad review 2: nothing is kept while a secret card is on top or right after a hidden answer (a wait's own key above still runs).
+      if (this.earlyQuiet()) return true;
+      if (key.backspace || key.delete) { this.early = Array.from(this.early).slice(0, -1).join(""); return true; }
+      const typed = input.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(BIDI, "");
+      if (typed && !/[\r\n]/.test(input) && !key.upArrow && !key.downArrow && !key.leftArrow && !key.rightArrow
+        && Buffer.byteLength(this.early + typed, "utf8") <= EARLY_BYTES) this.early += typed;
+      return true;
     }
     if (!pending || key.ctrl || key.meta || key.upArrow || key.downArrow) return true;
-    if (key.backspace || key.delete) { pending.value = Array.from(pending.value).slice(0, -1).join(""); this.publish(); return true; }
+    // U1: the input line's cursor (Left, Right, Home, End); typing and Backspace act at the cursor.
+    const chars = Array.from(pending.value);
+    const cursor = Math.min(Math.max(0, pending.cursor), chars.length);
+    if (key.leftArrow || key.rightArrow || key.home || key.end) {
+      pending.cursor = key.home ? 0 : key.end ? chars.length : key.leftArrow ? Math.max(0, cursor - 1) : Math.min(chars.length, cursor + 1);
+      this.publish(); return true;
+    }
+    if (key.backspace || key.delete) {
+      if (cursor > 0) { chars.splice(cursor - 1, 1); pending.value = chars.join(""); pending.cursor = cursor - 1; }
+      this.publish(); return true;
+    }
     // A paste can arrive as one chunk ending in Enter: the text before it is the answer; anything after it is dropped, never queued.
     const enter = key.return || /[\r\n]/.test(input);
     // A free-text field of a setup step (io.ask / io.edit: the directive, names, numbers) keeps every pasted line, joined by a space,
@@ -404,9 +477,36 @@ export class CardHost {
     // bidi marks and must reach the unlock and arm gates unchanged. Visible answers also lose bidi and invisible fillers.
     const controlFree = joined.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
     const text = pending.hidden ? controlFree : controlFree.replace(BIDI, "");
-    if (text && Buffer.byteLength(pending.value + text, "utf8") <= INPUT_BYTES) pending.value += text;
+    if (text && Buffer.byteLength(pending.value + text, "utf8") <= INPUT_BYTES) {
+      chars.splice(cursor, 0, ...Array.from(text)); pending.value = chars.join(""); pending.cursor = cursor + Array.from(text).length;
+    }
     if (enter) this.submit(pending); else this.publish();
     return true;
+  }
+  /** Broad review 2: typed keys are not kept now (a card that shows or takes a secret is open, a hidden answer was given and no question was
+   * asked since, or one was given within the quiet time). Security review e finding 2: any open card counts, also one that took a hidden
+   * answer without being declared secret. */
+  private earlyQuiet(): boolean {
+    return this.frames.some((frame) => frame.secret) || this.afterSecret || this.now() - this.secretAt < EARLY_SECRET_QUIET_MS;
+  }
+  /** U1, Ctrl+E: a setup question pauses (the chat takes the input; what was typed goes back with it). A secret question stays modal, and
+   * a command's prompt cannot wait while the owner chats: each says so in one line. */
+  private pauseKey(): void {
+    const pending = this.pending;
+    if (!pending || this.escaped || pending.frame !== this.top()) return;
+    if (pending.hidden) { this.notify(CARD_SECRET_MODAL); return; }
+    if (!pending.step) { this.notify(CARD_NOT_PAUSABLE); return; }
+    this.settle({ kind: "pause", typed: pending.value });
+  }
+  /** T7: writes a review and returns the body line it starts at (lines cut from the top of a long body move it up with them). */
+  private reviewTop(text: string): number {
+    const start = this.top()?.body.length ?? 0;
+    this.cut = 0;
+    this.write(text);
+    const body = this.top()?.body ?? [];
+    let top = Math.max(0, start - this.cut);
+    while (top < body.length - 1 && body[top]!.text === "") top++;
+    return top;
   }
 
   private top(): Frame | undefined { return this.frames[this.frames.length - 1]; }
@@ -420,7 +520,19 @@ export class CardHost {
   }
   /** `gated`: the body line a review starts at (T7); its answer is taken only once the review's last row was drawn. */
   private ask(label: string, hidden: boolean, multi: boolean, owner?: object, initial = "", gated?: number): Promise<string | null> {
-    if (this.escaped || this.pending) return Promise.resolve(null);
+    // Resolved in the same turn as the answer (no extra promise step), so a caller sees it as soon as before.
+    return new Promise((resolve) => { this.askAny(label, hidden, multi, owner, initial, gated, false, (answer) => { resolve(typeof answer === "string" ? answer : null); }); });
+  }
+  /** `step` (U1): a setup question; Esc and Ctrl+E answer it with a signal (`io.question`). `deliver` gets the answer (null at once when a
+   * prompt is already pending or Esc closed the card). */
+  private askAny(label: string, hidden: boolean, multi: boolean, owner: object | undefined, initial: string, gated: number | undefined,
+    step: boolean, deliver: (value: string | null | StepSignal) => void): void {
+    // U1: keys typed while the card worked go only to a plain question with no default and no prefill; any other prompt drops them.
+    // Broad review 2: never into a question asked right after a hidden answer.
+    const early = this.now() - this.secretAt < EARLY_SECRET_QUIET_MS ? "" : this.early;
+    this.early = "";
+    if (this.escaped || this.pending) { deliver(null); return; }
+    this.afterSecret = false;
     let frame = this.top();
     if (!frame) frame = this.push({ kind: "SETUP", title: "Balchemy", ...(hidden ? { secret: true } : {}) }, true);
     if (hidden) frame.secret = true;
@@ -428,14 +540,19 @@ export class CardHost {
     // Review F1: only a plain hold of the card itself (an io.ask with a short label: the wallet card's "done") keeps the QR step on; a
     // command's prompt, a hidden, multi-line or gated answer, or a question shown as a body line ends it.
     if (owner !== undefined || hidden || multi || gated !== undefined || question !== undefined) this.endQr(frame);
-    return new Promise((resolve) => {
+    {
+      const resolve = deliver;
       // A prefilled answer (an example to edit) is sanitised like typed text and kept within the input cap.
       const start = hidden || multi ? "" : cardText(initial).replace(/[\r\n]+/g, " ");
-      const value = Buffer.byteLength(start, "utf8") <= INPUT_BYTES ? start : "";
-      this.pending = { frame: frame!, field, hidden, multi, lines: [], value, resolve, ...(question ? { question } : {}), ...(owner ? { owner } : {}),
+      // Security review e finding 2: a card that took a hidden answer is never prefilled.
+      const plain = step && !hidden && !multi && !frame!.secret && gated === undefined && start === "" && !/Enter =|\[\d+-\d+|\[type /i.test(label);
+      const value = plain && early ? early : Buffer.byteLength(start, "utf8") <= INPUT_BYTES ? start : "";
+      this.noticeText = plain && early ? CARD_TYPED_EARLY : undefined;
+      this.pending = { frame: frame!, field, hidden, multi, lines: [], value, cursor: Array.from(value).length, resolve,
+        ...(question ? { question } : {}), ...(owner ? { owner } : {}), ...(step ? { step: true as const } : {}),
         ...(gated !== undefined ? { gate: { top: gated, from: 0, reached: false } } : {}) };
       this.offset = 0; this.publish();
-    });
+    }
   }
   private submit(pending: Pending): void {
     const value = pending.value;
@@ -452,16 +569,22 @@ export class CardHost {
     if (!pending.hidden) { pending.frame.body.push({ text: `${pending.field} › ${cardText(value)}`, pre: false, echo: true }); this.endQr(pending.frame); }
     this.settle(value);
   }
-  private settle(value: string | null): void {
+  private settle(value: string | null | StepSignal): void {
     const pending = this.pending;
     if (!pending) return;
     this.pending = undefined;
     pending.value = "";
+    // Broad review 2: a hidden answer (or its Esc) drops any kept keys and starts the quiet time.
+    if (pending.hidden) { this.early = ""; this.afterSecret = true; this.secretAt = this.now(); }
     pending.resolve(value);
     if (pending.frame.implicit) this.closeFrame(pending.frame, undefined);
     else this.publish();
   }
-  private escape(): void {
+  /** `all`: the leave confirmation or a process signal closes every card (never "back"). */
+  private escape(all = false): void {
+    // U1: Esc on a setup question goes back one question (what was typed goes with it; a hidden field's text is dropped).
+    const step = this.pending;
+    if (!all && step?.step && !this.escaped && step.frame === this.top()) { this.settle({ kind: "back", typed: step.hidden ? "" : step.value }); return; }
     // A running wait with nothing asked: Esc stops that wait only, and the card goes on (it says what stays undone).
     const waiting = this.pending ? undefined : this.top()?.waits.pop();
     if (waiting && !this.escaped) { waiting.abort(); this.publish(); return; }
@@ -505,8 +628,12 @@ export class CardHost {
       ...(pending?.gate ? { gate: { top: pending.gate.top, from: pending.gate.from, reached: pending.gate.reached } } : {}),
       ...(frame.body.some((line) => line.details) ? { details: this.detailsShown ? "shown" as const : "hidden" as const } : {}),
       ...(pending ? { input: { field: pending.field, hidden: pending.hidden, multi: pending.multi,
-        shown: pending.hidden ? "•".repeat(Array.from(pending.value).length) : pending.value } } : {}),
+        shown: pending.hidden ? "•".repeat(Array.from(pending.value).length) : pending.value,
+        ...(pending.cursor < Array.from(pending.value).length ? { cursor: pending.cursor } : {}), ...(pending.step ? { step: true as const } : {}) } } : {}),
+      ...(this.noticeText ? { notice: this.noticeText } : {}),
     } : undefined;
+    // Security review e finding 2: the hidden-answer hold ends only when the next question is asked (askAny), never when the cards close.
+    if (!frame) { this.noticeText = undefined; this.early = ""; }
     this.snap = { ...(card ? { card } : {}), rows: this.rows, closed: this.closedCount, escaped: this.lastEscaped };
     for (const listener of [...this.listeners]) listener();
   }

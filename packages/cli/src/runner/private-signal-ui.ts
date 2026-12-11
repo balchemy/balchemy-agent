@@ -186,14 +186,14 @@ const OUTCOMES: Record<PrivateExecutionIntentState, string> = { queued: "queued 
   expired: "expired before execution, not executed", held: "outcome unknown; the wallet stays held only while its spend is still reserved (runner wallet <agent> limits) or its trade is still open (runner trades)" };
 /** M3.2 S5: plain owner text for Balchemy's signed-cap refusals of a buy (`build:server:<code>`) and (M3.6) the runner's
  * Balchemy-sync refusals; null for every other reason.
- * The one-time wallet approval cannot be requested by this version yet (slice S6), so the text never offers it. */
+ * Conformance review 24: the arm card asks for the one-time wallet approval in the browser, so the text points there. */
 const OWNER_APPROVAL_TEXT: Readonly<Record<string, string>> = Object.freeze({
   owner_approval_missing: "Balchemy refused this buy: automatic buys need your one-time approval, signed with your paired wallet, "
-    + "for this agent and trading wallet. This version cannot request that approval yet, so the agent cannot buy automatically. "
+    + "for this agent and trading wallet. Arm the agent again: the arm card asks for that approval in your browser. "
     + "Nothing was spent; stop-loss and other exits are not affected.",
-  owner_cap_exceeded: "Balchemy refused this buy: it is above the spend limits you approved with your wallet (per trade or per day; "
-    + "\"no daily limit\" counts as above a signed daily limit). This version cannot request a new approval yet. Lower the limits with "
-    + "balchemy runner wallet <agent> limits so they are within the approved ones. Nothing was spent; exits are not affected.",
+  owner_cap_exceeded: "Balchemy refused this buy: it is above the signed ceiling you approved with your wallet (per buy or per day; "
+    + "\"no daily limit\" counts as above a signed daily limit). Lower Max per buy and Max per day to within it (balchemy runner wallet "
+    + "<agent> limits). Nothing was spent; exits are not affected.",
 });
 /** M3.6: the runner's own refusals after waiting for Balchemy (private-execution-intents.ts PRIVATE_EXECUTION_SYNC_WAIT_MS). */
 const SYNC_WAIT_TEXT: Readonly<Record<string, string>> = Object.freeze({

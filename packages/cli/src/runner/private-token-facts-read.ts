@@ -98,7 +98,7 @@ const NOTE_V1 ="Token tax, mint and freeze authority, bonding curve progress and
   + "Balchemy's two RPC providers in agreement (or your own RPC when you set one). Tax is the token's own transfer fee (Token-2022); "
   + "launchpad and DEX trading fees are not counted. " + SAFETY_NOTE + CREATOR_NOTE;
 const NOTE_V2 = "Token tax, mint and freeze authority, bonding curve progress and the token's creator are read on chain by this runner, from "
-  + "Balchemy's RPC and an independent Solana node in agreement (or your own RPC when you set one). Tax is the token's own transfer fee "
+  + "Balchemy's RPC and an independent Solana node in agreement. Tax is the token's own transfer fee "
   + "(Token-2022); launchpad and DEX trading fees are not counted. " + SAFETY_NOTE + CREATOR_NOTE;
 /** The owner's explanation of the token facts: version 1 (two providers in agreement) or version 2 (the gateway with the witness). */
 export function privateTokenFactsNote(gateway: boolean): string { return gateway ? NOTE_V2 : NOTE_V1; }

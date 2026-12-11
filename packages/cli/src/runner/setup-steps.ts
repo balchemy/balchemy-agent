@@ -9,7 +9,7 @@ export interface SetupFlowStep { id: SetupFlowStepId; title: string }
 const NAME: SetupFlowStep = { id: "name", title: "Name" };
 const MODEL: SetupFlowStep = { id: "model", title: "AI model" };
 const WALLET: SetupFlowStep = { id: "wallet", title: "Trading wallet" };
-const LIMITS: SetupFlowStep = { id: "limits", title: "Safety limits" };
+const LIMITS: SetupFlowStep = { id: "limits", title: "Signed limits" };
 const LINK: SetupFlowStep = { id: "link", title: "Link to your Hub account" };
 const STRATEGY: SetupFlowStep = { id: "strategy", title: "Strategy" };
 const FUND: SetupFlowStep = { id: "fund", title: "Fund the trading wallet" };
@@ -19,6 +19,21 @@ export const SETUP_FLOW_STEPS: Readonly<Record<SetupFlowMode, readonly SetupFlow
   legacy: Object.freeze([NAME, MODEL, WALLET, LINK, STRATEGY, FUND, ARM]),
   guardrails: Object.freeze([NAME, MODEL, WALLET, LIMITS, LINK, STRATEGY, FUND, ARM]),
 });
+
+/** 0.13.0 U1 (UX spec 2.1): the ten steps the owner sees, always ten in both modes (a part that exists in one mode only is a question inside
+ * a step). A display table over the stored step ids: `SetupFlowStepId` and `SETUP_FLOW_STEPS` do not change. The guardrails variant keeps its
+ * own list. Read-only data. */
+export interface SetupDisplayStep { step: number; title: string; stored: SetupFlowStepId }
+export const SETUP_DISPLAY_STEPS: readonly SetupDisplayStep[] = Object.freeze([
+  { step: 1, title: "Name", stored: "name" }, { step: 2, title: "AI model", stored: "model" }, { step: 3, title: "AI budget", stored: "model" },
+  { step: 4, title: "Trading wallet", stored: "wallet" }, { step: 5, title: "Hub link", stored: "link" }, { step: 6, title: "Strategy", stored: "strategy" },
+  { step: 7, title: "Limits", stored: "strategy" }, { step: 8, title: "Sources and buy size", stored: "strategy" }, { step: 9, title: "Fund", stored: "fund" },
+  { step: 10, title: "Confirm and start", stored: "arm" },
+].map((item) => Object.freeze(item as SetupDisplayStep)));
+/** The first shown step of a stored step (`limits`, guardrails only, has none). */
+export function setupDisplayStepOf(id: SetupFlowStepId): number | undefined {
+  return SETUP_DISPLAY_STEPS.find((item) => item.stored === id)?.step;
+}
 
 /** The facts the step list is judged by (code-read; `unknown` is never done). */
 export interface SetupFlowFacts {
@@ -77,13 +92,13 @@ export function setupCardOpen(rules: "empty" | "present" | "unknown" | boolean):
  * the rule revision it was set against). `label`: the word the summary and the save progress show. Guardrails mode has no `limits` item
  * (the signed guardrails are the limits). Sources are saved last and are not part of the open predicate (an unreadable catalog leaves
  * them out of the batch, and an older agent may never have saved them); the cockpit keeps an unsaved sources item of its own batch open.
- * Stage K (TK2, plan 12.2 item 8): `budget`, the AI daily cost, is an item only of an AI-mode batch in which the owner typed a new value
+ * Stage K (TK2, plan 12.2 item 8): `budget`, the AI budget, is an item only of an AI-mode batch in which the owner typed a new value
  * (its existing budget save, sealed `["budget"]`); it is not part of the open predicate. */
 export type SetupBatchItemId = "rules" | "approval" | "limits" | "sizing" | "budget" | "sources";
 export interface SetupBatchItem { id: SetupBatchItemId; label: string }
 export const SETUP_BATCH_ITEMS: readonly SetupBatchItem[] = Object.freeze([
-  { id: "rules", label: "strategy" }, { id: "approval", label: "trading by itself" }, { id: "limits", label: "spend limits" },
-  { id: "sizing", label: "buy size" }, { id: "budget", label: "AI daily cost" }, { id: "sources", label: "sources" },
+  { id: "rules", label: "strategy" }, { id: "approval", label: "trading by itself" }, { id: "limits", label: "limits" },
+  { id: "sizing", label: "buy size" }, { id: "budget", label: "AI budget" }, { id: "sources", label: "sources" },
 ]);
 
 /** Review F-03 (27 Nov 2026), T8: the facts "first setup is open" is judged by. Absent or unknown counts as not saved. */

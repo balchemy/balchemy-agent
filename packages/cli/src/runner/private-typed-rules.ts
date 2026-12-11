@@ -274,6 +274,11 @@ export function privateTypedEntryOutcome(rules: BehaviorRules, facts: PrivateEnt
   const outcomes = privateTypedEntryConditions(rules).map((condition) => typedConditionOutcome(condition, facts[entryConditionFactKey(condition)]));
   return outcomes.includes("unknown") ? "unknown" : outcomes.includes("fail") ? "fail" : "pass";
 }
+/** 0.13.0 pre-research check (D-20261205-01 (2)): true only when a typed filter definitely fails on `facts`; an unknown fact never counts
+ * (privateTypedEntryOutcome ranks unknown above fail, so it cannot answer this). It may only hold a signal, never pass one. */
+export function privateTypedEntryFails(rules: BehaviorRules, facts: PrivateEntryFacts): boolean {
+  return privateTypedEntryConditions(rules).some((condition) => typedConditionOutcome(condition, facts[entryConditionFactKey(condition)]) === "fail");
+}
 /** Data track DF1 cost guard: true only when the typed filters did not settle the buy and only the `deferredKeys` facts (the wallet keys)
  * are missing: no typed condition fails, at least one is unknown, and every unknown condition's key is in `deferredKeys`. A token that
  * already fails another filter, or whose other fact is unknown, never earns the extra wallet read. Pure; the caller reads once and

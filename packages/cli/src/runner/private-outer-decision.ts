@@ -444,32 +444,9 @@ export function evaluatePrivateOuterPrefilter(input: PrivateOuterPrefilterInput)
   if (!evidence.length) return held("evidence_missing");
   const strategy = revision.compiled.executionStrategy;
   if (strategy?.chain && strategy.chain !== signal.chain) return held("rules_invalid");
-  // Delivery 3a-1: a judgment head leaves exactly the fact-less items to the model, which reads the owner's text (O1; sources named in
-  // the text are not obeyed, the setup source choice is). DCA is off in AI mode (M2, defence in depth). The chain check above, the typed
-  // filters, avoid and the buy limits stay code (K9).
+  const shape = privateRuleShapeHold(revision);
+  if (shape) return held(shape);
   const judgment = privateJudgmentRevision(revision);
-  if (judgment && revision.rules.dca !== undefined) return held("rules_invalid");
-  // Delivery 3 (plan 12.3, 13.3): a condition the runner has no data for (privateJudgmentUnseen) in a statement the owner kept holds the whole
-  // strategy, so the AI never substitutes other data for it. An owner sell sentence (privateJudgmentSellStatements) conditions a sell, not a
-  // buy, so it holds no buy; the sell review skips it (3b).
-  // L3 (design 2.10, D-20261129-03, D-20261129-24): for a compiler 1.7.0 head the kept conditions are the owner's confirmed needs_data
-  // readings (privateReadingsUnseen), in any language; the T4b word reader was only the setup tripwire and is not consulted here.
-  const readings = judgment ? privateRevisionReadings(revision) : null;
-  if (readings) {
-    if (privateReadingsUnseen(readings).length > 0) return held("condition_unseen");
-  } else if (judgment) {
-    const sells = new Set(privateJudgmentSellStatements(revision).map((statement) => statement.statementIndex));
-    if (privateJudgmentUnseen(revision).some((item) => !sells.has(item.statementIndex))) return held("condition_unseen");
-  }
-  const factless = judgment ? new Set(privateJudgmentFactlessItems(revision)) : new Set<string>();
-  if (!factless.has("strategy_entry") && strategy?.entry && Object.keys(strategy.entry).length) return held("entry_facts_missing");
-  if ((!factless.has("strategy_target") && strategy?.target) || (!factless.has("strategy_sources") && strategy?.sources?.length))
-    return held("strategy_facts_missing");
-  // A legacy (untyped) condition on any other field has no fact source: discovery labels, source status and model output cannot
-  // fill it. Typed filters (compiler 1.3.0, entry_filters.v1) read only the caller's typed facts; an unknown one holds.
-  if (!factless.has("untyped_condition") && revision.rules.entry.conditions.some((condition) => !isTypedEntryCondition(condition)
-    && !PRIVATE_UNTYPED_FACT_FIELDS.includes(condition.field))) return held("entry_facts_missing");
-  if (!factless.has("signals_min_required") && revision.rules.entry.signals.minRequired > 0) return held("entry_signals_missing");
   // Token facts are used only while fresh at this evaluation; the token age only of an allow-listed launchpad signal (its observedAt is
   // the token's creation, privateLaunchObservedAtMs); the build choke point decides the age again (privateEntryAgeRefusal).
   const launchObservedAtMs = privateLaunchObservedAtMs({ platform: signal.source.platform, sourceId: signal.source.sourceId, observedAt: signal.observedAt });
@@ -504,6 +481,39 @@ export function evaluatePrivateOuterPrefilter(input: PrivateOuterPrefilterInput)
     chain: signal.chain, assetId: signal.assetId, refId: signal.refId, runtimeVersion: runtime.version,
     revisionId: revision.revisionId, sourceDigest: revision.source.sourceDigest, rulesDigest: revision.rulesDigest,
     compiledDigest: revision.compiledDigest, evidence } });
+}
+
+/** The holds a revision's own shape decides, before any fact is read (moved verbatim from evaluatePrivateOuterPrefilter, which still runs
+ * them at the same point; 0.13.0 also runs them before a launchpad signal's research): null when none holds. */
+export function privateRuleShapeHold(revision: BehaviorRuleRevision): PrivateOuterHoldReason | null {
+  const strategy = revision.compiled.executionStrategy;
+  // Delivery 3a-1: a judgment head leaves exactly the fact-less items to the model, which reads the owner's text (O1; sources named in
+  // the text are not obeyed, the setup source choice is). DCA is off in AI mode (M2, defence in depth). The chain check above, the typed
+  // filters, avoid and the buy limits stay code (K9).
+  const judgment = privateJudgmentRevision(revision);
+  if (judgment && revision.rules.dca !== undefined) return "rules_invalid";
+  // Delivery 3 (plan 12.3, 13.3): a condition the runner has no data for (privateJudgmentUnseen) in a statement the owner kept holds the whole
+  // strategy, so the AI never substitutes other data for it. An owner sell sentence (privateJudgmentSellStatements) conditions a sell, not a
+  // buy, so it holds no buy; the sell review skips it (3b).
+  // L3 (design 2.10, D-20261129-03, D-20261129-24): for a compiler 1.7.0 head the kept conditions are the owner's confirmed needs_data
+  // readings (privateReadingsUnseen), in any language; the T4b word reader was only the setup tripwire and is not consulted here.
+  const readings = judgment ? privateRevisionReadings(revision) : null;
+  if (readings) {
+    if (privateReadingsUnseen(readings).length > 0) return "condition_unseen";
+  } else if (judgment) {
+    const sells = new Set(privateJudgmentSellStatements(revision).map((statement) => statement.statementIndex));
+    if (privateJudgmentUnseen(revision).some((item) => !sells.has(item.statementIndex))) return "condition_unseen";
+  }
+  const factless = judgment ? new Set(privateJudgmentFactlessItems(revision)) : new Set<string>();
+  if (!factless.has("strategy_entry") && strategy?.entry && Object.keys(strategy.entry).length) return "entry_facts_missing";
+  if ((!factless.has("strategy_target") && strategy?.target) || (!factless.has("strategy_sources") && strategy?.sources?.length))
+    return "strategy_facts_missing";
+  // A legacy (untyped) condition on any other field has no fact source: discovery labels, source status and model output cannot
+  // fill it. Typed filters (compiler 1.3.0, entry_filters.v1) read only the caller's typed facts; an unknown one holds.
+  if (!factless.has("untyped_condition") && revision.rules.entry.conditions.some((condition) => !isTypedEntryCondition(condition)
+    && !PRIVATE_UNTYPED_FACT_FIELDS.includes(condition.field))) return "entry_facts_missing";
+  if (!factless.has("signals_min_required") && revision.rules.entry.signals.minRequired > 0) return "entry_signals_missing";
+  return null;
 }
 
 /** The never-buy symbol fact of a completed decision at the build choke point: the symbol the decision's OWN bound reports carry (the

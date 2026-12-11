@@ -196,10 +196,10 @@ const CLOSE_REFUSAL: Readonly<Record<RunnerTradeCloseRefusal, string>> = Object.
   confirmation_mismatch: "the typed confirmation did not match", attempt_missing: "the trade is not in this agent's journal",
   terminal: "the trade is already final (or already closed out)", copy_unacknowledged: "a transaction signed outside Balchemy is unacknowledged; acknowledge it first",
   not_closable: "only a trade the bot holds for review (a runner dispute, a released trade, or a buy Balchemy has left unresolved for 30 minutes) can be closed out",
-  runtime_not_idle: "the bot is stopped (halted) or its state is unreadable; resume it first", rpc_not_owned: "the Solana RPC is not your own; set your own RPC first",
-  rpc_missing: "no Solana RPC of your own is configured", rpc_unavailable: "your RPC did not answer; try again",
-  wire_blockhash_mismatch: "the stored bytes do not match their blockhash; it can never be proven", expiry_unproven: "your RPC does not yet prove that it can no longer land; try again later",
-  proof_regressed: "your RPC answered inconsistently; try again", attempt_changed: "the trade changed during the check; review it again",
+  runtime_not_idle: "the bot is stopped (halted) or its state is unreadable; resume it first", rpc_not_owned: "Balchemy's Solana connection is not ready for this agent; check balchemy runner rpc <agent> status",
+  rpc_missing: "Balchemy's Solana connection is not ready for this agent", rpc_unavailable: "the Solana connection did not answer; try again",
+  wire_blockhash_mismatch: "the stored bytes do not match their blockhash; it can never be proven", expiry_unproven: "the Solana connection does not yet prove that it can no longer land; try again later",
+  proof_regressed: "the Solana connection answered inconsistently; try again", attempt_changed: "the trade changed during the check; review it again",
   spend_missing: `its spend record is missing, so the bot cannot count it (a rare internal error: stopping is safer than counting the spend wrong); Balchemy support resolves it with you by hand (${SPEND_RECORD_SUPPORT_STEP})`,
   spend_released: `its spend was already released, so the bot cannot count it again (a rare internal error: stopping is safer than counting the spend wrong); Balchemy support resolves it with you by hand (${SPEND_RECORD_SUPPORT_STEP})`,
   mint_unavailable: "the coin could not be kept off automatic management", position_unavailable: "its position could not be read or kept held",
@@ -255,8 +255,8 @@ export async function runPrivateTradeClose(options: PrivateCopyAcknowledgementOp
     await options.write([`Close out ${attemptKey} (${privateSubmissionStateLabel(item)}${item.reason ? `; ${item.reason}` : ""}).`,
       amounts(item), `  Signature: ${item.signature}`,
       item.released === true
-        ? "The bot reuses the proof it made on your own Solana RPC when it released this trade (it can no longer land); nothing is read again. Its outcome stays unknown: it is never treated as not landed or not sold."
-        : "The bot first proves again on your own Solana RPC that this trade can no longer land. Its outcome stays unknown: it is never treated as not landed or not sold.",
+        ? "The bot reuses the proof it made on Balchemy's Solana connection (checked against public Solana nodes) when it released this trade (it can no longer land); nothing is read again. Its outcome stays unknown: it is never treated as not landed or not sold."
+        : "The bot first proves again on Balchemy's Solana connection (checked against public Solana nodes) that this trade can no longer land. Its outcome stays unknown: it is never treated as not landed or not sold.",
       ...(unresolvedBuy ? ["The bot has had no final answer from Balchemy about this buy for more than 30 minutes (Balchemy may still have a record the runner could not read). If it landed before it expired, its coins are in your trading wallet, but the bot will never manage them; you decide what to do with them."] : []),
       item.direction === "buy"
         ? `Closing keeps its spend counted against your caps and keeps this coin off automatic management for good.${EXITS_AVAILABLE
@@ -329,8 +329,8 @@ const HELD: Readonly<Record<PrivateSubmissionView["state"], string>> = Object.fr
  * until then the position may be held awaiting that proof, so these labels claim nothing about the exit or the position. */
 const SELL_HELD: Readonly<Record<PrivateSubmissionView["state"], string>> = Object.freeze({ ...HELD,
   completed: "completed (position settles from its finalized sale)",
-  failed_onchain: "Balchemy reports failed on-chain; the position settles only from your own RPC's proof (see runner positions)",
-  expired_not_landed: "Balchemy reports expired without landing; the position settles only from your own RPC's proof (see runner positions)",
+  failed_onchain: "Balchemy reports failed on-chain; the position settles only from Balchemy's Solana connection's proof (see runner positions)",
+  expired_not_landed: "Balchemy reports expired without landing; the position settles only from Balchemy's Solana connection's proof (see runner positions)",
   closed_by_owner: "closed out by you; outcome unknown (position held until a sale is proven)" });
 /** Final audit SF2: the journal reason of a sell the runner ended at its expiry bound (private-submission.ts
  * PRIVATE_SELL_EXPIRY_UNPROVEN_REASON; kept as a literal so this readback module does not load the submission service). */
@@ -339,15 +339,15 @@ export const SELL_EXPIRY_UNPROVEN_REASON = "s5c:expiry_unproven";
  * (private-submission.ts PRIVATE_SELL_NOT_LANDED_REASON; a literal for the same reason, tied to its source by a test). The one
  * runner-proven case: its label may say the exit is cleared. */
 export const SELL_NOT_LANDED_REASON = "s5c:not_landed_proven";
-const SELL_NOT_LANDED_LABEL = "expired without landing, proven on your own RPC (exit cleared; position kept)";
+const SELL_NOT_LANDED_LABEL = "expired without landing, proven on Balchemy's Solana connection (exit cleared; position kept)";
 /** Final audit SF2: such a sell's bytes cannot land after its F, but whether it landed earlier is unproven and the exit is not cleared
  * (the position is held runner:sell_expiry_unproven), so neither claim of the expired_not_landed label holds. */
 const SELL_EXPIRY_UNPROVEN_LABEL = "expiry not proven (blockhash dead; landing unproven); the position is held, see runner positions";
 /** Final audit part 3 SF-A: the runner's own terminal writes of a sell Balchemy relayed and left unresolved. */
 const SELL_ENGINE_UNRESOLVED_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  [PRIVATE_SELL_ENGINE_UNRESOLVED_NOT_LANDED_REASON]: "did not land, proven on your own RPC while Balchemy left it unresolved (exit cleared; position kept)",
-  [PRIVATE_SELL_ENGINE_UNRESOLVED_LANDED_REASON]: "landed, shown finalized on your own RPC while Balchemy left it unresolved (the position settles from that transaction)",
-  [PRIVATE_SELL_ENGINE_UNRESOLVED_FAILED_REASON]: "failed on-chain, shown finalized on your own RPC while Balchemy left it unresolved (exit cleared; position kept)" });
+  [PRIVATE_SELL_ENGINE_UNRESOLVED_NOT_LANDED_REASON]: "did not land, proven on Balchemy's Solana connection while Balchemy left it unresolved (exit cleared; position kept)",
+  [PRIVATE_SELL_ENGINE_UNRESOLVED_LANDED_REASON]: "landed, shown finalized on Balchemy's Solana connection while Balchemy left it unresolved (the position settles from that transaction)",
+  [PRIVATE_SELL_ENGINE_UNRESOLVED_FAILED_REASON]: "failed on-chain, shown finalized on Balchemy's Solana connection while Balchemy left it unresolved (exit cleared; position kept)" });
 /** The state label of `runner trades` and the close-out prompt (exported for its tests). */
 export function privateSubmissionStateLabel(item: Pick<PrivateSubmissionView, "direction" | "state" | "reason">): string {
   if (item.direction !== "sell") return HELD[item.state];
@@ -368,11 +368,11 @@ function amounts(item: PrivateSubmissionView): string {
 }
 /** SF2: why a held buy negative is not proven yet (R8). */
 const BUY_CHECK: Readonly<Record<RunnerBuyCheckReason, string>> = Object.freeze({
-  balance_unexplained: "the wallet's balance of this coin does not match", no_witness: "no older transaction of this wallet to check your RPC's history against",
-  witness_unproven: "your RPC's history could not be confirmed", transaction_malformed: "your RPC returned an unreadable transaction",
-  rpc_missing: "no Solana RPC of your own is configured", rpc_unavailable: "your RPC did not answer", expiry_unproven: "its blockhash has not expired on your RPC yet",
-  rpc_lagging: "your RPC is behind", transaction_appeared: "your RPC has shown the transaction; re-checking",
-  gate_refused: "waiting: the bot is stopped, or the RPC is not your own", state_unavailable: "local state unavailable; retried",
+  balance_unexplained: "the wallet's balance of this coin does not match", no_witness: "no older transaction of this wallet to check the Solana connection's history against",
+  witness_unproven: "the Solana connection's history could not be confirmed", transaction_malformed: "the Solana connection returned an unreadable transaction",
+  rpc_missing: "Balchemy's Solana connection is not ready for this agent", rpc_unavailable: "the Solana connection did not answer", expiry_unproven: "its blockhash has not expired on the Solana connection yet",
+  rpc_lagging: "the Solana connection is behind", transaction_appeared: "the Solana connection has shown the transaction; re-checking",
+  gate_refused: "waiting: the bot is stopped, or Balchemy's Solana connection is not ready", state_unavailable: "local state unavailable; retried",
   attempt_changed: "the trade changed during the check; retried", journal_unavailable: "the journal write failed; retried" });
 /** Older than this, an unresolved buy is shown as stalled (operator runbook, design section 7.8). */
 const STALLED_BUY_MS = 30 * 60_000;
@@ -386,7 +386,7 @@ const exitsOff = (exits: boolean): string => exits
   ? "  Until this trade is closed out, new buys stay held and, after a restart, the bot cannot be armed, so automatic exits of this agent stay off."
   : "  Until this trade is closed out, new buys stay held.";
 /** An unresolved buy the bot has not released (and that is no runner dispute) cannot be closed out yet. */
-const notClosableYet = (exits: boolean): string => `  No close-out is available for it yet (Balchemy has not resolved it and the bot has not released it on your own RPC's proof): new buys stay held${exits
+const notClosableYet = (exits: boolean): string => `  No close-out is available for it yet (Balchemy has not resolved it and the bot has not released it on Balchemy's Solana connection's proof): new buys stay held${exits
   ? " and, after a restart, the bot cannot be armed, so automatic exits of this agent stay off" : ""}.`;
 function buyLines(item: PrivateSubmissionView, now: number, exits: boolean): string[] {
   if (item.direction !== "buy" || item.state === "closed_by_owner") return [];
@@ -396,11 +396,11 @@ function buyLines(item: PrivateSubmissionView, now: number, exits: boolean): str
   const terminal = item.state === "completed" || item.state === "failed_onchain" || item.state === "expired_not_landed";
   const reason = item.reason ?? "";
   if (reason.startsWith("runner:buy_landed_despite_")) {
-    return [unrelayed ? "  Landed on your own RPC although Balchemy never received it; spend held; owner review."
-      : "  Landed on your own RPC although Balchemy reported it did not; spend held; owner review.", exitsOff(exits)];
+    return [unrelayed ? "  Landed on Balchemy's Solana connection although Balchemy never received it; spend held; owner review."
+      : "  Landed on Balchemy's Solana connection although Balchemy reported it did not; spend held; owner review.", exitsOff(exits)];
   }
   if (reason.startsWith("runner:buy_negative_unproven")) {
-    return [`  ${unrelayed ? "Balchemy never received it" : "Balchemy reports it did not land"}; your RPC could not prove it (${reason.slice("runner:buy_negative_unproven:".length).replace(/_/g, " ") || "unproven"}); spend held; owner review.`, exitsOff(exits)];
+    return [`  ${unrelayed ? "Balchemy never received it" : "Balchemy reports it did not land"}; the Solana connection could not prove it (${reason.slice("runner:buy_negative_unproven:".length).replace(/_/g, " ") || "unproven"}); spend held; owner review.`, exitsOff(exits)];
   }
   // Owner decision 45: this buy's spend record does not fit (already counted although Balchemy reports it did not land, or missing). The
   // bot never guesses a spend: it stays held, and the documented support step resolves it with the owner by hand.
@@ -431,7 +431,7 @@ function buyLines(item: PrivateSubmissionView, now: number, exits: boolean): str
     const counted = check && check.counted > 0 && (RUNNER_BUY_CHECK_COUNTED as readonly string[]).includes(check.reason)
       ? `, ${check.counted} of ${RUNNER_BUY_CHECK_PERMANENT_COUNT} checks` : "";
     // A buy R10 released earlier says so in its released line instead (releasedLine).
-    return [...(releasedNegative(item) ? [] : ["  Balchemy reports it did not land; checking on your RPC (spend held)."]),
+    return [...(releasedNegative(item) ? [] : ["  Balchemy reports it did not land; checking on the Solana connection (spend held)."]),
       ...(check ? [`  Check: ${BUY_CHECK[check.reason]}${counted}`] : []), ...stalled];
   }
   // Only a build with automatic exits proves it (the daemon's check needs the exits capability, as SF R10 does).
@@ -439,7 +439,7 @@ function buyLines(item: PrivateSubmissionView, now: number, exits: boolean): str
     const check = item.buyCheck;
     const counted = check && check.counted > 0 && (RUNNER_BUY_CHECK_COUNTED as readonly string[]).includes(check.reason)
       ? `, ${check.counted} of ${RUNNER_BUY_CHECK_PERMANENT_COUNT} checks` : "";
-    return ["  Never sent: Balchemy holds no signed copy of it. The bot releases its spend by itself once your own RPC proves it can no longer land and did not land (spend held; checked while the bot is not armed).",
+    return ["  Never sent: Balchemy holds no signed copy of it. The bot releases its spend by itself once Balchemy's Solana connection proves it can no longer land and did not land (spend held; checked while the bot is not armed).",
       ...(check ? [`  Check: ${BUY_CHECK[check.reason]}${counted}`] : []), ...stalled];
   }
   return stalled;
@@ -449,65 +449,65 @@ function buyLines(item: PrivateSubmissionView, now: number, exits: boolean): str
 function releasedLine(item: PrivateSubmissionView, exits: boolean): string {
   const dispute = item.state === "disputed" && (item.reason ?? "").startsWith("runner:");
   if (item.direction !== "buy" || dispute) {
-    return `  Can no longer land (proven on your own RPC); Balchemy record disputed; owner review.${exits
+    return `  Can no longer land (proven on Balchemy's Solana connection); Balchemy record disputed; owner review.${exits
       ? " Other coins' exits may run while the bot stays armed (after a restart it cannot be armed until this trade is closed out);" : ""} new buys stay held.`;
   }
   // Terminal: settled by evidence (Balchemy's committed record, or R4's own proof); it no longer holds new buys.
   if (item.state === "completed") {
-    return "  Balchemy reported it completed after your own RPC had proven it did not land; this contradicts that proof. Its spend is committed, its position follows Balchemy's record, and its coin is kept off the wallet-balance settlement for good; nothing to close out.";
+    return "  Balchemy reported it completed after Balchemy's Solana connection had proven it did not land; this contradicts that proof. Its spend is committed, its position follows Balchemy's record, and its coin is kept off the wallet-balance settlement for good; nothing to close out.";
   }
   // Released while unresolved, then Balchemy saw it finalized (facts pending or disputed): its record contradicts the runner's proof.
   if (item.state === "facts_pending" || item.state === "disputed") {
-    return "  Balchemy saw it finalized after your own RPC had proven it did not land; this contradicts that proof; owner review. New buys stay held.";
+    return "  Balchemy saw it finalized after Balchemy's Solana connection had proven it did not land; this contradicts that proof; owner review. New buys stay held.";
   }
   if (item.state === "failed_onchain" || item.state === "expired_not_landed") {
-    return "  Wallet lock released earlier on your own RPC's proof; Balchemy then reported it did not land, the bot proved that again on your own RPC and released the spend. Settled; nothing to close out.";
+    return "  Wallet lock released earlier on Balchemy's Solana connection's proof; Balchemy then reported it did not land, the bot proved that again on Balchemy's Solana connection and released the spend. Settled; nothing to close out.";
   }
   // Released while unresolved, then Balchemy reported it did not land and R2-R4 are still checking it: one line (buyLines adds only
   // the check's detail).
   if (releasedNegative(item)) {
-    return "  Wallet lock released earlier on your own RPC's proof; Balchemy now reports it did not land and the runner is checking it (spend held). New buys stay held.";
+    return "  Wallet lock released earlier on Balchemy's Solana connection's proof; Balchemy now reports it did not land and the runner is checking it (spend held). New buys stay held.";
   }
-  return `  Balchemy has not resolved this buy. Your own RPC proved it did not land and can no longer land, so the wallet lock is released${exits
+  return `  Balchemy has not resolved this buy. Balchemy's Solana connection proved it did not land and can no longer land, so the wallet lock is released${exits
     ? " and other coins' sells (stop-losses) can run while the bot stays armed (after a restart it cannot be armed until this trade settles or is closed out)" : ""}. Its spend stays reserved and new buys stay held until you review it.`;
 }
 const unrelayedSell = (item: PrivateSubmissionView): boolean => privateSubmissionUnrelayedSellView(item as unknown as Record<string, unknown>);
 /** M3.6 slice 7 (B1): what a sell Balchemy never received waits for (checked while the bot is not armed, too). */
 const SELL_CHECK: Readonly<Record<RunnerLandingReleaseReason, string>> = Object.freeze({
   wire_blockhash_mismatch: "the stored bytes do not match their blockhash; never settled automatically, owner review",
-  rpc_missing: "no Solana RPC of your own is configured", rpc_unavailable: "your RPC did not answer",
-  expiry_unproven: "your RPC has not proven yet that it can no longer land (its blockhash still valid, or your RPC behind); retried every 15 seconds",
-  proof_regressed: "your RPC went back in time; retried", gate_refused: "waiting: the bot is stopped, or the RPC is not your own",
+  rpc_missing: "Balchemy's Solana connection is not ready for this agent", rpc_unavailable: "the Solana connection did not answer",
+  expiry_unproven: "the Solana connection has not proven yet that it can no longer land (its blockhash still valid, or the Solana connection behind); retried every 15 seconds",
+  proof_regressed: "the Solana connection went back in time; retried", gate_refused: "waiting: the bot is stopped, or Balchemy's Solana connection is not ready",
   state_unavailable: "the position no longer matches this sell, or local state is unavailable; retried", attempt_changed: "the trade changed during the check; retried",
   journal_unavailable: "the journal write failed; retried", stall_grace: "retried", buy_landed: "retried", balance_unexplained: "retried", no_witness: "retried",
-  witness_unproven: "it can no longer land, but your RPC's history did not show the earlier trade the proof needs; retried with a growing delay, and after about 15 minutes the bot ends it and holds the position as runner:sell_expiry_unproven (see runner positions)",
-  transaction_malformed: "retried", rpc_lagging: "your RPC is behind", transaction_appeared: "retried" });
+  witness_unproven: "it can no longer land, but the Solana connection's history did not show the earlier trade the proof needs; retried with a growing delay, and after about 15 minutes the bot ends it and holds the position as runner:sell_expiry_unproven (see runner positions)",
+  transaction_malformed: "retried", rpc_lagging: "the Solana connection is behind", transaction_appeared: "retried" });
 /** SF-A: what a sell Balchemy relayed and leaves unresolved waits for (checked while the bot is not armed, too). */
 const SELL_STALL_CHECK: Readonly<Record<RunnerLandingReleaseReason, string>> = Object.freeze({ ...SELL_CHECK,
-  stall_grace: "its blockhash expired on your own RPC; Balchemy gets about 7 more minutes to resolve it before the bot checks it itself",
-  expiry_unproven: "your RPC has not proven yet that it can no longer land (its blockhash still valid, or your RPC behind); retried every 15 seconds",
-  transaction_malformed: "your RPC returned an unreadable transaction for it; retried every 15 seconds",
+  stall_grace: "its blockhash expired on Balchemy's Solana connection; Balchemy gets about 7 more minutes to resolve it before the bot checks it itself",
+  expiry_unproven: "the Solana connection has not proven yet that it can no longer land (its blockhash still valid, or the Solana connection behind); retried every 15 seconds",
+  transaction_malformed: "the Solana connection returned an unreadable transaction for it; retried every 15 seconds",
   state_unavailable: "the position no longer carries this sell, or local state is unavailable; retried" });
 const engineUnresolvedSell = (item: PrivateSubmissionView): boolean => privateSubmissionEngineUnresolvedSellView(item as unknown as Record<string, unknown>);
 /** SF-A: the owner's reading of a sell the bot ended while Balchemy left it unresolved, and of Balchemy's later report on it. */
 function sellEngineLines(item: PrivateSubmissionView): string[] {
   if (item.direction !== "sell") return [];
   if (engineUnresolvedSell(item)) {
-    return ["  Balchemy has not resolved this sell, and the bot holds the wallet for it, so no other position's exit can sell meanwhile. About 7 minutes after its blockhash expired on your own RPC, the bot checks it itself (also while it is not armed; nothing is sent or signed): if your RPC shows it finalized, the position settles from that transaction; if your RPC proves it did not land, the trade ends, the wallet is free again (other positions' exits run) and this position's exit is planned again. Balchemy may still count the old sell as pending and refuse that new sell (position_insufficient) until it resolves it.",
+    return ["  Balchemy has not resolved this sell, and the bot holds the wallet for it, so no other position's exit can sell meanwhile. About 7 minutes after its blockhash expired on Balchemy's Solana connection, the bot checks it itself (also while it is not armed; nothing is sent or signed): if the Solana connection shows it finalized, the position settles from that transaction; if the Solana connection proves it did not land, the trade ends, the wallet is free again (other positions' exits run) and this position's exit is planned again. Balchemy may still count the old sell as pending and refuse that new sell (position_insufficient) until it resolves it.",
       ...(item.releaseCheck ? [`  Check: ${SELL_STALL_CHECK[item.releaseCheck]}`] : [])];
   }
   const reportedLanding = item.engineState !== null && PRIVATE_SUBMISSION_LANDING_ENGINE_STATES.includes(item.engineState);
   // SF-A review findings 2-3: Balchemy's later landing on the runner's own failed_onchain read, or on a sell the runner ended at the S1 bound.
   if (item.state === "failed_onchain" && item.reason === PRIVATE_SELL_ENGINE_UNRESOLVED_FAILED_REASON) {
-    return reportedLanding ? ["  Balchemy later reported this sell landed, which contradicts your own RPC's finalized read (failed on-chain): the position is held for review (runner:sell_facts_transaction_failed; see runner positions). It is never sold or reopened on either word."]
+    return reportedLanding ? ["  Balchemy later reported this sell landed, which contradicts Balchemy's Solana connection's finalized read (failed on-chain): the position is held for review (runner:sell_facts_transaction_failed; see runner positions). It is never sold or reopened on either word."]
       : item.engineState === "expired_not_landed" || item.engineState === "failed_onchain" ? ["  Balchemy later agreed that it did not sell; nothing more to settle."] : [];
   }
   if (item.state === "expired_not_landed" && item.reason === SELL_EXPIRY_UNPROVEN_REASON) {
-    return reportedLanding ? ["  Balchemy later reported this sell landed, after your own RPC could not prove whether it did: the position is held for review (see runner positions). It is never sold or reopened on either word."] : [];
+    return reportedLanding ? ["  Balchemy later reported this sell landed, after Balchemy's Solana connection could not prove whether it did: the position is held for review (see runner positions). It is never sold or reopened on either word."] : [];
   }
   if (item.state !== "expired_not_landed" || item.reason !== PRIVATE_SELL_ENGINE_UNRESOLVED_NOT_LANDED_REASON) return [];
   if (reportedLanding) {
-    return ["  Balchemy later reported this sell landed, which contradicts your own RPC's proof: the position is held for review (runner:completed_contradicted_by_expiry; see runner positions). It is never sold or reopened on either word."];
+    return ["  Balchemy later reported this sell landed, which contradicts Balchemy's Solana connection's proof: the position is held for review (runner:completed_contradicted_by_expiry; see runner positions). It is never sold or reopened on either word."];
   }
   if (item.observedSignature !== null) return [];
   if (item.engineState === "expired_not_landed" || item.engineState === "failed_onchain") return ["  Balchemy later agreed that it did not land; nothing more to settle."];
@@ -518,7 +518,7 @@ function sellLines(item: PrivateSubmissionView, exits: boolean): string[] {
   if (item.direction === "sell" && (item.reason === PRIVATE_SELL_ENGINE_UNRESOLVED_NOT_LANDED_REASON || item.reason === PRIVATE_SELL_ENGINE_UNRESOLVED_FAILED_REASON
     || item.reason === SELL_EXPIRY_UNPROVEN_REASON)) return sellEngineLines(item);
   if (!unrelayedSell(item) || !(exits || item.releaseCheck)) return [];
-  return ["  Never sent: Balchemy holds no signed copy of this sell. The bot ends it by itself once your own RPC proves it can no longer land and did not land; then the coins stay in the position and the exit is planned again (checked while the bot is not armed, too).",
+  return ["  Never sent: Balchemy holds no signed copy of this sell. The bot ends it by itself once Balchemy's Solana connection proves it can no longer land and did not land; then the coins stay in the position and the exit is planned again (checked while the bot is not armed, too).",
     ...(item.releaseCheck ? [`  Check: ${SELL_CHECK[item.releaseCheck]}`] : [])];
 }
 function lines(item: PrivateSubmissionView, now: number, agentId: string, exits: boolean): string[] {
@@ -529,7 +529,7 @@ function lines(item: PrivateSubmissionView, now: number, agentId: string, exits:
     ...(item.released && item.state !== "closed_by_owner" ? [releasedLine(item, exits)] : []),
     // Owner decisions 26 and 44: what the owner may do about a trade held for review. Owner decision 45: a buy whose spend record is
     // missing can never be closed out (the daemon refuses spend_missing), so its support step is shown instead (buyLines).
-    ...(privateTradeClosableView(item, now) && spendRecordHold(item) === null ? [`  Review, then close out (${item.released === true ? "reuses its release proof" : "proven on your own RPC first"}): balchemy runner trades ${agentId} ${CLOSE_TRADE_ACTION} ${item.attemptKey}`] : []),
+    ...(privateTradeClosableView(item, now) && spendRecordHold(item) === null ? [`  Review, then close out (${item.released === true ? "reuses its release proof" : "proven on Balchemy's Solana connection first"}): balchemy runner trades ${agentId} ${CLOSE_TRADE_ACTION} ${item.attemptKey}`] : []),
     // F2: why the runner has not released this dispute yet (process-local; a permanent reason is never retried).
     ...(item.releaseCheck && !unrelayedSell(item) && !engineUnresolvedSell(item) ? [`  Release check: ${item.releaseCheck} (${runnerLandingReleaseRetry(item.releaseCheck)})`] : []),
     ...sellLines(item, exits),

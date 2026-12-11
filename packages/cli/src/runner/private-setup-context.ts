@@ -8,8 +8,8 @@ import { setupFlowPosition, setupFlowRows } from "./setup-steps.js";
 export type SetupContextStep = "done" | "todo" | "unknown";
 /** Owner decision of 17 Nov 2026: users are never asked for an RPC. `balchemy`: Balchemy's two providers (version 2: Balchemy's gateway
  * checked against the witness) are connected; `waiting`:
- * the connection is being set up (nothing for the owner to do); `own`: the owner's own endpoint (an optional advanced setting);
- * `public` / `missing`: no Balchemy connection can be obtained right now and no own endpoint of the owner class is set. */
+ * the connection is being set up (nothing for the owner to do); `own`: version 1 only, an endpoint the owner stored;
+ * `public` / `missing`: no Balchemy connection can be obtained right now (version 2: always `missing`, D-20261129-20). */
 export type PrivateSetupRpc = "missing" | "public" | "own" | "balchemy" | "waiting";
 /** The one mapping from the owner's endpoint class and the Balchemy connection state to the setup value. */
 export function privateSetupRpc(ownClass: PrivateSolanaRpcEndpoint["class"] | null, provided: PrivateBalchemyRpcState | null): PrivateSetupRpc {
@@ -18,19 +18,20 @@ export function privateSetupRpc(ownClass: PrivateSolanaRpcEndpoint["class"] | nu
   if (provided === "waiting") return "waiting";
   return ownClass === "public_shadow_only" ? "public" : "missing";
 }
-/** A4a version 2 (PLAN-A4A §4.5): the same five values from the gateway status. Its `state` stays `ready` while a grant is held, even
- * an expired one, so readiness reads `gateway` and `witness`: `balchemy` only while the gateway is up and the witness answers. A held
- * grant whose gateway is not checked yet, expired, cooling down or on the wrong network, or whose witness is down, is `waiting` (retried
- * automatically; nothing for the owner to do, so no own-RPC prompt during a transient outage). Not ready: as version 1. */
-export function privateSetupRpcGateway(ownClass: PrivateSolanaRpcEndpoint["class"] | null, gateway: PrivateBalchemyGatewayStatus | null): PrivateSetupRpc {
-  if (ownClass === "owner_configured") return "own";
+/** A4a version 2 (PLAN-A4A §4.5): the values from the gateway status. Its `state` stays `ready` while a grant is held, even an expired
+ * one, so readiness reads `gateway` and `witness`: `balchemy` only while the gateway is up and the witness answers. A held grant whose
+ * gateway is not checked yet, expired, cooling down or on the wrong network, or whose witness is down, is `waiting` (retried
+ * automatically; nothing for the owner to do). Otherwise `waiting` or `missing` from the grant state. D-20261129-20 (0.13.0): an endpoint
+ * an older version stored is never read in version 2, so this is never `own` or `public`. */
+export function privateSetupRpcGateway(gateway: PrivateBalchemyGatewayStatus | null): PrivateSetupRpc {
   if (gateway?.state === "ready") return gateway.gateway === "up" && gateway.witness !== "down" ? "balchemy" : "waiting";
-  return privateSetupRpc(ownClass, gateway?.state ?? null);
+  return privateSetupRpc(null, gateway?.state ?? null);
 }
-/** The setup value from one status reply (private-solana-rpc-protocol.ts): version 2 when it carries `gateway`, else version 1. */
+/** The setup value from one status reply (private-solana-rpc-protocol.ts): version 2 when it carries `gateway` (the stored endpoint's
+ * class is not read), else version 1. */
 export function privateSetupRpcFromStatus(ownClass: PrivateSolanaRpcEndpoint["class"] | null,
   data: { provided?: PrivateBalchemyRpcStatus; gateway?: PrivateBalchemyGatewayStatus }): PrivateSetupRpc {
-  return data.gateway ? privateSetupRpcGateway(ownClass, data.gateway) : privateSetupRpc(ownClass, data.provided?.state ?? null);
+  return data.gateway ? privateSetupRpcGateway(data.gateway) : privateSetupRpc(ownClass, data.provided?.state ?? null);
 }
 /** True when the RPC setup step is done (the agent can execute on it). */
 export function privateSetupRpcDone(value: PrivateSetupRpc): boolean { return value === "own" || value === "balchemy"; }
@@ -56,7 +57,7 @@ export interface PrivateSetupFacts {
 export const PRIVATE_SETUP_JUDGMENT_MISSING = Object.freeze(["per_trade_cap", "daily_cap", "sources", "stop_loss", "slippage_default"] as const);
 export type PrivateSetupJudgmentMissing = typeof PRIVATE_SETUP_JUDGMENT_MISSING[number];
 /** The RPC step comes last before arming: Balchemy provides the connection, so it is only ever the guide's topic when that is
- * unavailable (then the owner's own endpoint is the advanced option). */
+ * unavailable (D-20261129-20: there is no own-RPC option to offer then; the guide says it is retried). */
 const ORDER = ["hub", "wallet", "limits", "rules", "approval", "sizing", "rpc", "arm"] as const;
 
 function step(value: boolean | "unknown"): SetupContextStep { return value === "unknown" ? "unknown" : value ? "done" : "todo"; }

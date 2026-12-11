@@ -36,8 +36,10 @@ import { formatPrivateCap } from "./private-spend-cap.js";
 import { formatPrivateModelUsd } from "./private-model-prices.js";
 import { createWalletPrompt, guardTerminalSignals, type WalletPrompt } from "./private-trading-keystore-ui.js";
 import type { PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
-import { privateAuthorityMarkFiles, privateLaunchpadsBoundByBankroll, type PrivateAuthorityCaps, type PrivateAuthorityView } from "./private-authority-seal.js";
+import { privateAuthorityMarkFiles, privateLaunchpadsBoundByBankroll, type PrivateAuthorityCaps, type PrivateAuthoritySealState,
+  type PrivateAuthorityView } from "./private-authority-seal.js";
 import { PRIVATE_KERNEL_LIMITS_ENABLED, privateKernelLimitsLine } from "./private-kernel-limits.js";
+import { PRIVATE_ADHOC_APPROVAL_HEADS } from "./private-adhoc-arming.js";
 import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
 import { privateGuardrailsEffective, type PrivateGuardrailsServerCheck } from "./private-guardrails-protocol.js";
 import { PRIVATE_GUARDRAILS_SERVER_CHECK_TEXT, PRIVATE_GUARDRAILS_UNDESCRIBED } from "./private-guardrails-text.js";
@@ -97,8 +99,8 @@ export type PrivateOwnerPinSealResult =
 export type PrivateOwnerPinNeed = "needed" | "sealed" | "unpaired" | "unavailable";
 
 const FIELD_TEXT: Readonly<Record<PrivateAuthoritySealField, string>> = Object.freeze({
-  caps: "spend limits", sizing: "buy size or slippage", rules: "strategy or trade approval", rpc: "Solana RPC", model: "AI model",
-  budget: "daily AI budget", modelPrice: "AI model price", autonomy: "AI calls per day", launchpads: "launchpad sources",
+  caps: "limits", sizing: "buy size or price tolerance", rules: "strategy or trade approval", rpc: "Solana RPC", model: "AI model",
+  budget: "AI budget", modelPrice: "AI model price", autonomy: "AI calls per day", launchpads: "launchpad sources",
   // A2: the wallet-signed guardrails (their own card and wording arrive with T7).
   guardrails: "signed guardrails",
 });
@@ -149,6 +151,28 @@ export function privateOwnerPinBalchemyRpcText(gateway: boolean): string {
   return gateway ? "provided by Balchemy (Balchemy's RPC, checked against public Solana nodes from this computer)"
     : "provided by Balchemy (two independent providers)";
 }
+/** The seal card's connection line. Version 1: a stored endpoint is the RPC the agent uses. Version 2 (D-20261129-20): Balchemy's
+ * connection is always used; a stored endpoint is still sealed (daemon.ts authorityCurrent) and named only as no longer used. */
+export function privateOwnerPinRpcText(rpc: { host: string } | null, gateway: boolean): string {
+  if (!gateway) return rpc ? `your own RPC at ${rpc.host}` : privateOwnerPinBalchemyRpcText(false);
+  return `${privateOwnerPinBalchemyRpcText(true)}${rpc ? `; an RPC saved by an older version (${rpc.host}) is no longer used` : ""}`;
+}
+/** Security review finding 5: in gateway mode a stored RPC file that is looser than the last seal (added or changed since) is never used by
+ * this version, but an older version would use it as its only Solana connection after a rollback. The card says so and offers removing it
+ * instead of sealing it. Delta review finding 4: a seal state with no verified comparison (unsealed, invalid, held, sealed_locked: their
+ * `looser` is always empty) shows it too for any stored file, in words that do not claim a change since the last seal, so a process that plants
+ * the file and also removes or damages the seal record is still named. Empty otherwise. Pure. */
+export function privateOwnerPinRpcLooserLines(agentId: string, rpc: { host: string } | null,
+  authority: { readonly state: PrivateAuthoritySealState; readonly looser: readonly string[] }, gateway = PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED): string[] {
+  const unverified = authority.state === "unsealed" || authority.state === "invalid" || authority.state === "held" || authority.state === "sealed_locked";
+  if (!gateway || rpc === null || (!authority.looser.includes("rpc") && !unverified)) return [];
+  const found = authority.looser.includes("rpc") ? `An RPC file for ${rpc.host} was added or changed on this computer since your last seal.`
+    : `An RPC file for ${rpc.host} is saved on this computer, and with no verified seal to compare it with now, the program cannot tell whether it was added or changed.`;
+  return [`${found} This version never uses it, but an older `
+    + "version of Balchemy would use it as its only Solana connection. If you did not save it yourself, do not seal it: press Esc, remove it "
+    + `in a terminal with balchemy runner rpc ${agentId} remove, then open this card again. Balchemy's own screen has no command for this, so `
+    + "if you are in it, leave it first with Ctrl+Q (the runner keeps running)."];
+}
 /** The authority view in owner words (the RPC host only; never a revision id or the URL). Review K-2: the most in open trades and the daily
  * loss stop are shown whenever either is set now or in `sealedCaps` (the last seal's limits, when they are looser now), so a removed one reads
  * "no limit". Review K-2a: and always while `kernelLimits` is true, so a limit dropped from the ledger reads "no limit" also where no
@@ -156,25 +180,30 @@ export function privateOwnerPinBalchemyRpcText(gateway: boolean): string {
  * PRIVATE_KERNEL_LIMITS_ENABLED (or its spec seam) says. */
 export function privateOwnerPinAuthorityLines(view: PrivateAuthorityView, rules: readonly string[], sealedCaps?: PrivateAuthorityCaps,
   kernelLimits = PRIVATE_KERNEL_LIMITS_ENABLED): string[] {
-  const sizing = view.sizing ? `${view.sizing.amountSol} SOL per buy, slippage ${view.sizing.slippageBps} bps (${(view.sizing.slippageBps / 100).toFixed(2).replace(/\.?0+$/, "")}%)`
+  // Conformance review 15 (glossary 6, 10): Limits with their fixed names and Price tolerance (display only; the seal binds the values).
+  const sizing = view.sizing ? `${view.sizing.amountSol} SOL per buy, price tolerance ${(view.sizing.slippageBps / 100).toFixed(2).replace(/\.?0+$/, "")}%`
     : "not set";
+  // Conformance review 5 (option B): the view carries no mode, so the words hold for both: a Rules-only approval head cannot arm, an AI-mode
+  // one arms for the one-off buys the owner approves in the chat.
   const approval = view.rules.approvalMode === "automatic_within_limits" ? "automatic within your limits, no question per trade"
-    : view.rules.approvalMode === "approval_required" ? "asks before each trade (arming refuses while this applies)" : "no confirmed rules yet";
+    : view.rules.approvalMode === "approval_required" ? (PRIVATE_ADHOC_APPROVAL_HEADS
+      ? "asks before each trade (new tokens from your sources are held; in AI mode an armed agent trades only the one-off buys you approve in the chat, and in Rules only arming refuses)"
+      : "asks before each trade (arming refuses while this applies)") : "no confirmed rules yet";
   const price = view.modelPrice ? `${view.modelPrice.model}: ${formatPrivateModelUsd(view.modelPrice.inputMicroUsdPerMillion)} per million input tokens, `
     + `${formatPrivateModelUsd(view.modelPrice.outputMicroUsdPerMillion)} per million output tokens` : "none captured (the budget counts at the highest listed price)";
   const kernel = kernelLimits || view.caps.openTotal || view.caps.dailyLoss || sealedCaps?.openTotal || sealedCaps?.dailyLoss;
-  return [`  Spend limits: ${formatPrivateCap(view.caps.perTrade, view.caps.perTradeBasis)} per buy, ${formatPrivateCap(view.caps.daily, view.caps.dailyBasis)} per UTC day`,
+  return [privateOwnerPinCapsLine(view.caps),
     ...(kernel ? [privateKernelLimitsLine(view.caps)] : []),
     `  Buy size: ${sizing}`,
     ...(view.rules.revisionId === null ? ["  Strategy: no confirmed rules yet"]
       : ["  Strategy (built by the runner from the confirmed rules; not written by the AI model):", ...rules.map((line) => `    ${line}`)]),
     `  Trade approval: ${approval}`,
-    `  Solana connection: ${view.rpc ? `your own RPC at ${view.rpc.host}` : privateOwnerPinBalchemyRpcText(PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED)}`,
+    `  Solana connection: ${privateOwnerPinRpcText(view.rpc, PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED)}`,
     `  AI model: ${view.model ? `${view.model.provider} / ${view.model.model}` : "none saved"}`,
     `  AI model price: ${price}`,
-    `  Daily AI budget: ${formatPrivateModelUsd(view.budget.dailyLimitMicroUsd)} per UTC day`,
+    `  AI budget: ${formatPrivateModelUsd(view.budget.dailyLimitMicroUsd)} per UTC day`,
     `  AI calls per day: ${view.autonomy.dailyCallLimit}`,
-    `  Launchpad sources: ${view.launchpads.ids.length ? view.launchpads.ids.join(", ") : "none"}${launchpadsBound(view)
+    `  Sources: ${view.launchpads.ids.length ? view.launchpads.ids.join(", ") : "none"}${launchpadsBound(view)
       ? " (a launchpad change made in the Hub applies without a new seal while your signed bankroll is an amount)" : ""}`,
     // A2: shown only once a wallet-signed guardrails record exists (a legacy card is unchanged).
     ...(view.guardrails === undefined ? [] : [view.guardrails === null ? "  Signed guardrails: unreadable on this computer (sign them again: the guardrails raise command opens the request)"
@@ -185,11 +214,13 @@ export function privateOwnerPinAuthorityLines(view: PrivateAuthorityView, rules:
         + `stop-loss never deeper than ${view.guardrails.local.maxStopLossBps / 100}%, per day ${formatPrivateCap(view.guardrails.local.daily)}`])];
 }
 
-/** Review K-2: the spend limits of the last seal, all four values, shown when they are looser now. */
+/** The Max per buy and Max per day line of the seal card (conformance review 15, glossary 6). */
+function privateOwnerPinCapsLine(caps: Pick<PrivateAuthorityCaps, "perTrade" | "perTradeBasis" | "daily" | "dailyBasis">): string {
+  return `  Max per buy: ${formatPrivateCap(caps.perTrade, caps.perTradeBasis)}  Max per day (UTC day): ${formatPrivateCap(caps.daily, caps.dailyBasis)}`;
+}
+/** Review K-2: the limits of the last seal, all four values, shown when they are looser now. */
 export function privateOwnerPinSealedCapsLines(caps: PrivateAuthorityCaps): string[] {
-  return ["Your spend limits at your last seal:",
-    `  Spend limits: ${formatPrivateCap(caps.perTrade, caps.perTradeBasis)} per buy, ${formatPrivateCap(caps.daily, caps.dailyBasis)} per UTC day`,
-    privateKernelLimitsLine(caps)];
+  return ["Your limits at your last seal:", privateOwnerPinCapsLine(caps), privateKernelLimitsLine(caps)];
 }
 /** A2 T8, K3 = a (plan R8: its cost is on the card): the guardrails this card seals carry a SIGNED bankroll amount (the comparison then hides
  * the launchpad field), so a Hub launchpad change is no longer a looser change that pauses new buys. */
@@ -201,7 +232,12 @@ const REFUSAL_TEXT: Readonly<Partial<Record<PrivateOwnerPinChannelError, string>
   wallet_missing: "This agent has no trading wallet yet; the seal uses its key. Create or import it first.",
   wallet_locked: "The trading wallet is locked; the seal needs it unlocked. Unlock it first.",
   shown_mismatch: "The Hub wallet, its binding or a setting changed while this card was open. Nothing was sealed; open the card again and compare it once more.",
-  state_unavailable: "The local pairing, wallet or settings state could not be confirmed. Nothing was sealed; check balchemy runner status.",
+  // UX recheck S4: the shell steps say how to reach a terminal from Balchemy's own screen (the same words as privateOwnerPinRpcLooserLines).
+  // UX recheck NP4: /status and the Ctrl+Q route come before any shell command (the order of the arm card's state_unavailable).
+  state_unavailable: "The local pairing, wallet or settings state could not be confirmed. Nothing was sealed; /status shows it. An RPC file "
+    + "an older version saved that cannot be read also causes this: Balchemy's own screen has no command to remove it, so if you are in it, "
+    + "leave it first with Ctrl+Q (the runner keeps running). Then, in a terminal, balchemy runner status shows the state, and if balchemy "
+    + "runner rpc <agent> status says the RPC file cannot be read, remove it with balchemy runner rpc <agent> remove.",
   closing: "The runner is closing. Nothing was sealed.",
   unknown_agent: "This agent is not registered with the running runner.",
   // A2 T7: the seal never drops the guardrails latch or seals an unreadable or older guardrails record (only a new signature repairs it).
@@ -235,10 +271,13 @@ export async function runPrivateOwnerPinSeal(options: PrivateOwnerPinSealOptions
   const transport = options.transport ?? requestPrivateOwnerPin;
   const refused = (text: string): PrivateOwnerPinSealResult => ({ kind: "refused", agentId, text });
   const data = await statusOf(target, transport);
-  if (!data) return refused("The seal state could not be read from the runner. Nothing was sealed; check balchemy runner status.");
+  if (!data) return refused("The seal state could not be read from the runner. Nothing was sealed; /status shows it. An RPC file an older version "
+    + "saved that cannot be read also causes this: Balchemy's own screen has no command to remove it, so if you are in it, leave it first with "
+    + "Ctrl+Q (the runner keeps running). Then, in a terminal, balchemy runner status shows the state, and if balchemy runner rpc "
+    + `${agentId} status says the RPC file cannot be read, remove it with balchemy runner rpc ${agentId} remove.`);
   const { pin, authority } = data;
   if (pin.state === "unpaired" || !pin.pairing) return refused(REFUSAL_TEXT.not_paired!);
-  if (pin.state === "held" || authority.state === "held") return refused(REFUSAL_TEXT.state_unavailable!);
+  if (pin.state === "held" || authority.state === "held") return refused(REFUSAL_TEXT.state_unavailable!.replace(/<agent>/g, agentId));
   const pairing = pin.pairing;
   const view = authority.current;
   let rules: string[] = [];
@@ -272,11 +311,15 @@ export async function runPrivateOwnerPinSeal(options: PrivateOwnerPinSealOptions
   const changed = pin.pinned ? privateOwnerPairingDiff(pin.pinned, pairing) : [];
   const old = pin.pinned && changed.length ? pin.pinned : undefined;
   // Review F3: a changed pairing or looser settings never seal on the session passphrase or the arm card's `known` one: asked fresh.
-  const askFresh = old !== undefined || authority.looser.length > 0;
+  // Security review c finding 5: neither does a card that names a stored RPC file (privateOwnerPinRpcLooserLines), also in the unverified seal
+  // states whose looser list is always empty (a planted file with the seal record removed).
+  const rpcLines = privateOwnerPinRpcLooserLines(agentId, view.rpc, authority);
+  const changedFresh = old !== undefined || authority.looser.length > 0;
+  const askFresh = changedFresh || rpcLines.length > 0;
   const reuse = !askFresh && (options.known !== undefined || options.proofSecret?.session?.peek() !== undefined);
   const lines = [...(options.reason ? [options.reason, ""] : []),
     `Seal your Hub wallet and your settings for ${agentId} on this computer.`,
-    `Your Hub wallet (the identity wallet you signed in to Hub with), ${CHAIN_TEXT[pairing.owner.chain]}:`, `  ${address}`,
+    `Your Hub wallet (the wallet you signed in to Hub with), ${CHAIN_TEXT[pairing.owner.chain]}:`, `  ${address}`,
     "Compare the WHOLE address, character by character, with the wallet you signed in to Hub with. If any character differs, stop here: "
       + "someone may have changed the pairing record on this computer.",
     "Hub address this agent is paired with:", `  ${pairing.frontendOrigin}`,
@@ -302,18 +345,20 @@ export async function runPrivateOwnerPinSeal(options: PrivateOwnerPinSealOptions
       || authority.state === "invalid" || authority.state === "unsealed" || authority.state === "sealed_locked"),
     ...(authority.looser.length ? [`Looser now than your last seal: ${authority.looser.map((field) => FIELD_TEXT[field]).join(", ")}. `
       + "Seal only if you made these changes yourself."] : []),
+    ...rpcLines,
     // Review K-2: looser spend limits show every value the last seal held beside the ones above.
     ...(authority.sealedCaps ? privateOwnerPinSealedCapsLines(authority.sealedCaps) : []),
     ...(authority.state === "unsealed" && authority.sealedAt === null && pin.state !== "unpinned" ? ["Your settings have no seal on this computer (never sealed, or the seal was removed)."] : []),
     ...stopLines,
     "", reuse
       ? "Press Enter to seal (Esc cancels; nothing is sealed). The passphrase you already typed in this session seals it; if it does not fit, you are asked for it."
-      : `Press Enter to seal (Esc cancels; nothing is sealed). Then your trading wallet passphrase${askFresh
-        ? ", typed again even if you typed it earlier, because the pairing or the settings changed" : ""}.`, ""];
+      : `Press Enter to seal (Esc cancels; nothing is sealed). Then your trading wallet passphrase${changedFresh
+        ? ", typed again even if you typed it earlier, because the pairing or the settings changed"
+        : askFresh ? ", typed again even if you typed it earlier, because of the RPC file named above" : ""}.`, ""];
   await options.write(lines.join("\n"));
   // Plan section 2.9: a rules line under the guardrails this version cannot describe blocks the seal (nothing is asked or sent).
   if (rules.some((line) => line.startsWith(PRIVATE_GUARDRAILS_UNDESCRIBED))) {
-    return refused("The rules review has a line this version cannot describe (marked ×), so nothing was sealed. Change the directive, then seal again.");
+    return refused("The rules review has a line this version cannot describe (marked ×), so nothing was sealed. Change the strategy, then seal again.");
   }
   if (prompt.closed) return { kind: "cancelled", agentId, reason: "input_closed" };
   const answer = await prompt.line(PRIVATE_OWNER_PIN_CONTINUE_PROMPT);

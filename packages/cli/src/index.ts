@@ -84,7 +84,6 @@ function printHelp(): void {
 
   ${C.W}USAGE${C.R}
     balchemy                         Cockpit: set up your agent and talk to it (one terminal)
-    balchemy init                    Choose and explicitly start a local agent
     balchemy runner start <id>       Start the local runner with an agent (shadow mode; it cannot trade)
     balchemy runner status           Runner, version, Hub connection and trading wallet
     balchemy runner wallet <id> create  Create the agent's local encrypted trading wallet
@@ -109,25 +108,20 @@ function printHelp(): void {
 
   ${C.W}SAFETY${C.R}
     Local entry never starts on blank input.
-    Explicit model, rules, chat and pairing actions remain separate. Execution is unavailable.
+    Explicit model, rules, chat and pairing actions remain separate. Nothing trades until you arm an agent with a typed phrase and your passphrase.
     JSON and non-TTY entry inspect status only; dry-run does not connect or change files.
     It survives terminal closure while this device stays on; no reboot service is installed.
     --yes never approves live trades, wallet/key mutations, credential deletion, global installs, or file overwrites.
     Use --dry-run before file-writing commands when reviewing changes.
 
   ${C.W}COCKPIT COMMANDS (type them in the chat input)${C.R}
-    /agents /new                     Switch agents (Ctrl+N) or add one; the others keep running as they are
-    /pause /stop                     Stop new buys at once (/pause keeps exits running; /stop warns first)
-    /resume /arm                     Resume (typed RESUME) and arm (typed ARM and passphrase)
-    /limit /budget                   Lower at once; higher opens a card with its typed confirmation
-    /directive /model /signals       Strategy (rules card), AI model, launchpad sources
-    /status /positions /wallet       State, positions with realized PnL in SOL, address with QR code
+    /pause /resume /stop /arm        Stop new buys (sells keep running), turn them back on, stop everything, let it trade by itself
+    /strategy /limits /budget        Your strategy, limits and AI budget (lower works at once; higher opens a card)
+    /model /sources                  The AI model, and where the agent looks for new tokens
+    /status /positions /checks       State and today's numbers, the coins it holds, tokens checked without a buy
+    /wallet /agents /new /backup     Trading wallet, switch or add an agent, back up the wallet's secret key
     /settings /lang /help /exit      Settings (Ctrl+S), reply language, help (?), leave
-    Ctrl+E opens the card · PgUp/PgDn scroll · Ctrl+Q leaves (the runner keeps running)
-
-  ${C.W}REMOVED IN 0.9.0${C.R}
-    legacy, start, tui, list, control, agent, auth, config, context and docker belonged to the
-    external MCP connection model. Run balchemy instead.
+    Enter send · Esc back · Ctrl+E switch between chat and card · Ctrl+Q leave (asks first; the runner keeps running)
 
 `);
 }
@@ -171,7 +165,8 @@ async function printRunnerHelp(): Promise<void> {
     balchemy runner limits <id> [--daily-calls N]  AI model calls per day (not money; spend caps are under runner wallet <id> limits)
     balchemy runner budget <id> [--daily-usd N]  Daily USD budget for the agent's own AI model cost (default $5; raising asks to confirm)
     balchemy runner sizing <id> [--amount-sol N --slippage-bps N]  Buy size the agent would use
-    balchemy runner rpc <id> status | set  Your own Solana RPC (URL at a hidden prompt; shown as host only)
+    balchemy runner rpc <id> status  Balchemy's Solana connection for the agent (read-only)
+    balchemy runner rpc <id> remove  Delete an RPC file an older version saved (trading wallet passphrase; nothing else changes)
     balchemy runner signals <id> [--launchpads pumpfun,...|none]  Launchpad signal sources (public launches; never a buy by itself)
 ${guardrailsHelp}
   ${C.W}TRADING WALLET${C.R}
@@ -196,18 +191,18 @@ ${exitsAvailable
     balchemy runner decisions <id> [--before N]  Saved signal recommendations
     balchemy runner decision <id> <job-id>       One saved decision; no execution
     balchemy runner trades <id>      Local signed-trade journal; changes nothing
-      close <attempt>                Close out a trade held for review after a proof on your own RPC (typed confirmation)
+      close <attempt>                Close out a trade held for review after a proof on Balchemy's Solana connection (typed confirmation)
     balchemy runner positions <id>   Local positions, holds and reasons; changes nothing
       resolve <position-id>          Resolve a held position from a proven chain readback (typed confirmation)
       unmanage <reservation-id>      Take a completed buy whose position cannot open off automatic management for good (typed confirmation)
-    balchemy runner chat-exits <id>  Standing chat exits (their cx_ ids); changes nothing. Off in this version
-      withdraw <cx_id|all>           Withdraw one chat exit, or all of them (passphrase); it only stops AI sells on them
     balchemy runner intent <id> solana preview   Preview an exact owner-entered buy
       show <intent-id>                Read a stored preview; never submit it
 
   ${C.W}AFTER AN UPGRADE${C.R}
     A running runner keeps its old version. Run balchemy runner shutdown, then balchemy runner start.
     The restart locks your trading wallet and disarms; unlock it again afterwards.
+    After a restart, the stop-loss and take-profit of positions an armed agent opened need a fresh connection grant from Balchemy;
+    while Balchemy refuses it or cannot be reached, they wait.
 
   ${C.W}TROUBLESHOOTING${C.R}
     balchemy doctor --runner         Runner folder, socket, daemon state, versions and Hub connection
@@ -521,13 +516,25 @@ async function main(): Promise<void> {
       const write = (text: string): Promise<void> => new Promise((resolve, reject) => {
         process.stdout.write(text, (error) => error ? reject(error) : resolve());
       });
-      // The endpoint URL is read only at the hidden prompt, never from argv; results and errors carry its host alone.
+      if (args[1] === "remove") {
+        // 0.13.0 E5 I1/M1: removes the endpoint file an older version stored (readable or not). Real terminal only: the trading wallet
+        // passphrase over the owner's local socket (raw-mode hidden prompt); nothing else is sent, and a lost answer is never resent.
+        const { runPrivateSolanaRpcRemove } = await import("./runner/private-solana-rpc-protocol.js");
+        const removed = await runPrivateSolanaRpcRemove({ args, flags: parsed.flags, directory: runnerDirectory(),
+          interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) && !parsed.flags.json && !parsed.flags.ci });
+        if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION, data: removed as unknown as JsonValue }));
+        else await write(removed.text);
+        return;
+      }
+      // D-20261129-20: status only; `set` (and any URL argument) is refused before anything is read.
       const result = await runPrivateSolanaRpcCommand({ args, flags: parsed.flags, directory: runnerDirectory(),
         interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), write });
-      const ok = result.kind !== "outcome_unknown";
-      if (parsed.flags.json) reporter.json(jsonEnvelope({ ok, command: cmd, version: CLI_VERSION, data: result as unknown as JsonValue }));
+      // E5 M5: a version 2 (gateway) reply's JSON names Balchemy's gateway as the source and a stored endpoint only as unused (no host).
+      const { privateSolanaRpcGatewayJsonStatus } = await import("./runner/private-solana-rpc-settings.js");
+      const json = result.kind === "status" && result.gateway ? { kind: "status", status: privateSolanaRpcGatewayJsonStatus(result.status), gateway: result.gateway } : result;
+      if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION, data: json as unknown as JsonValue }));
+      // E5 M1: an unreadable saved file (new buys wait) is named with its remove command in the status lines themselves.
       else await write(formatPrivateSolanaRpcResult(result, args[0]!));
-      if (!ok) process.exitCode = 1;
       return;
     }
     case "runner trades": {
@@ -745,7 +752,8 @@ async function main(): Promise<void> {
       if (action !== "result" && action !== "model-status") ensureInteractive(`balchemy runner ${action}`);
       const { runnerDirectory } = await import("./runner/lifecycle.js");
       const { readPrivateBrainTarget } = await import("./runner/private-brain-client.js");
-      const { privateBrainErrorMessage, privateResultLines, readPrivateResult, readPrivateModelStatus, privateModelSummary, privateVaultSummary } = await import("./runner/private-brain-ui.js");
+      const { privateBrainErrorMessage, privateResultLines, readPrivateResult, readPrivateModelStatus, privateModelSummary, privateVaultSummary,
+        privateModelFailureLine } = await import("./runner/private-brain-ui.js");
       let target;
       try { target = readPrivateBrainTarget(runnerDirectory(), args[0]!); }
       catch {
@@ -762,7 +770,12 @@ async function main(): Promise<void> {
         if (!response.model) throw new TerminalError({ code: "RUNTIME_ERROR", title: "Invalid model status", cause: "The reply did not contain model state.", fix: "Inspect runner status.", exitCode: 1 });
         if (parsed.flags.json) reporter.json(jsonEnvelope({ ok: true, command: cmd, version: CLI_VERSION,
           data: { agentId: target.agentId, model: response.model, vault: response.vault } }));
-        else reporter.write(`${privateModelSummary(response.model)}\n${privateVaultSummary(response.vault)}\n`);
+        else {
+          // 0.13.0: the last failed model call's sentence (memory only, from engine_status; an older runner shows none).
+          const { readPrivateEngineStatus } = await import("./runner/private-brain-client.js");
+          const failure = privateModelFailureLine((await readPrivateEngineStatus(runnerDirectory(), target.agentId))?.model);
+          reporter.write(`${privateModelSummary(response.model)}\n${privateVaultSummary(response.vault)}\n${failure ? `${failure}\n` : ""}`);
+        }
       } else if (action === "result") {
         let response;
         try { response = await readPrivateResult(target, args[1]!); }

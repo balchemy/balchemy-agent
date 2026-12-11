@@ -22,38 +22,44 @@ import type { RunnerGuardrailsLimits } from "@balchemyai/agent-sdk";
 import type { PrivateGuardrailsUsageFacts } from "../runner/private-guardrails-text.js";
 import { COCKPIT_LIMITS_OVERRIDE, cockpitLimitsSummary, cockpitLimitsUsageLines } from "./cockpit-limits-text.js";
 
+/** 0.13.0 U4 (UX spec 6.1): the cleaned `/help` list, grouped; each line says what happens. The internal names are unchanged (closed list):
+ * `directive` is typed as /strategy, `limit` as /limits and `signals` as /sources; the old spellings stay accepted as hidden aliases
+ * (COCKPIT_COMMAND_ALIASES) and are never listed. A1 (owner decision of 22 Nov 2026): unfinished commands (/ask, /buy, /sell) are not
+ * listed or accepted until they work. */
 export const COCKPIT_COMMANDS = Object.freeze([
-  { name: "agents", usage: "/agents", help: "List your agents and switch (Ctrl+N); other agents keep running as they are" },
-  { name: "new", usage: "/new", help: "Add a new agent to the runner and set it up" },
-  { name: "pause", usage: "/pause", help: "Stop new buys now; stop-loss and take-profit exits keep running" },
-  { name: "resume", usage: "/resume", help: "Turn paused new buys back on (stays armed), or resume a stopped agent (card, typed RESUME)" },
-  { name: "stop", usage: "/stop", help: "Stop the agent now (exits stop too; warns first with open positions)" },
-  { name: "arm", usage: "/arm", help: "Arm live trading (card: checks, ARM and passphrase)" },
-  { name: "directive", usage: "/directive [change]", help: "Show the strategy; change opens the rules card (coach, typed CONFIRM)" },
-  { name: "limit", usage: "/limit [per-buy daily | trade X | day X | open]", help: "Show or set spend limits in SOL (lower: at once; higher: card; open: the unbreakable limits card)" },
-  { name: "budget", usage: "/budget [USD]", help: "Show or set the daily AI budget (lower: at once; higher: card)" },
-  // A1 (owner decision of 22 Nov 2026): unfinished commands (/ask, /buy, /sell) are not listed or accepted until they work.
-  { name: "model", usage: "/model", help: "Keep or change the AI model" },
-  { name: "signals", usage: "/signals", help: "Choose launchpad signal sources (Telegram and Discord: on your Hub page)" },
-  { name: "status", usage: "/status", help: "The runner and agent state" },
-  { name: "positions", usage: "/positions", help: "Open positions with cost, proceeds and realized PnL in SOL" },
-  { name: "checks", usage: "/checks", help: "Each token checked without a buy since the cockpit opened, and why" },
-  { name: "wallet", usage: "/wallet", help: "Trading wallet address, QR code and balance" },
-  { name: "backup", usage: "/backup", help: "Show your trading wallet's secret key again (card: your passphrase, typed fresh)" },
-  { name: "settings", usage: "/settings", help: "Settings (Ctrl+S)" },
-  { name: "lang", usage: "/lang [code]", help: "The language your agent replies in" },
-  { name: "help", usage: "/help", help: "Commands and shortcuts (?)" },
-  { name: "exit", usage: "/exit", help: "Leave the cockpit (the runner keeps running)" },
+  { name: "pause", group: "TRADING", usage: "/pause", help: "Stop new buys now. Sells and stop-loss keep running." },
+  { name: "resume", group: "TRADING", usage: "/resume", help: "Turn paused buys back on. After /stop it opens a card and asks you to type RESUME." },
+  { name: "stop", group: "TRADING", usage: "/stop", help: "Stop the agent now, sells and stop-loss too. Warns first when it has positions." },
+  { name: "arm", group: "TRADING", usage: "/arm", help: "Let the agent trade by itself. A card asks you to type ARM <agent> and your passphrase." },
+  { name: "directive", group: "YOUR SETUP", usage: "/strategy", help: "Show your strategy. /strategy change opens the card." },
+  { name: "limit", group: "YOUR SETUP", usage: "/limits", help: "Show your limits. /limits 0.1 0.5 sets Max per buy and Max per day. Lower works at once; higher opens a card." },
+  { name: "budget", group: "YOUR SETUP", usage: "/budget", help: "Show today's AI budget and use. /budget 5 sets it. Lower works at once; higher opens a card." },
+  { name: "model", group: "YOUR SETUP", usage: "/model", help: "Show or change the AI model." },
+  { name: "signals", group: "YOUR SETUP", usage: "/sources", help: "Choose where the agent looks for new tokens (Telegram and Discord sources: on your Hub page)." },
+  { name: "status", group: "WHAT IS HAPPENING", usage: "/status", help: "State, wallet, limits and today's numbers." },
+  { name: "positions", group: "WHAT IS HAPPENING", usage: "/positions", help: "The coins the agent holds." },
+  { name: "checks", group: "WHAT IS HAPPENING", usage: "/checks", help: "The last 100 tokens checked without a buy, and why." },
+  { name: "wallet", group: "WHAT IS HAPPENING", usage: "/wallet", help: "Trading wallet address, QR code and balance." },
+  { name: "agents", group: "THIS COMPUTER", usage: "/agents", help: "Switch to another agent." },
+  { name: "new", group: "THIS COMPUTER", usage: "/new", help: "Set up another agent." },
+  { name: "backup", group: "THIS COMPUTER", usage: "/backup", help: "Show your trading wallet's secret key again, to back it up. Asks your passphrase." },
+  { name: "settings", group: "THIS COMPUTER", usage: "/settings", help: "Reply language, price tolerance and the rows above." },
+  { name: "lang", group: "THIS COMPUTER", usage: "/lang", help: "Change the language your agent answers in." },
+  { name: "help", group: "THIS COMPUTER", usage: "/help", help: "This list." },
+  { name: "exit", group: "THIS COMPUTER", usage: "/exit", help: "Leave Balchemy. The runner keeps running." },
 ] as const);
 export type CockpitCommandName = typeof COCKPIT_COMMANDS[number]["name"];
 export interface CockpitSlash { name: CockpitCommandName; args: string[] }
-/** Kept from before K5b: the open card and the same-job chat controls. */
+/** 0.13.0 U4 (UX spec 6.2): the typed names that differ from the internal ones. /strategy, /limits and /sources are the listed names;
+ * /directive, /limit and /signals stay accepted (hidden, never in /help) with their usage and sub-forms unchanged. */
+export const COCKPIT_COMMAND_ALIASES: Readonly<Record<string, CockpitCommandName>> = Object.freeze({ strategy: "directive", limits: "limit", sources: "signals" });
+/** Kept from before K5b: the open card and the same-job chat controls (hidden: Ctrl+E opens the card; a waiting reply is read again by itself). */
 export const COCKPIT_CHAT_CONTROLS = ["card", "check", "retry"] as const;
+/** U4 (spec 6.1 KEYS). Ctrl+R stays a key but is named only in the offline notice (CARD_OFFLINE_NEXT), not here. */
 export const COCKPIT_SHORTCUTS = Object.freeze([
-  "Enter: send · PgUp/PgDn: scroll the conversation",
-  "Ctrl+E: open the card · Ctrl+S: settings · Ctrl+N: agents",
-  "?: this help (on an empty line) · Esc: close an overlay · Ctrl+Q: leave",
-  "Ctrl+R: start the runner again (only while it is not answering)",
+  "Enter send · Esc back · Ctrl+E switch between chat and card",
+  "? help · PgUp/PgDn scroll · Ctrl+S settings · Ctrl+N agents",
+  "Ctrl+Q or Ctrl+C leave (asks first)",
 ]);
 
 /** One typed line: a known command, an unknown one (shown as a notice, never sent to the model), or not a command (chat). */
@@ -64,7 +70,8 @@ export function parseSlashCommand(line: string): CockpitSlash | { unknown: strin
   const name = match?.[1];
   if (!match || !name) return { unknown: text.slice(0, 24) };
   if ((COCKPIT_CHAT_CONTROLS as readonly string[]).includes(name)) return undefined;
-  const known = COCKPIT_COMMANDS.find((item) => item.name === name);
+  const internal = Object.hasOwn(COCKPIT_COMMAND_ALIASES, name) ? COCKPIT_COMMAND_ALIASES[name]! : name;
+  const known = COCKPIT_COMMANDS.find((item) => item.name === internal);
   if (!known) return { unknown: `/${name}` };
   const args = (match[2] ?? "").split(/\s+/).filter(Boolean).slice(0, 4).map((value) => value.slice(0, 64));
   return { name: known.name, args };
@@ -95,9 +102,14 @@ export function cockpitLanguageNote(language: CockpitLanguage): string {
   return language === "auto" ? "" : `(Please reply in ${COCKPIT_LANGUAGES[language]}.)\n`;
 }
 
+/** U4 (spec 6.1): the commands by group (in list order), then the keys. */
 export function cockpitHelpLines(): string[] {
-  return ["Shortcuts", ...COCKPIT_SHORTCUTS.map((line) => `  ${line}`), "", "Commands (type them in the input line)",
-    ...COCKPIT_COMMANDS.map((item) => `  ${item.usage}  ${item.help}`)];
+  const groups: string[] = [];
+  for (const item of COCKPIT_COMMANDS) if (!groups.includes(item.group)) groups.push(item.group);
+  const width = Math.max(...COCKPIT_COMMANDS.map((item) => item.usage.length)) + 2;
+  return ["── HELP · Commands ──", ...groups.flatMap((group, index) => [...(index ? [""] : []), ` ${group}`,
+    ...COCKPIT_COMMANDS.filter((item) => item.group === group).map((item) => `   ${item.usage.padEnd(width)}${item.help}`)]),
+  "", " KEYS", ...COCKPIT_SHORTCUTS.map((line) => `   ${line}`)];
 }
 
 // ---- lower or raise ---------------------------------------------------------------------------------------------------
@@ -223,20 +235,21 @@ async function limitCommand(deps: CockpitCommandDeps, args: string[]): Promise<C
   const guarded = deps.guardrails ? await deps.guardrails().catch(() => undefined) : undefined;
   if (guarded) {
     if (args.length) return card({ kind: "guardrails" });
-    return lines(COCKPIT_LIMITS_OVERRIDE, `Safety limits: ${cockpitLimitsSummary(guarded.limits)}`,
+    return lines(COCKPIT_LIMITS_OVERRIDE, `Limits: ${cockpitLimitsSummary(guarded.limits)}`,
       ...cockpitLimitsUsageLines(guarded.limits, guarded.usage).map((row) => `${row.full ? "! " : "  "}${row.text}${row.full ? " (new buys wait)" : ""}`),
-      "Change them: /limit change (lower applies at once; higher asks your passphrase or a new wallet signature).");
+      "Change them: /limits change (lower applies at once; higher asks your passphrase or a new wallet signature).");
   }
   const current = await deps.limits();
-  if (!current) return lines("The spend limits could not be read right now. Nothing was changed.");
+  if (!current) return lines("Your limits could not be read right now. Nothing was changed.");
   const perTradeNow = capText(current.perTrade), dailyNow = capText(current.daily);
   if (!args.length) {
-    return lines(`Spend limits: ${perTradeNow ?? "not set"} per buy, ${dailyNow ?? "not set"} per UTC day (SOL).`,
+    // U4 (glossary 6): the fixed limit names.
+    return lines(`Limits: Max per buy ${capWords(current.perTrade)}, Max per day ${capWords(current.daily)} (the day resets at 00:00 UTC).`,
       // Stage K (TK2): the two kernel limits, shown as saved (D-20261128-06).
-      `Most in open trades: ${current.openTotal ? privateLamportsToSol(current.openTotal.lamports) : "no limit"}. Daily loss stop: `
+      `Max in open trades: ${current.openTotal ? privateLamportsToSol(current.openTotal.lamports) : "no limit"}. Daily loss stop: `
         + `${current.dailyLoss ? privateLamportsToSol(current.dailyLoss.lamports) : "no limit"}.`,
-      "Change: /limit <per-buy> <daily>, /limit trade <SOL> or /limit day <SOL>. Lower applies at once; higher opens a card."
-        + (deps.kernelLimits ? ` /limit open changes the most in open trades and the daily loss stop (raising or removing one ${PRIVATE_KERNEL_SESSION_PROOF_WORDS}).` : ""));
+      "Change: /limits <per-buy> <per-day>, /limits trade <SOL> or /limits day <SOL>. Lower applies at once; higher opens a card."
+        + (deps.kernelLimits ? ` /limits open changes Max in open trades and the daily loss stop (raising or removing one ${PRIVATE_KERNEL_SESSION_PROOF_WORDS}).` : ""));
   }
   // Stage K (TK2): the most in open trades and the daily loss stop are changed in their own card (the limits command's review and SET LIMITS).
   if (args.length === 1 && args[0] === "open") return card({ kind: "kernel_limits" });
@@ -246,25 +259,25 @@ async function limitCommand(deps: CockpitCommandDeps, args: string[]): Promise<C
   else if (args.length === 2) { perTrade = args[0]; daily = args[1]; }
   if (perTrade === undefined || daily === undefined) {
     return lines(args.length === 2 && (args[0] === "trade" || args[0] === "day")
-      ? "Both limits must be set once first: /limit <per-buy> <daily>." : "Use /limit <per-buy> <daily>, /limit trade <SOL> or /limit day <SOL>.");
+      ? "Both limits must be set once first: /limits <per-buy> <per-day>." : "Use /limits <per-buy> <per-day>, /limits trade <SOL> or /limits day <SOL>.");
   }
   const change = classifyLimits(current, perTrade, daily);
-  if (change === "invalid") return lines("Use SOL amounts up to 10 with at most 9 decimals (0.1), N% or none; the per-buy limit cannot be above the daily one.");
+  if (change === "invalid") return lines("Use SOL amounts up to 10 with at most 9 decimals (0.1), N% or none; Max per buy cannot be above Max per day.");
   if (change === "same") return lines("Those are the current limits. Nothing was changed.");
   if (change === "lower") return lines(await deps.lowerLimits(perTrade, daily, current.revision));
   return card({ kind: "limits_set", perTrade, daily });
 }
 async function budgetCommand(deps: CockpitCommandDeps, args: string[]): Promise<CockpitCommandOutcome> {
   const current = await deps.budget();
-  if (!current) return lines("The daily AI budget could not be read right now. Nothing was changed.");
+  if (!current) return lines("The AI budget could not be read right now. Nothing was changed.");
   if (!args.length) {
-    return lines(`Daily AI budget: ${formatPrivateModelUsd(current.limitMicroUsd)} per UTC day, ${formatPrivateModelUsd(current.spentMicroUsd)} spent today.`,
+    return lines(`AI budget: ${formatPrivateModelUsd(current.limitMicroUsd)} a day, ${formatPrivateModelUsd(current.spentMicroUsd)} used today (the day resets at 00:00 UTC).`,
       "Change: /budget <USD>. Lower applies at once; higher opens a card with the typed BUDGET confirmation.");
   }
   const usd = args[0]!.replace(/^\$/, "");
   const change = args.length === 1 ? classifyBudget(current.limitMicroUsd, usd) : "invalid";
   if (change === "invalid") return lines("Use a dollar amount from 0.10 to 1000 with at most two decimals, such as /budget 5.");
-  if (change === "same") return lines("That is the current daily AI budget. Nothing was changed.");
+  if (change === "same") return lines("That is the current AI budget. Nothing was changed.");
   if (change === "lower") return lines(await deps.lowerBudget(usd));
   return card({ kind: "budget", usd });
 }
@@ -285,36 +298,43 @@ async function stopCommand(deps: CockpitCommandDeps, state: CockpitCommandState)
 
 async function slippageCommand(deps: CockpitCommandDeps, value: string): Promise<CockpitCommandOutcome> {
   const sizing = await deps.sizing();
-  if (!sizing) return lines("No buy size is set yet (the setup card sets it), so there is no slippage to change.");
-  if (!/^[1-9][0-9]{0,4}$/.test(value)) return lines("Use a whole number of bps, such as 100 (= 1%).");
+  // U4 (glossary 10): "price tolerance"; the value is still typed in its stored unit (hundredths of a percent).
+  if (!sizing) return lines("No buy size is set yet (the setup card sets it), so there is no price tolerance to change.");
+  const unit = "Type the price tolerance in hundredths of a percent, as a whole number: 100 is 1%.";
+  if (!/^[1-9][0-9]{0,4}$/.test(value)) return lines(unit);
   const bps = Number(value);
   const change = classifySlippage(sizing.slippageBps, bps);
-  if (change === "invalid") return lines("Use a whole number of bps, such as 100 (= 1%).");
-  if (change === "same") return lines("That is the current slippage. Nothing was changed.");
+  if (change === "invalid") return lines(unit);
+  if (change === "same") return lines("That is the current price tolerance. Nothing was changed.");
   if (change === "lower") return lines(await deps.lowerSlippage(sizing.amountSol, bps, sizing.revision));
   return card({ kind: "sizing", amountSol: sizing.amountSol, slippageBps: bps, owner: true });
 }
 
 /** The Ctrl+S settings: each field follows the same rule (lower at once, higher through its card and typed confirmation; A2a: a lower
  * slippage also asks the trading-wallet passphrase, since exit sells reuse it). A1 rows and order
- * (KOKPIT-SPEC §6 rule 9) for the settings that exist today: AI model · Daily AI budget · Directive · Reply language · Advanced (slippage,
- * own RPC). Rows of features not built yet (guardrails, notifications, transfers out) are not shown. The `field` keys are unchanged. */
+ * (KOKPIT-SPEC §6 rule 9) for the settings that exist today: AI model · Daily AI budget · Directive · Reply language · Advanced (slippage).
+ * D-20261129-20 (0.13.0): there is no own-RPC row. Rows of features not built yet (guardrails, notifications, transfers out) are not shown.
+ * The `field` keys are unchanged. */
 export const COCKPIT_SETTINGS = Object.freeze([
   { field: "model", label: "AI model", hint: "Enter: keep or change (card)" },
-  { field: "budget", label: "Daily AI budget (USD)", hint: "Enter: type a new amount" },
-  // Stage K (TK2): every unbreakable limit viewed, and the most in open trades and the daily loss stop changed (card, typed SET LIMITS).
-  { field: "limits", label: "Unbreakable limits", hint: "Enter: view and change (card)" },
-  { field: "strategy", label: "Directive", hint: "Enter: write a new one (card, typed CONFIRM)" },
+  // U4 (spec 6.4, glossary): the row labels use the glossary names; the field keys are unchanged.
+  { field: "budget", label: "AI budget (USD a day)", hint: "Enter: type a new amount" },
+  // Stage K (TK2): every limit viewed, and Max in open trades and the daily loss stop changed (card, typed SET LIMITS).
+  { field: "limits", label: "Limits", hint: "Enter: view and change (card)" },
+  { field: "strategy", label: "Strategy", hint: "Enter: write a new one (card, typed CONFIRM)" },
   { field: "language", label: "Reply language", hint: "Enter: next language" },
-  { field: "slippage", label: "Advanced: slippage (bps, 100 = 1%)", hint: "Enter: type a new value" },
-  { field: "rpc", label: "Advanced: own Solana RPC", hint: "Enter: hidden field (card)" },
+  { field: "slippage", label: "Price tolerance (100 = 1%)", hint: "Enter: type a new value" },
 ] as const);
 export type CockpitSettingField = typeof COCKPIT_SETTINGS[number]["field"];
-/** Stage K (TK2): the Settings row of the unbreakable limits as saved (code-built; "?" is never shown for a stored value). */
+/** A limit as saved, in words: an amount in SOL, `no limit` (the owner's none) or `not set` (never answered). */
+function capWords(cap: PrivateCapSetting): string {
+  return cap.kind === "lamports" ? privateLamportsToSol(cap.lamports) : cap.kind === "none" ? "no limit" : "not set";
+}
+/** Stage K (TK2): the Settings row of the limits as saved (code-built; "?" is never shown for a stored value). U4: the fixed limit names. */
 export function cockpitUnbreakableSummary(limits: Pick<PrivateSpendLimitsView, "perTrade" | "daily" | "openTotal" | "dailyLoss">): string {
   const kernel = (cap: { lamports: string } | undefined): string => (cap ? privateLamportsToSol(cap.lamports) : "no limit");
-  return `${capText(limits.perTrade) ?? "not set"} per buy · ${capText(limits.daily) ?? "not set"} per day · open trades ${kernel(limits.openTotal)}`
-    + ` · daily loss stop ${kernel(limits.dailyLoss)}`;
+  return `Max per buy ${capWords(limits.perTrade)} · Max per day ${capWords(limits.daily)} · Max in open trades ${kernel(limits.openTotal)}`
+    + ` · Daily loss stop ${kernel(limits.dailyLoss)}`;
 }
 /** The next language in the closed list (the settings row cycles through it). */
 export function nextCockpitLanguage(language: CockpitLanguage): CockpitLanguage {
@@ -325,7 +345,6 @@ export async function applyCockpitSetting(field: CockpitSettingField, value: str
   switch (field) {
     case "model": return card({ kind: "model" });
     case "strategy": return card({ kind: "rules_edit" });
-    case "rpc": return card({ kind: "rpc_set" });
     case "limits": return card({ kind: "kernel_limits" });
     case "budget": return budgetCommand(deps, [value]);
     case "slippage": return slippageCommand(deps, value);
@@ -384,7 +403,7 @@ export async function runCockpitCommand(command: CockpitSlash, deps: CockpitComm
     case "budget": return budgetCommand(deps, args);
     case "directive":
       if (args[0] === "change" || args[0] === "edit") return card({ kind: "rules_edit" });
-      return lines(...await deps.directive(), "Change it: /directive change (the rules card: coach, stop-loss check and typed CONFIRM).");
+      return lines(...await deps.directive(), "Change it: /strategy change (opens the strategy card; you confirm there).");
     case "lang": {
       const code = args[0]?.toLowerCase();
       if (!code) return lines(`Reply language: ${COCKPIT_LANGUAGES[state.language]}.`, `Choose: /lang ${Object.keys(COCKPIT_LANGUAGES).join(" | ")}`);

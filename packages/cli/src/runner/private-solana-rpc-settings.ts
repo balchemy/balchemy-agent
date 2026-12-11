@@ -24,7 +24,9 @@ export interface PrivateSolanaRpcSetInput { operationId: string; expectedRevisio
 export interface PrivateSolanaRpcEndpointStatus {
   revision: number; host: string; transport: PrivateSolanaRpcEndpoint["transport"]; class: PrivateSolanaRpcEndpoint["class"]; updatedAt: number;
 }
-export interface PrivateSolanaRpcStatus { agentId: string; endpoint: PrivateSolanaRpcEndpointStatus | null }
+/** `unreadable` (0.13.0 E5 M1, gateway mode only): an endpoint file an older version wrote exists but cannot be read. Present only then
+ * (with `endpoint` null), so every other reply stays byte for byte what an older CLI parses. The owner's way out is `runner rpc remove`. */
+export interface PrivateSolanaRpcStatus { agentId: string; endpoint: PrivateSolanaRpcEndpointStatus | null; unreadable?: true }
 /** Owner decision of 17 Nov 2026: the class of the RPC an agent executes on. `balchemy_provided`: no owner endpoint of the owner
  * class is set and a pinned Balchemy grant (two providers, private-balchemy-rpc.ts) is held; an owner-configured endpoint keeps its
  * single-source behaviour. */
@@ -55,6 +57,11 @@ export function parsePrivateSolanaRpcSetInput(value: unknown): PrivateSolanaRpcS
   return Object.freeze({ operationId: value.operationId, expectedRevision: value.expectedRevision, url: value.url as string });
 }
 export function parsePrivateSolanaRpcStatus(value: unknown, agentId: string): PrivateSolanaRpcStatus {
+  if (isRecord(value) && Object.hasOwn(value, "unreadable")) {
+    exact(value, ["agentId", "endpoint", "unreadable"]);
+    if (value.agentId !== agentId || !isId(agentId) || value.endpoint !== null || value.unreadable !== true) fail("invalid_request");
+    return Object.freeze({ agentId, endpoint: null, unreadable: true });
+  }
   exact(value, ["agentId", "endpoint"]);
   if (value.agentId !== agentId || !isId(agentId)) fail("invalid_request");
   if (value.endpoint === null) return Object.freeze({ agentId, endpoint: null });
@@ -77,6 +84,13 @@ function view(agentId: string, record: RpcRecord | undefined): PrivateSolanaRpcS
   const endpoint = parsePrivateSolanaRpcEndpoint(record.url);
   return parsePrivateSolanaRpcStatus({ agentId, endpoint: { revision: record.revision, host: endpoint.host, transport: endpoint.transport,
     class: endpoint.class, updatedAt: record.updatedAt } }, agentId);
+}
+/** 0.13.0 E5 M5 (D-20261129-20): the `runner rpc status --json` view of a version 2 (gateway) reply. Balchemy's gateway is the source; an
+ * endpoint an older version stored is only reported as `unused` (or `unreadable`), never as a source and never with its host or class. */
+export interface PrivateSolanaRpcGatewayJsonStatus { agentId: string; source: "balchemy_gateway"; legacyEndpoint: "none" | "unused" | "unreadable" }
+export function privateSolanaRpcGatewayJsonStatus(status: PrivateSolanaRpcStatus): PrivateSolanaRpcGatewayJsonStatus {
+  return Object.freeze({ agentId: status.agentId, source: "balchemy_gateway",
+    legacyEndpoint: status.unreadable === true ? "unreadable" : status.endpoint ? "unused" : "none" });
 }
 export function privateSolanaRpcFiles(agentId: string): { snapshotFile: string; markerFile: string } {
   const stem = `solana-rpc-${createHash("sha256").update(agentId, "utf8").digest("hex")}`;
@@ -141,6 +155,34 @@ export class PrivateSolanaRpcSettings {
     const written = this.#read(agentId);
     if (!written || written.operationId !== next.operationId || written.revision !== next.revision) fail("state_unavailable");
     return { status: view(agentId, written), replayed: false };
+  }
+
+  /** 0.13.0 E5 M1 (gateway mode only; the daemon never routes RPC through the stored file there): the status with an unreadable file as the
+   * distinct `unreadable` state instead of a throw. Closing, an unknown agent and an unavailable store still throw. */
+  legacyStatus(agentId: string): PrivateSolanaRpcStatus {
+    this.#available(agentId);
+    try { return view(agentId, this.#read(agentId)); }
+    catch (error: unknown) {
+      if (error instanceof PrivateSolanaRpcSettingsError && error.code === "state_unavailable") return Object.freeze({ agentId, endpoint: null, unreadable: true });
+      throw error;
+    }
+  }
+  /** 0.13.0 E5 I1/M1 (gateway mode only): removes the endpoint file an older version stored, readable, unreadable or half written (the
+   * snapshot first, the marker last, so an interrupted removal reads as unreadable and a second one finishes it). Idempotent: `removed`
+   * is false when nothing was there. The authority seal is not touched: a sealed endpoint now reads as `rpc` looser until the owner
+   * re-seals. Never re-creates anything. */
+  remove(agentId: string): { removed: boolean; status: PrivateSolanaRpcStatus } {
+    this.#available(agentId);
+    const slot = this.#slots.get(agentId);
+    if (slot?.kind === "open") { try { slot.storage.close(); } catch { /* Removed regardless. */ } }
+    this.#slots.delete(agentId);
+    const files = privateSolanaRpcFiles(agentId);
+    let removed = false;
+    for (const name of [files.snapshotFile, files.markerFile]) {
+      try { fs.unlinkSync(path.join(this.#directory, name)); removed = true; }
+      catch (error: unknown) { if (!(isRecord(error) && error.code === "ENOENT")) fail("state_unavailable"); }
+    }
+    return { removed, status: this.legacyStatus(agentId) };
   }
 
   close(): void {

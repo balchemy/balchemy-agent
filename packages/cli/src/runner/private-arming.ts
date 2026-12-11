@@ -18,10 +18,11 @@
  * (or recovers) one approval for the current caps after every other precheck passes, `approval_poll` reads it; neither arms. The
  * check is re-run at `arm`, so an approval that stopped covering (caps raised, new binding) between review and arm refuses. */
 import { createHash, randomUUID } from "node:crypto";
-import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, toBehaviorRuleExitSnapshot, type BehaviorRuleExecutionOptions,
+import { deriveBehaviorRuleExecutionPolicy, isBehaviorRuleApprovalAutomatic, isBehaviorRuleRevisionExecutable, toBehaviorRuleExitSnapshot, type BehaviorRuleExecutionOptions,
   type BehaviorRuleExitSnapshot, type BehaviorRuleRevision, type BehaviorRules } from "@balchemyai/agent-rules";
 import { PRIVATE_RULE_LIVE_EXECUTION_OPTIONS } from "./private-typed-rules.js";
 import { privateJudgmentRevision } from "./private-judgment.js";
+import { PRIVATE_ADHOC_APPROVAL_HEADS, privateApprovalHeadArmable } from "./private-adhoc-arming.js";
 import type { RunnerAssessmentRequest, RunnerCapBasis } from "@balchemyai/agent-sdk";
 import type { PrivateAssessmentReceipt } from "./private-assessment.js";
 import { privateApprovalRequired, PRIVATE_EXECUTION_CAPABILITIES, type PrivateExecutionCapabilities } from "./private-execution-gate.js";
@@ -172,6 +173,9 @@ export interface PrivateArmingOptions {
    * its judgment execution seam). Absent: PRIVATE_RULE_LIVE_EXECUTION_OPTIONS, the production value; with the execution switch off it has
    * no `judgment.v1`, so a judgment head is refused `rules_not_executable`. */
   liveExecutionOptions?: BehaviorRuleExecutionOptions;
+  /** D-20261204-03 (option B) test-only seam: chat plans and one-off buys on, so an AI-mode approval head may arm (private-adhoc-arming.ts).
+   * Absent: PRIVATE_ADHOC_APPROVAL_HEADS (false while either switch is off). The host never passes it. */
+  adhocApprovalHeads?: boolean;
 }
 
 /** A2 T6: what arming reads of the guardrails (PrivateArmingOptions.readGuardrails). */
@@ -499,7 +503,8 @@ export class PrivateArming {
   }
 
   /** The confirmed-rules prerequisites of arming and of an entries resume, in arming's order: confirmed, compiled Solana rules
-   * with a stop-loss, an executable exit, not shadow mode, and no per-trade owner approval requirement. `exitsOnly`: arming's precheck and
+   * with a stop-loss, an executable exit, not shadow mode, and no per-trade owner approval requirement (except an AI-mode head under
+   * option B, D-20261204-03). `exitsOnly`: arming's precheck and
    * arm (A2 security F1, see #stopLossMissing). */
   #rules(agentId: string, exitsOnly = false): { revisionId: string; exit: PrivateArmingExit; revision: BehaviorRuleRevision; judgmentHeld: boolean } {
     const options = this.#options.liveExecutionOptions ?? PRIVATE_RULE_LIVE_EXECUTION_OPTIONS;
@@ -525,7 +530,12 @@ export class PrivateArming {
     if (judgmentHeld && !exitsOnly) refuse("judgment_guardrails_unsupported");
     if (privateJudgmentRevision(revision) && privateStopLossSource(revision) !== "owner_clause") this.#stopLossMissing(agentId, exitsOnly);
     if (policy.shadowMode) refuse("rules_shadow_mode");
-    if (privateApprovalRequired(policy.approval) || !isBehaviorRuleApprovalAutomatic(revision, options)) refuse("owner_approval_required");
+    // D-20261204-03 (option B): with chat plans and one-off buys on, an executable AI-mode head that only asks the owner's approval arms with
+    // entries on; it trades only one-off buys approved on their row (and exits): every signal is held before the model call
+    // (approval_before_trade) and the admission and the shared entry gate still refuse every signal and DCA buy (owner_approval_required).
+    if ((privateApprovalRequired(policy.approval) || !isBehaviorRuleApprovalAutomatic(revision, options))
+      && !(privateApprovalHeadArmable(revision, this.#options.adhocApprovalHeads ?? PRIVATE_ADHOC_APPROVAL_HEADS)
+        && isBehaviorRuleRevisionExecutable(revision, options))) refuse("owner_approval_required");
     return { revisionId: head.revisionId, exit, revision, judgmentHeld };
   }
 

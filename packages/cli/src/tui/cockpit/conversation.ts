@@ -7,6 +7,7 @@
  * panel of 36; 140 and wider a panel of 46 and conversation text capped at 90 columns. The screen never grows past 160. */
 import { displayWidth, sliceToWidth, truncateEnd, wrapText } from "../text-layout.js";
 import { safeParagraphs, safeText } from "./safe-text.js";
+import { watchLineFit } from "../../cockpit/cockpit-feed.js";
 import { COCKPIT_UNICODE_GLYPHS, type CockpitGlyphs, type CockpitRecordMark, type CockpitRole } from "./theme.js";
 
 export interface CockpitLayout {
@@ -74,7 +75,8 @@ export function entryRows(entry: ConversationEntry, layout: Pick<CockpitLayout, 
   const markRole = entry.mark ? MARK_ROLE[entry.mark] : undefined;
   const markWidth = markText ? displayWidth(markText) + 1 : 0;
   const room = Math.max(4, layout.textWidth - markWidth);
-  const paragraphs = safeParagraphs(entry.text);
+  // U5 (spec 5.6): an open watch line shortens before it wraps (its counts and times are never cut).
+  const paragraphs = safeParagraphs(entry.who === "feed" && entry.key.startsWith("feed:watch:") ? watchLineFit(entry.text, room, displayWidth) : entry.text);
   const lines = (paragraphs.length ? paragraphs : [""]).flatMap((piece) => (piece ? wrapText(piece, room) : [""]));
   const rows: ConversationRow[] = [];
   const indent = layout.gutter ? " ".repeat(COCKPIT_GUTTER) : ` ${glyphs.border} `;

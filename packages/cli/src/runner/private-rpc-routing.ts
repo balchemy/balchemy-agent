@@ -1,13 +1,15 @@
-/** A4a T6 (PLAN-A4A §4.4 with amendments F2, F7 and F8): the daemon's single RPC factory, out of daemon.ts so the routing is testable
+/** A4a T6 (PLAN-A4A §4.4 with amendments F2 and F7; F8 is moot since 0.13.0 ignores the stored endpoint in version 2): the daemon's single RPC factory, out of daemon.ts so the routing is testable
  * without a daemon. Every read of every reader of an agent goes through `rpcReader` (or its two narrower forms below), so the class
  * policy of private-solana-rpc-sources.ts applies everywhere.
  *
- * - Version 1 (`mode: "v1"`, PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED off): the daemon's former effectiveRpc and rpcReader, moved verbatim.
+ * - Version 1 (`mode: "v1"`, only with PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED off): the daemon's former effectiveRpc and rpcReader, moved verbatim.
  *   An owner-configured endpoint is one source; a held grant is the two Balchemy providers (`balchemy:<a>:<b>`); otherwise the owner's
  *   public endpoint (shadow only) or none. The resend height ignores the attempt's direction and the holder share is an entry-class
  *   reader of both providers, exactly as before except that (follow-up L3) its failures are never reported. No witness exists in this mode.
  * - Version 2 (`mode: "v2"`): a held gateway grant gives the class `balchemy_provided` (host `balchemy:gateway`) from the HELD grant
  *   alone, never from gateway or witness health, so an expired token or a gateway outage never takes the class (and the exits) away.
+ *   Without a grant there is no class and no reader. D-20261129-20 (0.13.0): an endpoint an older version stored for the owner is
+ *   ignored for every read and for the class (the file stays on disk for a rollback and is still read by the authority watermark).
  *   - `entry` and `exit` readers are the gateway (source a) with the witness (source b), the witness on the read's own lane and its proof
  *     runs pinned to one host (F5); the verified cache rides along for the swap preflight (F7). Only the gateway's failures reach the
  *     grant holder (a witness 403 never refreshes a grant).
@@ -24,14 +26,11 @@
  *   mint, so their failures never reach source health (no cooldown, no grant refresh): a hostile mint (an oversized or slow largest-accounts
  *   answer) cannot take Balchemy's sources away from the agent's other reads, exits included. A failed read leaves the share unknown, which
  *   holds the buy. The swap preflight, settlement, resend, release and exit readers report exactly as before.
- *   - F8: an owner-configured endpoint keeps its single source, except that an EXIT reader ignores it while a grant is held and the
- *     authority watermark does not seal that endpoint (`ownEndpointSealed`): a same-user process that plants an endpoint file cannot
- *     answer what an exit signs or settles. The class (effectiveRpc) is unchanged.
  * - Data phase 0a (PLAN-VERI-FAZ0 §3.2): `entryFactsReader` reads the token facts of an entry, each source's answer apart
- *   (getMultipleAccountsEach) and labelled for private-token-facts.ts: an owner-configured endpoint is its one source (`rpc_owner`);
- *   otherwise a held grant gives the entry-class reader, the two providers in version 1 (`rpc_dual`, the entry reader above) and the
- *   gateway with the witness's entry lane in version 2 (`rpc_gateway_witness`); without a grant there is none (a public shadow endpoint
- *   never answers an entry fact), so every fact stays unknown.
+ *   (getMultipleAccountsEach) and labelled for private-token-facts.ts: in version 1 an owner-configured endpoint is its one source
+ *   (`rpc_owner`), otherwise a held grant gives the entry-class reader of the two providers (`rpc_dual`, the entry reader above); in
+ *   version 2 a held grant gives the gateway with the witness's entry lane (`rpc_gateway_witness`). Without a grant there is none (a
+ *   public shadow endpoint never answers an entry fact), so every fact stays unknown.
  * - A4c (D1 = a): both gateway client sites (the dual reader's source `a` and the holder share) send the grant's per-request proof
  *   (`requestHeaders`), never the bearer token alone.
  * Never logs or displays a URL, a token or a witness host. */
@@ -43,7 +42,6 @@ import type { PrivateBalchemyGatewayAccess } from "./private-balchemy-gateway.js
 import type { PrivateSolanaWitnessRpc } from "./private-solana-rpc-witness.js";
 import type { PrivateEffectiveRpcStatus, PrivateSolanaRpcSettings } from "./private-solana-rpc-settings.js";
 import type { PrivateHolderShareReader } from "./private-holder-share.js";
-import type { PrivateAuthorityCheck, PrivateAuthorityCurrent } from "./private-authority-seal.js";
 
 /** The display host of a version 2 grant (no origin, path or provider). */
 export const PRIVATE_RPC_GATEWAY_DISPLAY_HOST = "balchemy:gateway";
@@ -68,12 +66,9 @@ export interface PrivateRpcRoutingV2 {
     | "lagPositives">;
   readonly witness: Pick<PrivateSolanaWitnessRpc, "reader" | "pinnedReaders">;
   readonly verifiedAccounts: PrivateVerifiedAccountsCache;
-  /** F8: true only while the agent's authority watermark seals exactly this owner endpoint URL (a throw counts as not sealed). Asked
-   * only for an exit reader of an agent that holds a grant (the daemon: privateRpcSealCovers over privateRpcSealProbe). */
-  ownEndpointSealed(agentId: string, url: string): boolean;
 }
 export interface PrivateRpcRoutingOptions {
-  /** The owner endpoint store (created on first use by the daemon). */
+  /** The owner endpoint store (created on first use by the daemon); read by version 1 only. */
   settings(): Pick<PrivateSolanaRpcSettings, "status" | "endpoint">;
   readonly balchemy: PrivateRpcRoutingV1 | PrivateRpcRoutingV2;
 }
@@ -84,34 +79,20 @@ export interface PrivateRpcRouting {
   rpcReader(agentId: string, readClass: PrivateRpcReadClass, height?: "max" | "min"): PrivateSolanaReader | undefined;
   /** The block height that bounds an attempt's identical resends and closes its relay (the lower height; F2 in version 2). */
   resendRpc(agentId: string, direction?: PrivateRpcAttemptDirection): Pick<PrivateSolanaReader, "getBlockHeight"> | undefined;
-  /** The settlement and proof reader of private-submission.ts: `readClass` when the call site names one, else `entry`. A4a F2/F8: in
-   * version 2 a SELL attempt's reads without a named class are exit-class (the witness exit lane, and an unsealed owner endpoint is
-   * ignored while a grant is held); a buy's stay entry-class. Version 1 ignores the direction. */
+  /** The settlement and proof reader of private-submission.ts: `readClass` when the call site names one, else `entry`. A4a F2: in
+   * version 2 a SELL attempt's reads without a named class are exit-class (the witness exit lane); a buy's stay entry-class. Version 1
+   * ignores the direction. */
   settlementRpc(agentId: string, readClass?: PrivateRpcReadClass, direction?: PrivateRpcAttemptDirection): PrivateSolanaReader | undefined;
   /** K1 holder share: getTokenSupply and getTokenLargestAccounts (F7 in version 2); data track DF1 adds getMultipleAccounts (the holder wallets' SOL). */
   holderShareReader(agentId: string): PrivateHolderShareReader | undefined;
   /** Owner decision of 23 Nov 2026 on the fresh review's C1 ("Tanık satış kilidini açsın"): the reader of the proofs about a BUY that may
    * free its wallet lock, the sell hold (private-submission.ts: the buy settlement, the stall release, a buy dispute's release). Version 2
-   * with PRIVATE_EXIT_WITNESS_DECIDES, a held grant and no owner endpoint only: an exit-class gateway+witness reader (the witness exit
+   * with PRIVATE_EXIT_WITNESS_DECIDES and a held grant only: an exit-class gateway+witness reader (the witness exit
    * lane), whose witness run alone may free that lock while the reservation still needs both runs. Undefined otherwise (version 1
    * always): the caller then reads settlementRpc exactly as before. */
   releaseRpc(agentId: string): PrivateSolanaReader | undefined;
-  /** Data phase 0a (PLAN-VERI-FAZ0 §3.2): the entry token-fact reader (see the header); undefined without an owner endpoint or a grant. */
+  /** Data phase 0a (PLAN-VERI-FAZ0 §3.2): the entry token-fact reader (see the header); undefined without a reader (see there). */
   entryFactsReader(agentId: string): PrivateEntryFactsReader | undefined;
-}
-
-/** F8: the watermark values that probe ONLY the `rpc` field (private-authority-seal.ts comparePrivateAuthority compares it by the URL's
- * keyed tag alone): this URL with neutral values everywhere else, whose own verdicts are never read. */
-export function privateRpcSealProbe(url: string): PrivateAuthorityCurrent {
-  return { caps: { perTrade: { kind: "unset" }, daily: { kind: "unset" }, perTradeBasis: null, dailyBasis: null }, sizing: null,
-    rules: { revisionId: null, approvalMode: null, parentRevisionId: null, headProposal: null }, rpc: { url }, model: null,
-    budget: { dailyLimitMicroUsd: 0 }, modelPrice: null, autonomy: { dailyCallLimit: 0 }, launchpads: { ids: [] } };
-}
-/** F8: true only when a valid seal verified and did not find the `rpc` field looser (the other fields of a probe are ignored). A missing
- * or invalid seal, a locked or missing wallet and an unreadable store are never covered. */
-export function privateRpcSealCovers(check: PrivateAuthorityCheck): boolean {
-  if (check.ok) return true;
-  return check.code === "authority_unsealed" && check.reason === "looser" && Array.isArray(check.looser) && !check.looser.includes("rpc");
 }
 
 /** Data phase 0a: an owner endpoint's facts reader, its one answer. */
@@ -131,7 +112,7 @@ function dualFactsReader(reader: PrivateSolanaReader | undefined, source: "rpc_d
 
 export function privateRpcRouting(options: PrivateRpcRoutingOptions): PrivateRpcRouting {
   const balchemy = options.balchemy;
-  return balchemy.mode === "v2" ? gatewayRouting(options.settings, balchemy) : providerRouting(options.settings, balchemy);
+  return balchemy.mode === "v2" ? gatewayRouting(balchemy) : providerRouting(options.settings, balchemy);
 }
 
 /** Version 1, verbatim from daemon.ts (0.9.0). */
@@ -186,54 +167,39 @@ function providerRouting(settings: PrivateRpcRoutingOptions["settings"], balchem
     } });
 }
 
-/** Version 2: the gateway grant with the witness (see the header). */
-function gatewayRouting(settings: PrivateRpcRoutingOptions["settings"], balchemy: PrivateRpcRoutingV2): PrivateRpcRouting {
+/** Version 2: the gateway grant with the witness (see the header). D-20261129-20 (0.13.0): an endpoint stored by an older version
+ * (solana-rpc-<sha>.json) is never read here: not for the class, an entry, an exit, a display, a resend, the holder share or the token
+ * facts. The file stays registered and readable (rollback, recover); only version 1 still reads it. */
+function gatewayRouting(balchemy: PrivateRpcRoutingV2): PrivateRpcRouting {
   const { access, witness, verifiedAccounts } = balchemy;
-  const effectiveRpc = (agentId: string): PrivateEffectiveRpcStatus => {
-    const own = settings().status(agentId).endpoint;
-    if (own?.class === "owner_configured") return { agentId, endpoint: own };
-    // From the HELD grant only (an expired token or a gateway outage keeps it): exits keep an executable class.
-    if (access.grant(agentId)) return { agentId, endpoint: { class: "balchemy_provided", host: PRIVATE_RPC_GATEWAY_DISPLAY_HOST, revision: 0 } };
-    return { agentId, endpoint: own };
-  };
-  /** F8; a throw counts as not sealed. */
-  const sealed = (agentId: string, url: string): boolean => {
-    try { return balchemy.ownEndpointSealed(agentId, url) === true; } catch { return false; }
-  };
-  /** `ownKept` (a buy's resend height, C1): an owner endpoint answers it whatever the class, exactly as the entry-class reader did. */
-  const reader = (agentId: string, readClass: PrivateRpcReadClass, height?: "max" | "min", resend = false, sellSettlement = false,
-    ownKept = false): PrivateSolanaReader | undefined => {
-    const own = settings().endpoint(agentId);
+  // From the HELD grant only (an expired token or a gateway outage keeps it): exits keep an executable class. No grant: none.
+  const effectiveRpc = (agentId: string): PrivateEffectiveRpcStatus => (access.grant(agentId)
+    ? { agentId, endpoint: { class: "balchemy_provided", host: PRIVATE_RPC_GATEWAY_DISPLAY_HOST, revision: 0 } } : { agentId, endpoint: null });
+  const reader = (agentId: string, readClass: PrivateRpcReadClass, height?: "max" | "min", resend = false, sellSettlement = false): PrivateSolanaReader | undefined => {
     const grant = access.grant(agentId);
-    // F8: an exit reader of an agent holding a grant ignores an owner endpoint the authority watermark does not seal.
-    if (own?.class === "owner_configured" && (ownKept || !(readClass === "exit" && grant && !sealed(agentId, own.url)))) return new PrivateSolanaRpc({ endpoint: own.url });
-    if (grant) {
-      // The display lane is the witness's alone: the gateway is never asked for it.
-      if (readClass === "display") return witness.reader("display");
-      const lane = readClass;
-      const gateway: PrivateDualSolanaSource = { id: "a", provider: "gateway", trust: "gateway",
-        // Final review M1: an exit's gateway reads time out well inside the blockhash window (entries keep the default).
-        // A4c (D1 = a): every gateway request carries the grant's proof of possession over its exact body.
-        rpc: new PrivateSolanaRpc({ endpoint: grant.endpoint, requestHeaders: grant.requestHeaders,
-          headers: grant.headers, ...(readClass === "exit" ? { timeoutMs: PRIVATE_EXIT_GATEWAY_TIMEOUT_MS } : {}) }),
-        // A reader built from an older grant never uses its token once a new grant is adopted.
-        available: () => access.grant(agentId) === grant && access.gatewayAvailable(agentId) };
-      // M3: each proof names its methods, so a host that serves them qualifies.
-      const witnessSource: PrivateDualSolanaSource = { id: "b", provider: "witness", trust: "witness", rpc: witness.reader(lane),
-        available: () => true, proofReaders: (methods) => witness.pinnedReaders(lane, methods) };
-      const lagPositives = access.lagPositives(agentId);
-      return new PrivateDualSolanaRpc({ readClass, ...(height ? { height } : {}), ...(resend ? { resend: true } : {}),
-        ...(sellSettlement && readClass === "exit" ? { sellSettlement: true } : {}), sources: [gateway, witnessSource],
-        verifiedAccounts, onFailure: access.gatewaySourceFailure(agentId), onDisagree: () => access.reportDisagreement(agentId),
-        ...(lagPositives ? { lagPositives } : {}) });
-    }
-    return own ? new PrivateSolanaRpc({ endpoint: own.url }) : undefined;
+    if (!grant) return undefined;
+    // The display lane is the witness's alone: the gateway is never asked for it.
+    if (readClass === "display") return witness.reader("display");
+    const lane = readClass;
+    const gateway: PrivateDualSolanaSource = { id: "a", provider: "gateway", trust: "gateway",
+      // Final review M1: an exit's gateway reads time out well inside the blockhash window (entries keep the default).
+      // A4c (D1 = a): every gateway request carries the grant's proof of possession over its exact body.
+      rpc: new PrivateSolanaRpc({ endpoint: grant.endpoint, requestHeaders: grant.requestHeaders,
+        headers: grant.headers, ...(readClass === "exit" ? { timeoutMs: PRIVATE_EXIT_GATEWAY_TIMEOUT_MS } : {}) }),
+      // A reader built from an older grant never uses its token once a new grant is adopted.
+      available: () => access.grant(agentId) === grant && access.gatewayAvailable(agentId) };
+    // M3: each proof names its methods, so a host that serves them qualifies.
+    const witnessSource: PrivateDualSolanaSource = { id: "b", provider: "witness", trust: "witness", rpc: witness.reader(lane),
+      available: () => true, proofReaders: (methods) => witness.pinnedReaders(lane, methods) };
+    const lagPositives = access.lagPositives(agentId);
+    return new PrivateDualSolanaRpc({ readClass, ...(height ? { height } : {}), ...(resend ? { resend: true } : {}),
+      ...(sellSettlement && readClass === "exit" ? { sellSettlement: true } : {}), sources: [gateway, witnessSource],
+      verifiedAccounts, onFailure: access.gatewaySourceFailure(agentId), onDisagree: () => access.reportDisagreement(agentId),
+      ...(lagPositives ? { lagPositives } : {}) });
   };
   const holderShareReader = (agentId: string): PrivateHolderShareReader | undefined => {
-    const own = settings().endpoint(agentId);
-    if (own?.class === "owner_configured") return new PrivateSolanaRpc({ endpoint: own.url });
     const grant = access.grant(agentId);
-    if (!grant) return own ? new PrivateSolanaRpc({ endpoint: own.url }) : undefined;
+    if (!grant) return undefined;
     const rpc = new PrivateSolanaRpc({ endpoint: grant.endpoint, headers: grant.headers, requestHeaders: grant.requestHeaders });
     // Follow-up L3: a failure is never reported to the grant holder (no cooldown, no refresh); the read only fails (the share unknown).
     const guarded = async <T>(call: () => Promise<T>): Promise<T> => {
@@ -252,22 +218,17 @@ function gatewayRouting(settings: PrivateRpcRoutingOptions["settings"], balchemy
     // F2: a sell's resend height is exit-class (`resend`: the gateway alone may answer it). C1 (owner decision of 23 Nov 2026): a buy's
     // closes its relay after a restart (arming waits for that) and only ever stops or continues identical resends of the same signed
     // bytes, so under D5 it is exit-class WITHOUT `resend`: the witness's height, or both within the tolerance (the lower), never the
-    // gateway's alone; an owner endpoint keeps answering it as before. With D5 off it needs both (entry). The lower height.
+    // gateway's alone. With D5 off it needs both (entry). The lower height.
     resendRpc: (agentId: string, direction?: PrivateRpcAttemptDirection) => (direction === "sell" ? reader(agentId, "exit", "min", true)
-      : PRIVATE_EXIT_WITNESS_DECIDES ? reader(agentId, "exit", "min", false, false, true) : reader(agentId, "entry", "min")),
+      : PRIVATE_EXIT_WITNESS_DECIDES ? reader(agentId, "exit", "min") : reader(agentId, "entry", "min")),
     // F2/F8: a sell attempt's proof reads (the F2 landing release) are exit-class; a buy's, and every unknown direction, entry-class.
     // M2: a sell's exit-class settlement reader takes the witness's finalized transaction as it is (D5 extended to the whole sell).
     settlementRpc: (agentId: string, readClass?: PrivateRpcReadClass, direction?: PrivateRpcAttemptDirection) =>
       reader(agentId, readClass ?? (direction === "sell" ? "exit" : "entry"), undefined, false, direction === "sell"),
     holderShareReader,
     // C1: an exit-class gateway+witness reader for the buy proofs that may free a buy's wallet lock; undefined (the settlement reader
-    // decides, as before) with D5 off, without a grant, or with an owner endpoint.
-    releaseRpc: (agentId: string) => (PRIVATE_EXIT_WITNESS_DECIDES && access.grant(agentId) && settings().endpoint(agentId)?.class !== "owner_configured"
-      ? reader(agentId, "exit") : undefined),
-    // Data phase 0a: the owner endpoint alone (an entry keeps it, F8 is about exits), else the gateway with the witness's entry lane.
-    entryFactsReader: (agentId: string) => {
-      const own = settings().endpoint(agentId);
-      if (own?.class === "owner_configured") return ownerFactsReader(new PrivateSolanaRpc({ endpoint: own.url }));
-      return access.grant(agentId) ? dualFactsReader(reader(agentId, "entry"), "rpc_gateway_witness") : undefined;
-    } });
+    // decides, as before) with D5 off or without a grant.
+    releaseRpc: (agentId: string) => (PRIVATE_EXIT_WITNESS_DECIDES && access.grant(agentId) ? reader(agentId, "exit") : undefined),
+    // Data phase 0a: the gateway with the witness's entry lane, else none.
+    entryFactsReader: (agentId: string) => (access.grant(agentId) ? dualFactsReader(reader(agentId, "entry"), "rpc_gateway_witness") : undefined) });
 }

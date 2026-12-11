@@ -23,6 +23,13 @@ export const DEFAULT_MODEL_BUDGET_DAILY_MICRO_USD = 5_000_000;
 /** $0.10 .. $1000.00 per UTC day. */
 export const MIN_MODEL_BUDGET_DAILY_MICRO_USD = 100_000;
 export const MAX_MODEL_BUDGET_DAILY_MICRO_USD = 1_000_000_000;
+/** D-20261205-04 (2): the share of the daily AI limit always kept for the owner's chat (basis points). A code constant like the review keep
+ * (PRIVATE_REVIEW_KEEP_BPS): nothing is stored, so the budget record keeps its shape. Only signal decisions leave it (check `signal`). */
+export const PRIVATE_CHAT_KEEP_BPS = 2000;
+/** The micro-USD of `dailyLimitMicroUsd` kept for the owner's chat (rounded down). */
+export function privateChatKeepMicroUsd(dailyLimitMicroUsd: number): number {
+  return Math.floor(dailyLimitMicroUsd * PRIVATE_CHAT_KEEP_BPS / 10_000);
+}
 const MAX_OPEN_RESERVATIONS = 16;
 const MAX_CALL_MICRO_USD = 1_000_000_000_000;
 const MAX_SPENT_MICRO_USD = 1_000_000_000_000_000;
@@ -220,23 +227,32 @@ export class PrivateModelBudget {
 
   /** Read-only admission check of one estimate, for a caller that wants to hold work before any other side effect. Delivery 3b T10:
    * `keepMicroUsd` (default 0, exactly as before) is kept for position reviews: a call that fits the limit but not the limit minus the keep
-   * is refused `review_budget_reserved`; one above the limit itself is still `model_budget_exhausted`. */
-  check(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0): PrivateModelBudgetCheck {
+   * is refused `review_budget_reserved`; one above the limit itself is still `model_budget_exhausted`.
+   * 0.13.0 (D-20261205-04 (2)) `signal`: an autonomous signal decision also leaves PRIVATE_CHAT_KEEP_BPS of the limit for the owner's chat.
+   * Precedence of the two keeps (additive, never overlapping): a position review may use the whole limit; the owner's chat, setup and plan
+   * calls the limit minus the review keep (as before); a signal decision the limit minus the review keep minus the chat keep. A signal call
+   * that reaches into the review keep is refused `review_budget_reserved` (as before); one that reaches only into the chat keep is refused
+   * `model_budget_exhausted` (the signal share is used up). */
+  check(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0, signal = false): PrivateModelBudgetCheck {
     this.#available(agentId);
     if (!count(estimateMicroUsd, MAX_CALL_MICRO_USD) || !count(keepMicroUsd, MAX_MODEL_BUDGET_DAILY_MICRO_USD)) fail("invalid_request");
     const now = this.#now();
     const record = this.#read(agentId) ?? initialRecord(this.#options.localProfileId, agentId, now);
     if (now < record.clockHighWaterMs) return { allowed: false, reason: "clock_rollback", dailyLimitMicroUsd: record.policy.dailyLimitMicroUsd };
     const current = rolled(record, now);
+    const limit = current.policy.dailyLimitMicroUsd;
     const used = current.spentMicroUsd + reserved(current) + estimateMicroUsd;
-    if (used > current.policy.dailyLimitMicroUsd) return { allowed: false, reason: "model_budget_exhausted", dailyLimitMicroUsd: current.policy.dailyLimitMicroUsd };
-    return keepMicroUsd > 0 && used > current.policy.dailyLimitMicroUsd - keepMicroUsd
-      ? { allowed: false, reason: "review_budget_reserved", dailyLimitMicroUsd: current.policy.dailyLimitMicroUsd } : { allowed: true };
+    if (used > limit) return { allowed: false, reason: "model_budget_exhausted", dailyLimitMicroUsd: limit };
+    if (keepMicroUsd > 0 && used > limit - keepMicroUsd) return { allowed: false, reason: "review_budget_reserved", dailyLimitMicroUsd: limit };
+    // D-20261205-04 (2): an autonomous signal decision (`signal`) also leaves the owner's chat keep; it reads as this agent's signal share of
+    // today's budget being used up (an existing stored hold reason, no new one).
+    return signal && used > limit - keepMicroUsd - privateChatKeepMicroUsd(limit)
+      ? { allowed: false, reason: "model_budget_exhausted", dailyLimitMicroUsd: limit } : { allowed: true };
   }
 
-  /** Durably reserves the estimate before the provider call, or refuses without any provider call (`keepMicroUsd` as check). */
-  reserve(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0): string {
-    const check = this.check(agentId, estimateMicroUsd, keepMicroUsd);
+  /** Durably reserves the estimate before the provider call, or refuses without any provider call (`keepMicroUsd` and `signal` as check). */
+  reserve(agentId: string, estimateMicroUsd: number, keepMicroUsd = 0, signal = false): string {
+    const check = this.check(agentId, estimateMicroUsd, keepMicroUsd, signal);
     if (!check.allowed) fail(check.reason, check.dailyLimitMicroUsd);
     const now = this.#now();
     const record = rolled(this.#read(agentId) ?? initialRecord(this.#options.localProfileId, agentId, now), now);

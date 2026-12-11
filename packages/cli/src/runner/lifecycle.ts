@@ -373,8 +373,8 @@ function unchangedInventory(directory: string, saved: Map<string, fs.Stats>): vo
   }
 }
 
-/** Any accepting listener, including one that never replies, prevents recovery. */
-async function requireRefusedSocket(socketPath: string): Promise<void> {
+/** Any accepting listener, including one that never replies, prevents recovery (and a set-aside: set-aside.ts). */
+export async function requireRefusedSocket(socketPath: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     let settled = false;

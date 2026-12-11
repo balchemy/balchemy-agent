@@ -191,9 +191,9 @@ export type RunnerLandingReleaseReason = typeof RUNNER_LANDING_RELEASE_REASONS[n
  * while the dispute is open (submission_unresolved), so gate_refused never claims an automatic retry. */
 export function runnerLandingReleaseRetry(reason: RunnerLandingReleaseReason): string {
   if (reason === "wire_blockhash_mismatch") return "permanent: the stored bytes do not match their blockhash; never retried, owner review";
-  if (reason === "gate_refused") return "retried only while armed on your own RPC; a disarmed bot cannot re-arm while this dispute is open, owner review";
-  if (reason === "stall_grace") return "the blockhash expired on your RPC; checked again after 30 minutes";
-  if (reason === "buy_landed") return "permanent: your RPC showed it landed; nothing is released and it is not checked again in this run, waiting for Balchemy";
+  if (reason === "gate_refused") return "retried only while armed on Balchemy's Solana connection; a disarmed bot cannot re-arm while this dispute is open, owner review";
+  if (reason === "stall_grace") return "the blockhash expired on the Solana connection; checked again after 30 minutes";
+  if (reason === "buy_landed") return "permanent: the Solana connection showed it landed; nothing is released and it is not checked again in this run, waiting for Balchemy";
   return "retried automatically while armed";
 }
 /** SF2 (7d86a880:docs/product/drafts/M3-SF1-SF2-HISTORY-AND-RESERVATION-DESIGN.md, R2): why the runner has not yet proven, on its own RPC,

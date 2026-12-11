@@ -8,10 +8,17 @@ import type { PrivateTradingWalletTransport } from "./private-trading-keystore-c
 import { isPrivateBrainText, parsePrivateBrainRequest, type PrivateBrainBinding, type PrivateBrainChatCreateRequest, type PrivateBrainErrorCode,
   type PrivateBrainJob, type PrivateBrainModelState, type PrivateBrainVaultState, type PrivateBrainRequest, type PrivateBrainResponse } from "./private-brain-protocol.js";
 import { PRIVATE_CHAT_PLAN_REFUSAL_TEXT, privateChatPlanView, type PrivateChatPlanView } from "./private-chat-plans.js";
+import type { PrivateBrainEngineStatus } from "./private-brain-protocol.js";
+import { privateProviderFailureText } from "./private-provider-failure.js";
 
 export type PrivateBrainTransport = (socketPath: string, input: PrivateBrainRequest) => Promise<PrivateBrainResponse>;
 export const PRIVATE_CHAT_POLL_MS = 1000;
-export const PRIVATE_CHAT_POLL_LIMIT = 30;
+/** 0.13.0: 90 reads of a running job (about 90 s), so the 30 s chat call bound, its one corrective retry and a research call fit before
+ * polling pauses. Reads while the job is still queued are not counted here (PRIVATE_CHAT_QUEUED_POLL_LIMIT). */
+export const PRIVATE_CHAT_POLL_LIMIT = 90;
+/** 0.13.0 U3 (D-20261205-04, B1): a chat waits queued behind at most the signal check running now; these reads (about 150 s) cover that
+ * check, so with the running reads above the worst case of about 240 s is read to its end before polling pauses. */
+export const PRIVATE_CHAT_QUEUED_POLL_LIMIT = 150;
 export const PRIVATE_CHAT_BOUNDARY = "Rule drafts: review and confirm in runner rules. Trading and arming unavailable.";
 export function privateBrainBinding(target: PrivateBrainTarget): PrivateBrainBinding {
   return { channel: "private_brain", version: 1, id: randomUUID(), localProfileId: target.localProfileId,
@@ -47,6 +54,11 @@ export function privateBrainErrorMessage(code: PrivateBrainErrorCode): string {
 export function privateModelSummary(model: PrivateBrainModelState): string {
   return model.state === "locked" ? `Model locked · revision ${model.revision}`
     : `Model configured: ${model.provider} / ${model.model} · revision ${model.revision} · ${model.source === "vault" ? `saved revision ${model.vaultRevision}` : "temporary"} · provider checked per request`;
+}
+/** 0.13.0: the model status line of the last failed model call (its local label's owner sentence), or undefined when the last call answered. */
+export function privateModelFailureLine(model: PrivateBrainEngineStatus["model"] | undefined): string | undefined {
+  if (!model || model.lastFailure === null || model.at === null) return undefined;
+  return `Last AI call failed at ${new Date(model.at).toISOString().slice(11, 16)} UTC: ${privateProviderFailureText(model.lastFailure)}`;
 }
 export function privateVaultSummary(vault: PrivateBrainVaultState): string {
   return vault.saved === "unavailable" ? "Encrypted storage unavailable. Existing records are preserved."
@@ -173,6 +185,8 @@ interface ChatDependencies {
    * against the same daily AI budget), saying so; a second failure is shown. Never on an unknown outcome or any other failure. */
   retryInvalidOnce?: boolean;
 }
+/** 0.13.0 U3 (runner B1): a new chat message the runner did not take because another message of the agent is still being answered. */
+export const PRIVATE_CHAT_BUSY_TEXT = "Your agent is still answering another message, so this one was not sent. Send it again when that reply arrives.";
 export const PRIVATE_CHAT_RETRYING_TEXT = "Your agent's reply was not valid; trying once more…";
 export const PRIVATE_CHAT_RETRY_FAILED_TEXT = "Your agent could not produce a valid reply, also after one more try. Nothing was changed. Send the message again, or say it differently.";
 /** Ephemeral attachment only: no files, model keys, cancellation or new-job recovery. */
@@ -188,6 +202,10 @@ export class PrivateChatSession {
   private disposed = false;
   private busy = false;
   private reads = 0;
+  /** U3: how many of `reads` saw the job still queued. */
+  private queuedReads = 0;
+  /** U3: the intent is being sent for the first time (a fresh job ID nothing else has sent), so a busy answer means it was not taken. */
+  private fresh = false;
   private readonly retryInvalidOnce: boolean;
   /** F15: the owner's message of the current job and whether its one automatic retry was already used. */
   private asked?: { text: string; retried: boolean };
@@ -221,14 +239,14 @@ export class PrivateChatSession {
     if (secret) { this.update({ notice: privateSecretRefusal(secret) }); return; }
     this.asked = { text, retried: false };
     this.intent = Object.freeze({ ...privateBrainBinding(this.target), action: "chat_create", jobId: randomUUID(), text });
-    this.reads = 0;
+    this.reads = 0; this.queuedReads = 0; this.fresh = true;
     this.update({ phase: "pending", job: undefined, jobId: this.intent.jobId, notice: "Submitting this job…", retryAllowed: false });
     await this.sendIntent();
   }
   /** F15: one more job (a new job ID) for the same message after a terminal invalid_result. Scheduled, because it starts from inside a read. */
   private retryInvalid(text: string): void {
     this.intent = Object.freeze({ ...privateBrainBinding(this.target), action: "chat_create", jobId: randomUUID(), text });
-    this.reads = 0;
+    this.reads = 0; this.queuedReads = 0; this.fresh = true;
     this.update({ phase: "pending", job: undefined, jobId: this.intent.jobId, notice: PRIVATE_CHAT_RETRYING_TEXT, retryAllowed: false });
     if (this.timer) this.unschedule(this.timer);
     this.timer = this.schedule(() => { this.timer = undefined; void this.sendIntent(); }, 0);
@@ -236,16 +254,24 @@ export class PrivateChatSession {
   private async sendIntent(): Promise<void> {
     if (this.disposed || this.busy || !this.intent) return;
     this.busy = true;
-    try { this.accept(await this.transport(this.target.socketPath, this.intent)); }
+    const fresh = this.fresh; this.fresh = false;
+    try { this.accept(await this.transport(this.target.socketPath, this.intent), fresh); }
     catch {
       this.update({ phase: "unknown", notice: "Acknowledgement lost. Checking this same job ID…", retryAllowed: false });
       this.busy = false;
       if (!this.disposed) await this.check();
     } finally { this.busy = false; }
   }
-  private accept(response: PrivateBrainResponse): void {
+  private accept(response: PrivateBrainResponse, fresh = false): void {
     if (this.disposed) return;
     if (!response.ok) {
+      // 0.13.0 U3 (runner B1): busy to the first send of a fresh job ID means another message of this agent is still being answered and
+      // this one was not taken; nothing is pending for it, so the chat is ready for the next send at once (never blocked until /check or
+      // /retry). A busy read, or a busy to a resend (the same job may be preparing), keeps the earlier handling.
+      if (response.error === "busy" && fresh) {
+        this.intent = undefined; this.asked = undefined;
+        this.update({ phase: "ready", job: undefined, jobId: undefined, notice: PRIVATE_CHAT_BUSY_TEXT, retryAllowed: false }); return;
+      }
       const canRetry = response.error === "job_not_found" && Boolean(this.intent);
       this.update({ phase: canRetry || response.error === "state_unavailable" ? "unknown" : "blocked", notice: privateBrainErrorMessage(response.error), retryAllowed: canRetry }); return;
     }
@@ -255,8 +281,9 @@ export class PrivateChatSession {
     }
     if (job.state === "queued" || job.state === "running") {
       this.update({ phase: "pending", job, notice: `Job ${job.state}. Closing the terminal only detaches.`, retryAllowed: false });
-      if (this.reads >= PRIVATE_CHAT_POLL_LIMIT) {
-        this.update({ phase: "waiting", notice: "Polling paused after 30 reads. Use /check to read this job again." });
+      if (job.state === "queued" && this.reads > this.queuedReads) this.queuedReads++;
+      if (this.reads - this.queuedReads >= PRIVATE_CHAT_POLL_LIMIT || this.queuedReads >= PRIVATE_CHAT_QUEUED_POLL_LIMIT) {
+        this.update({ phase: "waiting", notice: `Polling paused after ${PRIVATE_CHAT_POLL_LIMIT} reads. Use /check to read this job again.` });
       } else {
         if (this.timer) this.unschedule(this.timer);
         this.timer = this.schedule(() => { this.timer = undefined; void this.check(true); }, PRIVATE_CHAT_POLL_MS);
@@ -283,7 +310,7 @@ export class PrivateChatSession {
   async check(automatic = false): Promise<void> {
     if (this.disposed || this.busy || !this.view.jobId) return;
     if (this.timer) { this.unschedule(this.timer); this.timer = undefined; }
-    if (!automatic) this.reads = 0;
+    if (!automatic) { this.reads = 0; this.queuedReads = 0; }
     this.reads++; this.busy = true;
     try { this.accept(await readPrivateResult(this.target, this.view.jobId, this.transport)); }
     catch { this.update({ phase: "unknown", notice: "The local result is unavailable. Keep the job ID; /check only reads it. No replacement job was submitted.", retryAllowed: false }); }

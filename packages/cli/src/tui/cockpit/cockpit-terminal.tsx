@@ -3,15 +3,16 @@
  * and the chat screen stays mounted while a card runs, so nothing drops to plain readline any more.
  * The only exception is `suspend`: the model fallback for a runner without encrypted storage still opens LocalRunnerChat's own screen,
  * so this app is unmounted first and mounted again afterwards (two Ink apps never share the terminal). */
-import React, { useEffect, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Box, Text, render, useInput, useStdout } from "ink";
 import { CardHost, type CardIo } from "./card-host.js";
-import { CardFrame, cardFrameRows, cardLook } from "./card-view.js";
+import { CardFrame, cardFrameRows, cardLook, LEAVE_SETUP_STATE, leaveKey, leaveRows, type LeaveView } from "./card-view.js";
+
 import { CockpitScreen, type CockpitScreenProps } from "./CockpitScreen.js";
 import { enterInteractiveScreen, leaveInteractiveScreen, openInteractiveTerminal, type InteractiveTerminal } from "../terminal-session.js";
 import { gutterRows } from "./conversation.js";
 import { processCockpitTheme } from "./theme.js";
-import type { CockpitChatExit } from "../../cockpit/cockpit-flow.js";
+import { COCKPIT_NO_CHAT_YET, type CockpitChatExit } from "../../cockpit/cockpit-flow.js";
 
 export type CockpitChatProps = Omit<CockpitScreenProps, "onExit" | "host">;
 type ScreenStream = Parameters<typeof enterInteractiveScreen>[0];
@@ -51,12 +52,27 @@ export function SetupFrame({ host, onQuit }: { host: CardHost; onQuit?: () => vo
     return () => { stdout.off("resize", resize); };
   }, [stdout]);
   const snap = useSyncExternalStore(host.subscribe, host.snapshot, host.snapshot);
-  // A card owns every key; without one there is nothing to type into yet (the step is working).
-  // With no card open (the runner starting, the version check), Ctrl+C or Ctrl+Q stops balchemy as an interrupt would.
-  useInput((value, key) => { if (!host.key(value, key) && key.ctrl && (value === "c" || value === "q")) onQuit?.(); });
+  // U1: Ctrl+C or Ctrl+Q asks first (the leave confirmation); leaving stops balchemy as an interrupt would (every card's cleanups run).
+  const [leaving, setLeaving] = useState<LeaveView>();
+  const leavingRef = useRef<LeaveView | undefined>(undefined);
+  const setLeave = (next: LeaveView | undefined) => { leavingRef.current = next; setLeaving(next); };
+  // A card owns every other key; without one there is nothing to type into yet (the step is working). Steps 1 to 5 run before the chat
+  // exists, so Ctrl+E says from which step the agent answers.
+  useInput((value, key) => {
+    const current = leavingRef.current;
+    if (current) {
+      const next = leaveKey(current, value, key);
+      if (next === "leave") { setLeave(undefined); onQuit?.(); } else setLeave(next === "stay" ? undefined : next);
+      return;
+    }
+    if (key.ctrl && (value === "c" || value === "q")) { setLeave({ state: LEAVE_SETUP_STATE, runner: false, dropped: host.active(), typed: "" }); return; }
+    if (key.ctrl && value === "e" && host.active()) { host.notify(COCKPIT_NO_CHAT_YET); return; }
+    host.key(value, key);
+  });
   const width = Math.max(40, Math.min(160, size.width)), height = Math.max(12, size.height);
   const theme = processCockpitTheme();
-  const card = snap.card ? cardFrameRows(snap.card, width, Math.max(7, height - 6), (view) => host.viewport(snap.card!.id, view), cardLook(theme)) : [];
+  const card = leaving ? leaveRows(leaving, width)
+    : snap.card ? cardFrameRows(snap.card, width, Math.max(7, height - 6), (view) => host.viewport(snap.card!.id, view), cardLook(theme)) : [];
   const footer = card.length ? [] : [" Working on the setup. A card opens here when a step needs you."];
   const room = Math.max(1, height - 2 - card.length - footer.length);
   const lines = snap.rows.flatMap((row) => [...gutterRows("Balchemy", row.text, width), ""]).slice(-room);
@@ -74,7 +90,7 @@ export function SetupFrame({ host, onQuit }: { host: CardHost; onQuit?: () => vo
 interface ShellStore { subscribe(listener: () => void): () => void; chat(): CockpitChatProps | undefined }
 function CockpitShell({ store, host, onExit, onQuit }: { store: ShellStore; host: CardHost; onExit(exit: CockpitChatExit): void; onQuit(): void }): React.ReactElement {
   const chat = useSyncExternalStore(store.subscribe, store.chat, store.chat);
-  return chat ? <CockpitScreen key={chat.target.agentId} {...chat} host={host} onExit={onExit} /> : <SetupFrame host={host} onQuit={onQuit} />;
+  return chat ? <CockpitScreen key={chat.target.agentId} {...chat} host={host} onExit={onExit} onQuit={onQuit} /> : <SetupFrame host={host} onQuit={onQuit} />;
 }
 
 export function createCockpitTerminal(options: CockpitTerminalOptions = {}): CockpitTerminal {
@@ -124,6 +140,8 @@ export function createCockpitTerminal(options: CockpitTerminalOptions = {}): Coc
     secret: (question) => { mount(); return host.io.secret(question); },
     edit: (question, initial) => { mount(); return host.io.edit(question, initial); },
     review: (text, question) => { mount(); return host.io.review(text, question); },
+    question: (label, options) => { mount(); return host.io.question(label, options); },
+    step: (step) => { host.io.step(step); },
     agent: (agentId) => { host.io.agent(agentId); },
     card: (meta) => { mount(); return host.io.card(meta); },
   };

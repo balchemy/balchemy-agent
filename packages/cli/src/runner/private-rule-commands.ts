@@ -21,6 +21,8 @@ import { parsePrivateRuleRequest, parsePrivateRuleResponse, isRuleDigest, isRule
   type PrivateRuleRequest, type PrivateRuleData } from "./private-rule-protocol.js";
 import { exactKeys, isId, isRecord } from "./protocol.js";
 import { PRIVATE_EXECUTION_CAPABILITIES } from "./private-execution-gate.js";
+import { privateJudgmentRevision } from "./private-judgment.js";
+import { PRIVATE_ADHOC_APPROVAL_HEADS } from "./private-adhoc-arming.js";
 import { parsePrivateChangeEntries, privateChangeEntriesLines, PRIVATE_CHANGE_UNSAVED_TEXT, type PrivateChangeEntries } from "./private-change-entries.js";
 import { isTrustedPrivateRuleContext, privateRuleApprovalContext, privateRuleCanonicalReadings, privateRuleContextReadings, privateRuleDefaultContext,
   privateRuleJudgmentContext, privateRuleReadingsContext,
@@ -53,7 +55,7 @@ export interface RulePrompt {
  * 23 Nov 2026: a review that shows such a line BLOCKS the confirmation (no typed phrase is asked, nothing is sent). */
 export const PRIVATE_RULE_REVIEW_UNDESCRIBED = "A rule this review cannot describe yet: ";
 export const PRIVATE_RULE_UNDESCRIBED_BLOCKED = "These rules contain a rule this review cannot describe in plain words (named above), so they cannot be "
-  + "confirmed here. Nothing was changed. Write the directive without that part; the full rule document stays reviewable outside the cockpit "
+  + "confirmed here. Nothing was changed. Write the strategy without that part; the full rule document stays reviewable outside the cockpit "
   + "with the runner's rules command.";
 /** Delivery 3a-1 (M9): the owner text of a confirm refused with `positions_open` (switching to AI mode while armed or with a trade open). */
 export const PRIVATE_RULE_JUDGMENT_POSITIONS_OPEN_TEXT = "Close or sell your open positions and disarm first; AI mode only watches in this version.";
@@ -62,7 +64,8 @@ export const PRIVATE_RULE_JUDGMENT_POSITIONS_OPEN_TEXT = "Close or sell your ope
 export const PRIVATE_RULE_JUDGMENT_STOP_REQUIRED_TEXT = "Close or sell your open positions first, or write your own worst-case loss stop into these rules: AI mode needs it to keep automatic exits on your open positions, and an AI-mode rule without it is not accepted while any position is open.";
 /** D-20261129-30 (review A F-2): the owner text of a confirm refused with `judgment_disarm_required` (an AI-mode strategy change of an armed
  * agent; nothing was held or saved, so new buys and exits run as before). */
-export const PRIVATE_RULE_JUDGMENT_DISARM_TEXT = "This agent is armed, so an AI-mode strategy is not saved now: disarm first, then START. "
+// 0.13.0 U4 (UX spec 6.2): the cockpit way back to Not armed is /stop (no new command).
+export const PRIVATE_RULE_JUDGMENT_DISARM_TEXT = "This agent is armed, so an AI-mode strategy is not saved now. Stop trading first: type /stop, then /resume (it returns the agent to not armed), then open the card again. "
   + "Nothing was changed; the agent keeps running with its current strategy and settings.";
 /** D-20261129-29 (N1): the owner text of a confirm refused with `judgment_guardrails_open` (an AI-mode strategy change in guardrails mode
  * while a position or trade is open). The mode may come from a guardrails record that is unreadable or not sealed, so never "signed". */
@@ -257,6 +260,28 @@ const APPROVAL_TEXT: Readonly<Record<PrivateRuleApprovalView, string>> = Object.
   approval_required: "approval required (an armed agent cannot trade; in-app approval is not available yet)",
   automatic_within_limits: "automatic within your per-trade and daily caps (no per-trade approval)",
 });
+/** Conformance review 5 (D-20261204-03, option B): while PRIVATE_ADHOC_APPROVAL_HEADS is on, an AI-mode revision that asks before each trade
+ * arms and trades the one-off buys the owner approves on their row in the chat (with their exits); its signals are held. A Rules-only one
+ * still cannot trade while armed (arming refuses it), so its words are unchanged. `ai`: the revision is in AI mode (privateJudgmentRevision). */
+export function privateRuleApprovalText(view: PrivateRuleApprovalView, ai: boolean, adhocHeads = PRIVATE_ADHOC_APPROVAL_HEADS): string {
+  if (view === "approval_required" && ai && adhocHeads) {
+    return "approval required (new tokens from your sources are held; an armed agent trades only the one-off buys you approve on their row in "
+      + "the chat, and their exits)";
+  }
+  return APPROVAL_TEXT[view];
+}
+/** Conformance review 5 and N9: the review's line when an AI-mode revision asks for approval again while one-off buys are on. */
+export const PRIVATE_RULE_APPROVAL_AGAIN_AI_TEXT = "This revision requires trade approval again: new tokens from your sources are held, and an armed agent "
+  + "trades only the one-off buys you approve in the chat.\n";
+/** Conformance review 5: what turning approval on means, per mode (the Rules-only words are unchanged). */
+export function privateRuleApprovalOnLines(agentId: string, ai: boolean, adhocHeads = PRIVATE_ADHOC_APPROVAL_HEADS): string[] {
+  if (ai && adhocHeads) {
+    return [`Turning trade approval on means ${agentId} will not buy by itself: new tokens from its sources are held. Armed, it trades only the one-off buys you `
+      + "approve on their row in the chat, and their exits; exits keep running."];
+  }
+  return [`Turning trade approval on means ${agentId} will not trade automatically: arming is refused while approval applies.`,
+    "If the agent is armed now, new entries pause while this is saved and stay paused, because approval then applies; exits keep running."];
+}
 function yesNo(value: boolean): string { return value ? "yes" : "no"; }
 function approvalLines(rules: BehaviorRules): string[] {
   return [`  Confirm before every trade: ${yesNo(rules.personality.confirmBeforeTrade)}`,
@@ -268,7 +293,8 @@ function approvalDiff(proposal: RuleProposal, head: BehaviorRuleRevision | null)
   const before = head ? privateRuleApproval(head.compiled, head.rules) : null;
   const after = privateRuleApproval(proposal.compilation.compiled, proposal.compilation.rules);
   const changes = privateRuleDiff(head?.rules ?? null, proposal.compilation.rules);
-  const lines = [`Trade approval: ${before ? APPROVAL_TEXT[before] : "no confirmed rules"} -> ${APPROVAL_TEXT[after]}`];
+  const lines = [`Trade approval: ${before && head ? privateRuleApprovalText(before, privateJudgmentRevision(head)) : "no confirmed rules"} -> `
+    + privateRuleApprovalText(after, privateJudgmentRevision(proposal.compilation))];
   if (head) lines.push(`Before (revision ${head.revision}):`, ...approvalLines(head.rules));
   lines.push("After:", ...approvalLines(proposal.compilation.rules));
   if (proposal.input.kind === "approval") {
@@ -502,10 +528,12 @@ export async function runPrivateRuleCommand(options: RuleCommandOptions): Promis
           : "Arming is not available in this version (it has no automatic stop-loss exits), so nothing buys automatically yet.", ""].join("\n"));
     } else if (proposal.input.kind === "approval") {
       phrase = `APPROVAL ON ${proposal.input.agentId}`; alternates = [];
-      await options.write([`Turning trade approval on means ${proposal.input.agentId} will not trade automatically: arming is refused while approval applies.`,
-        "If the agent is armed now, new entries pause while this is saved and stay paused, because approval then applies; exits keep running.", ""].join("\n"));
+      await options.write([...privateRuleApprovalOnLines(proposal.input.agentId, privateJudgmentRevision(proposal.compilation)), ""].join("\n"));
     } else if (before === "automatic_within_limits" && after !== "automatic_within_limits") {
-      await options.write(options.review ? "This revision requires trade approval again, so arming refuses while it applies.\n"
+      // Conformance review 5: in AI mode with one-off buys on, an approval head still arms (for approved one-off buys only).
+      await options.write(options.review ? (privateJudgmentRevision(proposal.compilation) && PRIVATE_ADHOC_APPROVAL_HEADS
+        ? PRIVATE_RULE_APPROVAL_AGAIN_AI_TEXT
+        : "This revision requires trade approval again, so arming refuses while it applies.\n")
         : `This revision requires trade approval again. To trade automatically within your caps later: balchemy runner rules ${proposal.input.agentId} ${proposal.input.chain} approval off\n`);
     }
     // F16: only the operation phrase (CONFIRM and its code) forgives surrounding spaces; APPROVAL OFF/ON stays exact.

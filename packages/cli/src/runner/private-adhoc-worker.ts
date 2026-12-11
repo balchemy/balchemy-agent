@@ -44,10 +44,11 @@ import type { PrivateDcaEvidence, PrivateDcaEvidenceResult } from "./private-dca
 import type { PrivateGuardrailsEntryState } from "./private-effective-plan.js";
 import { privateChatPlanBuyLamports, privateChatPlanBuyRow, PRIVATE_CHAT_PLAN_REFUSAL_TEXT, type PrivateChatPlanApprovalGrant,
   type PrivateChatPlanRecord, type PrivateChatPlanRefusal } from "./private-chat-plans.js";
-import { privateAdhocBuyDigest, type PrivateAdhocBuy, type PrivateAdhocBuyChange,
+import { privateAdhocBuyDigest, PRIVATE_ADHOC_BUY_STATES, type PrivateAdhocBuy, type PrivateAdhocBuyChange,
   type PrivateAdhocStore } from "./private-adhoc-store.js";
 import { privateAdhocGatePlan, type PrivateAdhocBuildInput } from "./private-adhoc-build.js";
 import { privateChatExitHoldOf, type PrivateChatExitHold } from "./private-chat-exits.js";
+import type { PrivateAdhocRowOutcome, PrivateAdhocRowOutcomeState } from "./private-brain-protocol.js";
 
 /** While a yes is taken or waiting, the drain polls this often (a yes counts for at most 2 minutes). */
 export const PRIVATE_ADHOC_POLL_MS = 2_000;
@@ -94,22 +95,22 @@ export const PRIVATE_ADHOC_CODE_TEXT = Object.freeze({
   adhoc_recovery_pending: "An interrupted one-off buy is being resolved from the journal first; it is never sent again.",
   adhoc_plan_invalid: "The plan of this one-off buy could not be read correctly, so nothing was bought.",
   adhoc_buy_changed: "This one-off buy's record changed before it was signed, so nothing was signed.",
-  adhoc_amount_changed: "Your per-buy amount or strategy changed after you saw the SOL amount on the card, so nothing was bought. Send your message again for a new plan.",
+  adhoc_amount_changed: "Your buy size or strategy changed after you saw the SOL amount on the card, so nothing was bought. Send your message again for a new plan.",
   adhoc_amount_unbound: "The card did not show a SOL amount for this buy, so it is never bought. Send your message again for a new plan.",
-  adhoc_above_per_buy: "This buy is above your most per buy, so it is not bought (it is never lowered). Send your message again with a smaller amount.",
-  adhoc_daily_cap_required: "A one-off buy needs a daily spend limit in SOL, so nothing was bought.",
+  adhoc_above_per_buy: "This buy is above your Max per buy, so it is not bought (it is never lowered). Send your message again with a smaller amount.",
+  adhoc_daily_cap_required: "A one-off buy needs your Max per day in SOL, so nothing was bought.",
   adhoc_head_not_ai: "A one-off buy from chat is available only while your confirmed strategy is in AI mode, so nothing was bought.",
   adhoc_row_invalid: "This step is not a buy of this plan's own coin, so nothing was bought.",
   adhoc_filters: "A one-off buy that must also pass your strategy's filters is not available, so nothing was bought.",
   adhoc_rules_not_executable: "Your confirmed strategy cannot be used for a buy here, so nothing was bought.",
-  adhoc_sizing_missing: "Your per-buy amount and slippage are not set, so nothing was bought.",
+  adhoc_sizing_missing: "Your buy size and price tolerance are not set, so nothing was bought.",
   adhoc_buy_unsettled: "The one-off buy's outcome is still being recorded; its position opens right after.",
   adhoc_buy_mismatch: "The landed one-off buy does not match its own record, so its position was not opened automatically: check it in your wallet.",
   adhoc_buy_missing: "The record of this landed one-off buy is gone, so its position was not opened automatically: check it in your wallet.",
   adhoc_avoid_listed: "This coin is on your never-buy list, so the one-off buy was not made.",
   // Review R3-8: the slippage the row showed is bound like its amount.
-  adhoc_slippage_unbound: "The card did not show the slippage for this buy, so it is never bought. Send your message again for a new plan.",
-  adhoc_slippage_changed: "Your slippage setting changed after you saw it on the card, so nothing was bought. Send your message again for a new plan.",
+  adhoc_slippage_unbound: "The card did not show the price tolerance for this buy, so it is never bought. Send your message again for a new plan.",
+  adhoc_slippage_changed: "Your price tolerance changed after you saw it on the card, so nothing was bought. Send your message again for a new plan.",
 } satisfies Record<PrivateAdhocCode, string>);
 /** The owner text of a reason this worker records (its own codes, the approval refusals as `approval:<code>`), or the code's words. */
 export function privateAdhocReasonText(reason: string): string {
@@ -205,6 +206,10 @@ export interface PrivateAdhocWorkerOptions {
   now?(): number; pollMs?: number;
 }
 export interface PrivateAdhocWorkerStatus { reason: string | null }
+/** 0.13.0 B3: every stored buy state is a row outcome state (compile-time check; private-brain-protocol.ts PRIVATE_ADHOC_ROW_OUTCOME_STATES). */
+const BUY_STATES_ARE_ROW_STATES: readonly PrivateAdhocRowOutcomeState[] = PRIVATE_ADHOC_BUY_STATES;
+void BUY_STATES_ARE_ROW_STATES;
+const ENDED_LIMIT = 64;
 interface Taken { grant: PrivateChatPlanApprovalGrant; planId: string; stepId: string }
 
 export class PrivateAdhocWorker implements PrivateExecutionAdhocStep {
@@ -212,7 +217,38 @@ export class PrivateAdhocWorker implements PrivateExecutionAdhocStep {
   readonly #recovered = new Set<string>();
   readonly #taken = new Map<string, Taken>();
   readonly #reasons = new Map<string, string | null>();
+  /** 0.13.0 B3: why a taken yes ended in this daemon run (agent, plan and step), memory only, the newest ENDED_LIMIT. */
+  readonly #ended = new Map<string, { reason: string | null; at: number }>();
   constructor(options: PrivateAdhocWorkerOptions) { this.#options = options; }
+  #endTaken(agentId: string, taken: Taken): void {
+    const key = `${agentId}\u0000${taken.planId}\u0000${taken.stepId}`;
+    this.#ended.delete(key); this.#ended.set(key, { reason: this.#reasons.get(agentId) ?? null, at: this.#now() });
+    while (this.#ended.size > ENDED_LIMIT) { const oldest = this.#ended.keys().next().value; if (oldest === undefined) break; this.#ended.delete(oldest); }
+    if (this.#taken.get(agentId) === taken) this.#taken.delete(agentId);
+  }
+  /** 0.13.0 B3: every approved row of one plan with its outcome (read-only, local only): stored buy records first, then a yes still
+   * waiting, then one that ended in this run without a record. A record read that fails throws (the caller answers state_unavailable). */
+  outcomes(agentId: string, planId: string): readonly PrivateAdhocRowOutcome[] {
+    const rows: PrivateAdhocRowOutcome[] = this.#options.store.read(agentId).filter((item) => item.planId === planId)
+      .map((item) => Object.freeze({ stepId: item.stepId, state: item.state, reason: item.reason, attemptKey: item.attemptKey, updatedAt: item.updatedAt }));
+    const known = new Set(rows.map((item) => item.stepId));
+    const taken = this.#taken.get(agentId);
+    let pending: readonly { planId: string; stepId: string }[] = [];
+    try { pending = this.#options.enabled ? this.#options.approvals.pending(agentId) : []; } catch { pending = []; }
+    for (const item of [...(taken ? [{ planId: taken.planId, stepId: taken.stepId }] : []), ...pending]) {
+      if (item.planId !== planId || known.has(item.stepId)) continue;
+      known.add(item.stepId);
+      rows.push(Object.freeze({ stepId: item.stepId, state: "waiting", reason: taken?.stepId === item.stepId && taken.planId === planId
+        ? this.#reasons.get(agentId) ?? null : null, attemptKey: null, updatedAt: null }));
+    }
+    for (const [key, item] of this.#ended) {
+      const [agent, plan, stepId] = key.split("\u0000");
+      if (agent !== agentId || plan !== planId || stepId === undefined || known.has(stepId)) continue;
+      known.add(stepId);
+      rows.push(Object.freeze({ stepId, state: "ended", reason: item.reason, attemptKey: null, updatedAt: item.at }));
+    }
+    return Object.freeze(rows);
+  }
   get pollMs(): number { return this.#options.pollMs ?? PRIVATE_ADHOC_POLL_MS; }
   #now(): number { return (this.#options.now ?? Date.now)(); }
   #note(agentId: string, reason: string | null): void { this.#reasons.set(agentId, reason === null ? null : code(reason)); }
@@ -247,6 +283,12 @@ export class PrivateAdhocWorker implements PrivateExecutionAdhocStep {
     } catch { return false; }
   }
 
+  /** 0.13.0 B1: true only while a yes is taken or waiting to be taken (the drain runs this step before queued signal intents). Never throws. */
+  approvalWaiting(agentId: string): boolean {
+    if (this.#taken.has(agentId)) return true;
+    try { return this.#options.enabled && this.#options.approvals.pending(agentId).length > 0; } catch { return false; }
+  }
+
   /** Step 0 (synchronous, never throws). */
   #reconcile(agentId: string): void {
     const o = this.#options;
@@ -278,7 +320,12 @@ export class PrivateAdhocWorker implements PrivateExecutionAdhocStep {
   /** One drain's one-off buy work for the agent. Never throws. */
   async step(agentId: string, gates: PrivateExecutionSharedGates, signal: AbortSignal): Promise<void> {
     // A throw ends a taken yes (no buy, fail closed): a buy already written is resolved from the journal by the next drain.
-    try { await this.#step(agentId, gates, signal); } catch { this.#taken.delete(agentId); this.#note(agentId, "adhoc_unavailable"); }
+    try { await this.#step(agentId, gates, signal); }
+    catch {
+      const taken = this.#taken.get(agentId);
+      this.#note(agentId, "adhoc_unavailable");
+      if (taken) this.#endTaken(agentId, taken); else this.#taken.delete(agentId);
+    }
   }
   async #step(agentId: string, gates: PrivateExecutionSharedGates, signal: AbortSignal): Promise<void> {
     const o = this.#options;
@@ -298,7 +345,7 @@ export class PrivateAdhocWorker implements PrivateExecutionAdhocStep {
     }
     const outcome = await this.#attempt(agentId, taken, gates, signal);
     // A refusal that only means "not yet" keeps the yes for the next poll (it is re-checked there); anything else ends it.
-    if (outcome !== "retry" || signal.aborted) this.#taken.delete(agentId);
+    if (outcome !== "retry" || signal.aborted) this.#endTaken(agentId, taken);
   }
   /** The yes still counts (a refusal code otherwise). */
   #approval(taken: Taken): string | null {

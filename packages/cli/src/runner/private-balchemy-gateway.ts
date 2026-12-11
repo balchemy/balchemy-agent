@@ -3,8 +3,8 @@
  * the compiled origin and path only; its answers count as availability, never as proof: every signature-determining read is checked
  * against the witness (private-solana-rpc-witness.ts), which this module never touches.
  *
- * - The whole v2 path is behind PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED (shipped false). While it is off the daemon builds the version 1
- *   PrivateBalchemyRpcAccess (private-balchemy-rpc.ts, unchanged) and nothing here runs.
+ * - The whole v2 path is behind PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED (on since 0.13.0, D-20261205-01/02). Off, the daemon would build
+ *   the version 1 PrivateBalchemyRpcAccess (private-balchemy-rpc.ts, unchanged) and nothing here would run.
  * - Lifecycle as version 1: fetched only while the agent holds its live runtime lease, held IN MEMORY only (never written, logged or
  *   sent anywhere but the gateway), single flight per agent, spaced at least PRIVATE_BALCHEMY_RPC_MIN_SPACING_MS, refreshed at
  *   `refreshAfter`. Backoff: 429 the server's Retry-After (at least 10 s); 503 `rpc_access_unavailable`, an upgrade-required answer, a
@@ -42,9 +42,11 @@ import { PrivateRpcLagPositives, type PrivateRpcLagTracker, type PrivateRpcSourc
 import { PrivateSolanaRpcError, type PrivateSolanaRpcErrorCode } from "./private-solana-rpc.js";
 import type { PrivateWitnessStatus } from "./private-solana-rpc-witness.js";
 
-/** The enforcement constant (PLAN-A4A §4.1). False: the version 1 grant and its two providers, byte for byte, and no witness egress.
- * The daemon may turn v2 on for a test through its own option only; nothing at runtime (env, file, IPC) can set it. */
-export const PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED: boolean = false;
+/** The enforcement constant (PLAN-A4A §4.1, T11). True (0.13.0, D-20261205-01 (1) and D-20261205-02): every agent's Solana RPC is the
+ * version 2 grant (Balchemy's gateway checked against the witness); an endpoint an older version stored is never read (private-rpc-routing.ts).
+ * False would mean the version 1 grant and its two providers, byte for byte, and no witness egress (the backend has closed version 1, so
+ * no runner could arm). Nothing at runtime (env, file, IPC) can change it; a test reaches version 2's seams through the daemon's option. */
+export const PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED: boolean = true;
 /** Owner decision D4 (23 Nov 2026): the SDK's contract constants, never a second literal. */
 export const PRIVATE_BALCHEMY_RPC_GATEWAY_ORIGIN: string = RUNNER_RPC_GATEWAY_ORIGIN;
 export const PRIVATE_BALCHEMY_RPC_GATEWAY_PATH: string = RUNNER_RPC_GATEWAY_PATH;

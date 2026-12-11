@@ -25,8 +25,13 @@ import { privateSignalJobId, validatePrivateSignalReceipt, privateSignalAssessme
   privateSignalAssessmentFailure, privateSignalAssessmentEvidence, type PrivateSignalReceiptInput, type PrivateSignalJob,
   type PrivateSignalHoldReason, type PrivateSignalResult, type PrivateSignalAssessment, type PrivateAssessmentFailureReason } from "./private-signal-job.js";
 import { assetRef, PRIVATE_RESEARCH_TOKEN_FACTS_ENABLED, privateCandidateReportRequest } from "./private-research-evidence.js";
-import { evaluatePrivateOuterPrefilter, privateBoundReportSymbol, privateBoundReportTokenFacts, privateOuterSignalDigest,
+import { evaluatePrivateOuterPrefilter, privateBoundReportSymbol, privateBoundReportTokenFacts, privateOuterSignalDigest, privateRuleShapeHold,
   type PrivateOuterSignal } from "./private-outer-decision.js";
+import { privateAvoidOutcome, privateEntryFacts, privateLaunchObservedAtMs, privateTypedEntryFails } from "./private-typed-rules.js";
+import { PrivateResearchError } from "./private-research.js";
+import type { PrivateResearchPacing } from "./private-research-pacer.js";
+import type { PrivateBrainEngineStatus } from "./private-brain-protocol.js";
+import { classifyPrivateProviderFailure, privateProviderFailureText, type PrivateProviderFailureLabel } from "./private-provider-failure.js";
 import { requestPrivateSignalDecision, privateSignalDecisionMessages, privateSignalDecisionMessagesV2, privateSignalDecisionMessagesV3, PrivateSignalModelError,
   PRIVATE_SIGNAL_DECISION_MAX_TOKENS, type PrivateSignalDecisionFact, type PrivateSignalDecisionLimits } from "./private-signal-decision.js";
 import { PRIVATE_JUDGMENT_CAPABILITIES, PRIVATE_JUDGMENT_SIZE_BPS_V2, privateJudgmentLamportsSol, privateJudgmentReadingsOn, privateJudgmentRevision,
@@ -65,7 +70,7 @@ import type { PrivateEntryFactsReader } from "./private-rpc-routing.js";
 import { privateDcaEvidence, type PrivateDcaEvidenceResult } from "./private-dca.js";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_EXITS_ENABLED, PRIVATE_CHAT_PLAN_APPROVAL_WORD, PRIVATE_CHAT_PLANS_ENABLED, PrivateChatPlanStore, PrivateChatPlanStoreError,
+import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_EXITS_ENABLED, PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS, PRIVATE_CHAT_PLAN_APPROVAL_WORD, PRIVATE_CHAT_PLANS_ENABLED, PrivateChatPlanStore, PrivateChatPlanStoreError,
   privateChatPlanApprovalCheck, privateChatPlanBuyBasisOf, privateChatPlanResearchRequest, privateChatPlanView, requestPrivateChatPlanSummary, runPrivateChatInterpret,
   type PrivateChatPlanApproval, type PrivateChatPlanApprovalGrant, type PrivateChatPlanConfirm, type PrivateChatPlanRecord, type PrivateChatPlanRefusal,
   type PrivateChatPlanBuyBasis } from "./private-chat-plans.js";
@@ -74,11 +79,21 @@ import { PRIVATE_CHAT_EXIT_MAX_POSITIONS, PrivateChatExitHoldError, PrivateChatE
   type PrivateChatExitKeys, type PrivateChatExitSealed,
   type PrivateChatPositionInstruction } from "./private-chat-exits.js";
 import type { PrivateAdhocBuy } from "./private-adhoc-store.js";
+import { privateRevisionApprovalRequired } from "./private-adhoc-arming.js";
 import type { PrivatePosition } from "./private-positions.js";
+import { splitSetupLine, type SetupLine } from "./setup-guide.js";
 
-interface Active { jobId: string; abort: AbortController; kind?: "signal"; started?: boolean }
+/** `done` (a signal receipt being recorded only): settles when that receipt's preparation ends, so an owner chat waits for it (B1). */
+interface Active { jobId: string; abort: AbortController; kind?: "signal"; started?: boolean; done?: Promise<void> }
+/** 0.13.0 B1 (D-20261205-04): how long an owner chat_create waits for a signal receipt of the same agent being recorded (a short local write)
+ * instead of answering busy; well under the client's 3 s request deadline (private-brain-client.ts). */
+const PRIVATE_CHAT_RECEIPT_WAIT_MS = 1_500;
+/** 0.13.0 B4 (N-1): how many plans' approval-window anchors this daemon run keeps (oldest dropped first). */
+const PLAN_ANCHOR_LIMIT = 256;
 /** Freshness limits shared with guard() and the prefilter's maximumSignalAgeMs; the assessment never spends the last margin. */
 const SIGNAL_MAX_AGE_MS = 300_000;
+/** 0.13.0: the part of a signal's age budget its research wait leaves for the research call itself (up to 20 s) and the decision. */
+const PRIVATE_SIGNAL_RESEARCH_RESERVE_MS = 60_000;
 const ASSESSMENT_MAX_MS = 20_000;
 const ASSESSMENT_MARGIN_MS = 2_000;
 /** The time bound of one setup interpret (its model call and the corrective retry together); the client waits 70 s for the answer. */
@@ -99,7 +114,10 @@ function allowanceHold(error: unknown): SignalHold {
 export interface PrivateBrainServiceOptions extends PrivateBrainStoreOptions {
   readState(agentId: string): RunnerAgentState | undefined;
   /** Production transport returns the pinned acquisition receipt for local persistence. */
-  researchReceipt?(agentId: string, request: RunnerResearchRequest, signal: AbortSignal): Promise<PrivateResearchReceipt>;
+  /** 0.13.0: `pacing` (a launchpad signal's wait bound and budget block, private-research-pacer.ts); absent, the pacer's defaults. */
+  researchReceipt?(agentId: string, request: RunnerResearchRequest, signal: AbortSignal, pacing?: PrivateResearchPacing): Promise<PrivateResearchReceipt>;
+  /** 0.13.0: the daemon's research status for the cockpit (`engine_status`, read-only); absent, it reads ready. */
+  researchStatus?(agentId: string): PrivateBrainEngineStatus["research"];
   /** Compatibility test seam without durable research context. Not used by the daemon. */
   research?(agentId: string, request: RunnerResearchRequest, signal: AbortSignal): Promise<RunnerResearchResponse>;
   /** Read-only pre-trade evidence for a resolved saved plan. Never changes the plan or authorizes execution. */
@@ -165,10 +183,10 @@ export interface PrivateBrainServiceOptions extends PrivateBrainStoreOptions {
    * PRIVATE_RULE_SUPPORTED_FEATURES, so the holder-wallets read site can run in a test before `holder_wallets.v1` is declared. The host
    * never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   dataFeatures?: readonly BehaviorRuleExecutionFeature[];
-  /** Agent language layer L5 test-only seam (PRIVATE_CHAT_PLANS_ENABLED, off): a chat message may be read as a plan, and plan_read /
+  /** Agent language layer L5 test-only seam (replaces PRIVATE_CHAT_PLANS_ENABLED): a chat message may be read as a plan, and plan_read /
    * plan_confirm are served. The host never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   chatPlans?: boolean;
-  /** D-20261202-09 test-only seam (PRIVATE_ADHOC_BUYS_ENABLED, off): with `chatPlans`, plan_approve is served. The host never passes it, and
+  /** D-20261202-09 test-only seam (replaces PRIVATE_ADHOC_BUYS_ENABLED): with `chatPlans`, plan_approve is served. The host never passes it, and
    * nothing at runtime (no env var, file or IPC) can set it. */
   adhocBuys?: boolean;
   /** L8 test-only seam (PRIVATE_CHAT_EXITS_ENABLED, off): with `chatPlans`, AI sells (`judgment.modelExits`) and the bindings, a new plan
@@ -243,6 +261,8 @@ export class PrivateBrainService {
   private readonly preparing = new Map<string, Active>();
   private readonly models: PrivateBrainModels;
   private readonly pending = new Map<string, string>();
+  /** 0.13.0 U3: the setup line removed from a queued chat job's text, by job ID (memory only; taken when the job runs). */
+  private readonly setupLines = new Map<string, SetupLine>();
   private readonly active = new Map<string, Active>();
   private readonly inFlight = new Set<Promise<void>>();
   private scheduled = false;
@@ -263,6 +283,8 @@ export class PrivateBrainService {
   /** Delivery 3b T10: each shared metered adapter's sibling for position reviews (the same provider adapter, metered with keep 0), and the
    * review calls in flight with their agent (aborted by cancelAgent and close). */
   private readonly reviewAdapters = new WeakMap<LlmAdapter, LlmAdapter>();
+  /** 0.13.0 (D-20261205-04 (2)): each shared adapter's signal-decision sibling (same provider adapter; leaves the owner's chat keep). */
+  private readonly signalAdapters = new WeakMap<LlmAdapter, LlmAdapter>();
   private readonly reviewAborts = new Map<AbortController, string>();
   private readonly reviewWork = new Set<Promise<unknown>>();
   /** L5: the chat plan store (opened on first use) and the read-only plan work in flight, keyed by plan id with its agent. */
@@ -275,8 +297,12 @@ export class PrivateBrainService {
   private readonly approvalGrants = new Map<string, PrivateChatPlanApprovalGrant>();
   /** Every grant this service made (checkPlanApproval accepts no other object, so no caller can build one from a plan file's data). */
   private readonly issuedGrants = new WeakSet<PrivateChatPlanApprovalGrant>();
+  /** 0.13.0 B4 (N-1): plan id -> the monotonic anchor of its approval window (anchorPlan). */
+  private readonly planAnchors = new Map<string, { monoMs: number; wallMs: number }>();
 
   private readonly options: PrivateBrainServiceOptions;
+  /** 0.13.0: the last failed provider call of each agent (cleared by the next answer); memory only, for the engine status. */
+  private readonly modelFailures = new Map<string, PrivateBrainEngineStatus["model"]>();
   private readonly agentList: string[];
 
   constructor(options: PrivateBrainServiceOptions) {
@@ -286,9 +312,16 @@ export class PrivateBrainService {
     // sibling meters the same provider adapter with keep 0.
     this.models = new PrivateBrainModels(options.agentIds, (agent) => this.cancelAgent(agent), options.modelFactory,
       (agentId, selected, adapter) => {
-        const shared = meterPrivateModelAdapter(adapter, { agentId, ...selected, ...(options.reviewKeep ? { keep: () => this.reviewKeepMicroUsd(agentId) } : {}) },
+        // 0.13.0: every provider call's outcome is noted for the model status (memory only).
+        const outcome = (label: PrivateProviderFailureLabel | null): void => {
+          if (label === null) this.modelFailures.delete(agentId); else this.modelFailures.set(agentId, { lastFailure: label, at: Date.now() });
+        };
+        const shared = meterPrivateModelAdapter(adapter, { agentId, ...selected, outcome, ...(options.reviewKeep ? { keep: () => this.reviewKeepMicroUsd(agentId) } : {}) },
           () => this.getBudget());
-        if (options.reviewKeep) this.reviewAdapters.set(shared, meterPrivateModelAdapter(adapter, { agentId, ...selected }, () => this.getBudget()));
+        if (options.reviewKeep) this.reviewAdapters.set(shared, meterPrivateModelAdapter(adapter, { agentId, ...selected, outcome }, () => this.getBudget()));
+        // 0.13.0 (D-20261205-04 (2)): the signal-decision sibling keeps the review share as the shared one does and also the owner's chat keep.
+        this.signalAdapters.set(shared, meterPrivateModelAdapter(adapter, { agentId, ...selected, outcome, signal: true,
+          ...(options.reviewKeep ? { keep: () => this.reviewKeepMicroUsd(agentId) } : {}) }, () => this.getBudget()));
         return shared;
       });
   }
@@ -427,6 +460,10 @@ export class PrivateBrainService {
       if (!this.options.agentIds.includes(request.agentId)) return privateBrainFailure(request, "unknown_agent");
       switch (request.action) {
         case "model_status": return this.modelResponse(request, this.models.state(request.agentId));
+        // 0.13.0: read-only, memory only (nothing is stored, sent or decided from it).
+        case "engine_status": return privateBrainSuccess(request, { engine: {
+          research: this.options.researchStatus?.(request.agentId) ?? { state: "ready", until: null, skipped: 0, since: null },
+          model: this.modelFailures.get(request.agentId) ?? { lastFailure: null, at: null } } });
         case "model_configure": return this.modelResponse(request, this.models.configure(request.agentId, request.expectedRevision,
           { provider: request.provider, model: request.model, apiKey: request.apiKey }));
         case "model_lock": return this.modelResponse(request, this.models.lock(request.agentId, request.expectedRevision));
@@ -438,6 +475,8 @@ export class PrivateBrainService {
         case "plan_read": case "plan_confirm": case "plan_approve": return privateBrainFailure(request, "invalid_request");
         // Review R3-9: served only by handleChatExit (it needs the owner socket's proof). Review I3: so is the list.
         case "chat_exit_withdraw": case "chat_exit_list": return privateBrainFailure(request, "invalid_request");
+        // 0.13.0 B3: served by the daemon from the one-off buy store and its worker, never by the brain.
+        case "adhoc_outcomes": return privateBrainFailure(request, "invalid_request");
       }
     } catch (error: unknown) { return privateBrainFailure(request, this.error(error)); }
   }
@@ -546,6 +585,19 @@ export class PrivateBrainService {
     } catch { return undefined; }
   }
   private monotonicNow(): number { return (this.options.monotonicNow ?? (() => performance.now()))(); }
+  /** 0.13.0 B4 (N-1): the monotonic anchor of a plan's 2-minute approval window: the process clock and the wall clock read together when this
+   * daemon run first saw the plan (made here, or first read back). Memory only, the newest PLAN_ANCHOR_LIMIT plans; a restart loses them (a
+   * plan made before it is anchored at its first read after it). */
+  private anchorPlan(planId: string, wallMs: number = Date.now()): void {
+    if (this.planAnchors.has(planId)) return;
+    this.planAnchors.set(planId, { monoMs: this.monotonicNow(), wallMs });
+    while (this.planAnchors.size > PLAN_ANCHOR_LIMIT) { const oldest = this.planAnchors.keys().next().value; if (oldest === undefined) break; this.planAnchors.delete(oldest); }
+  }
+  /** The monotonic end of the plan's approval window (`windowEndWallMs` is its createdAt plus the 2 minutes), or Infinity without an anchor. */
+  private planWindowEndMono(planId: string, windowEndWallMs: number): number {
+    const anchor = this.planAnchors.get(planId);
+    return anchor ? anchor.monoMs + (windowEndWallMs - anchor.wallMs) : Number.POSITIVE_INFINITY;
+  }
   private approvalGrantKey(agentId: string, planId: string, stepId: string): string { return `${agentId}\u0000${planId}\u0000${stepId}`; }
   /** The agent's runtime version now, or null when it cannot be read. */
   private runtimeVersion(agentId: string): number | null {
@@ -808,6 +860,14 @@ export class PrivateBrainService {
         let approved: PrivateChatPlanConfirm;
         // Review AA-9: the monotonic clock is read beside the wall clock the store records the yes with.
         const monoMs = this.monotonicNow();
+        // 0.13.0 B4 (N-1): the window also holds on the monotonic clock since this run first saw the plan (a wall clock set back between the
+        // plan and the yes cannot extend it). Without an anchor (a plan made before a restart, never read since) the yes anchors it now.
+        const shown = this.getPlanStore().read(request.agentId, request.planId);
+        if (shown?.kind === "plan") {
+          if (this.planAnchors.has(request.planId)
+            && monoMs >= this.planWindowEndMono(request.planId, shown.record.createdAt + PRIVATE_CHAT_PLAN_APPROVAL_TTL_MS)) return refused("approval_expired");
+          this.anchorPlan(request.planId);
+        }
         try {
           approved = this.getPlanStore().approve(request.agentId, request.planId, { planDigest: request.planDigest, rowIndex: request.rowIndex,
             stepId: request.stepId, approvalDigest: request.approvalDigest, exitData: request.exitData, ruleRevisionId: head.id, headAi: head.ai, kinds },
@@ -832,7 +892,8 @@ export class PrivateBrainService {
           if (approval && head.id !== null) {
             for (const [key, item] of this.approvalGrants) if (item.deadlineMonoMs <= monoMs) this.approvalGrants.delete(key);
             const grant: PrivateChatPlanApprovalGrant = Object.freeze({ agentId: request.agentId, planId: request.planId, stepId: request.stepId,
-              approval: Object.freeze({ ...approval }), head: head.id, version, deadlineMonoMs: monoMs + (approval.expiresAt - approval.approvedAt) });
+              approval: Object.freeze({ ...approval }), head: head.id, version,
+              deadlineMonoMs: Math.min(monoMs + (approval.expiresAt - approval.approvedAt), this.planWindowEndMono(request.planId, approval.expiresAt)) });
             this.issuedGrants.add(grant);
             this.approvalGrants.set(this.approvalGrantKey(request.agentId, request.planId, request.stepId), grant);
           }
@@ -845,6 +906,7 @@ export class PrivateBrainService {
         const read = store.read(request.agentId, request.planId);
         if (!read) return refused("plan_not_found");
         if (read.kind === "unreadable") return refused("plan_unreadable");
+        this.anchorPlan(request.planId);
         const record = this.planWork.has(request.planId) ? read.record : store.interrupt(request.agentId, request.planId, Date.now());
         return Promise.resolve(privateBrainSuccess(request, { plan: { state: "plan", record } }));
       }
@@ -930,7 +992,11 @@ export class PrivateBrainService {
     };
     let receipt: PrivateResearchReceipt;
     try { receipt = await this.options.researchReceipt(agentId, structuredClone(recordedRequest), signal); }
-    catch { await recordFailure("transport_unavailable"); throw new PrivateConversationError("research_unavailable"); }
+    catch (error: unknown) {
+      // 0.13.0 E5 M2 (as in runSignal): a pacer refusal sent nothing, so there is no failed request to record.
+      if (!(error instanceof PrivateResearchError && error.blocker !== undefined)) await recordFailure("transport_unavailable");
+      throw new PrivateConversationError("research_unavailable");
+    }
     guard(signal);
     if (receipt.response.requestDigest !== expectedDigest
       || runnerResearchRequestDigest(receipt.expectedTarget.request) !== expectedDigest) {
@@ -1050,7 +1116,7 @@ export class PrivateBrainService {
     const budget = this.getBudget();
     // The same price the metered call reserves at (a captured OpenRouter catalog price for exactly this model, else the table).
     const check = budget.check(agentId, privateModelCallEstimate(state.provider, state.model, messages, PRIVATE_SIGNAL_DECISION_MAX_TOKENS,
-      budget.modelPrice(agentId, state.provider, state.model)), this.reviewKeepMicroUsd(agentId));
+      budget.modelPrice(agentId, state.provider, state.model)), this.reviewKeepMicroUsd(agentId), true);
     if (!check.allowed) throw new SignalHold(check.reason);
   }
 
@@ -1190,7 +1256,8 @@ export class PrivateBrainService {
     if (agentId !== input.agentId || input.localProfileId !== this.options.localProfileId
       || !this.options.agentIds.includes(agentId)) throw new PrivateBrainStoreError("invalid_request");
     if (this.preparing.has(agentId)) throw new PrivateBrainStoreError("busy");
-    const preparing: Active = { jobId, abort: new AbortController(), kind: "signal" };
+    let settle!: () => void;
+    const preparing: Active = { jobId, abort: new AbortController(), kind: "signal", done: new Promise<void>((resolve) => { settle = resolve; }) };
     this.preparing.set(agentId, preparing);
     const abort = (): void => preparing.abort.abort();
     signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort();
@@ -1226,6 +1293,23 @@ export class PrivateBrainService {
     } finally {
       signal?.removeEventListener("abort", abort);
       if (this.preparing.get(agentId) === preparing) this.preparing.delete(agentId);
+      settle();
+    }
+  }
+
+  /** 0.13.0 B1: waits (bounded by PRIVATE_CHAT_RECEIPT_WAIT_MS) while a signal receipt of the agent is being recorded. True once no
+   * preparation of the agent is left; false when another chat is preparing, the wait ran out or the service closed. */
+  private async waitForReceipt(agentId: string): Promise<boolean> {
+    const deadline = Date.now() + PRIVATE_CHAT_RECEIPT_WAIT_MS;
+    for (;;) {
+      if (this.closed) return false;
+      const current = this.preparing.get(agentId);
+      if (!current) return true;
+      const left = deadline - Date.now();
+      if (current.kind !== "signal" || !current.done || left <= 0) return false;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([current.done, new Promise<void>((resolve) => { timer = setTimeout(resolve, left); timer.unref(); })]);
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1241,7 +1325,13 @@ export class PrivateBrainService {
       const preparingId = [...this.preparing.entries()].find(([, value]) => value.jobId === request.jobId);
       if (request.action === "chat_create") {
         if (preparingId) return privateBrainFailure(request, preparingId[0] === request.agentId ? "busy" : "job_conflict");
-        if (this.preparing.has(request.agentId)) return privateBrainFailure(request, "busy");
+        // 0.13.0 B1: a signal receipt being recorded for this agent is waited for (bounded), not refused; another chat preparing still is.
+        const earlier = this.preparing.get(request.agentId);
+        if (earlier && earlier.kind !== "signal") return privateBrainFailure(request, "busy");
+        if (earlier && !(await this.waitForReceipt(request.agentId))) return privateBrainFailure(request, this.closed ? "closing" : "busy");
+        if (this.preparing.has(request.agentId) || [...this.preparing.values()].some((value) => value.jobId === request.jobId)) {
+          return privateBrainFailure(request, "busy");
+        }
         preparing = { jobId: request.jobId, abort: new AbortController() };
         this.preparing.set(request.agentId, preparing);
       } else if (preparingId) {
@@ -1251,6 +1341,7 @@ export class PrivateBrainService {
       }
       if (request.action === "chat_cancel") {
         if (this.pending.get(request.agentId) === request.jobId) this.pending.delete(request.agentId);
+        this.setupLines.delete(request.jobId);
         const active = this.active.get(request.agentId);
         if (active?.jobId === request.jobId) active.abort.abort();
       }
@@ -1267,13 +1358,22 @@ export class PrivateBrainService {
       if (request.action !== "chat_create") return privateBrainFailure(request, "invalid_request");
       // A secret pasted into chat never reaches the model or the job journal; the cockpit refuses it first and explains.
       if (privateSecretKind(request.text)) return privateBrainFailure(request, "invalid_request");
+      // 0.13.0 U3 (UX spec 3.2, A-34): the cockpit's code-built setup line is removed before the job is stored, so it never reaches the
+      // journal, the history or model memory; it only selects the step's guide entry for this job (memory only). A resent create of the
+      // same job is stripped the same way, so its replay still matches.
+      const split = splitSetupLine(request.text);
+      const stored = split.line ? { ...request, text: split.text } : request;
       // Resolve durable replay before consulting current model or busy state.
       // Passing revision zero cannot create anything when this ID is absent.
-      try { return privateBrainSuccess(request, { job: await store.createAsync(request, 0, operation) }); }
+      try { return privateBrainSuccess(request, { job: await store.createAsync(stored, 0, operation) }); }
       catch (error: unknown) { if (!(error instanceof PrivateBrainStoreError) || error.code !== "model_locked") throw error; }
       guard();
-      if (this.pending.has(request.agentId) || this.active.has(request.agentId)
-        || this.signalPending.has(request.agentId)) return privateBrainFailure(request, "busy");
+      // 0.13.0 B1 (D-20261205-03, D-20261205-04): the owner's chat is never refused because of signal work. It is queued as the agent's next
+      // job (the scheduler takes a queued chat before queued signals), so it waits behind at most the signal check running now. Only another
+      // chat of the agent, queued or running, answers busy.
+      const chatBusy = (): boolean => this.pending.has(request.agentId)
+        || (this.active.has(request.agentId) && this.active.get(request.agentId)?.kind !== "signal");
+      if (chatBusy()) return privateBrainFailure(request, "busy");
       const state = this.options.readState(request.agentId);
       if (!state || state.lifecycle !== "idle") return privateBrainFailure(request, "cancelled");
       const model = this.models.current(request.agentId);
@@ -1281,16 +1381,15 @@ export class PrivateBrainService {
         guard();
         const current = this.options.readState(request.agentId);
         if (!current || current.version !== state.version || current.lifecycle !== "idle"
-          || this.models.current(request.agentId).revision !== model.revision
-          || this.pending.has(request.agentId) || this.active.has(request.agentId)
-          || this.signalPending.has(request.agentId)) throw new PrivateBrainStoreError("cancelled");
+          || this.models.current(request.agentId).revision !== model.revision || chatBusy()) throw new PrivateBrainStoreError("cancelled");
       };
-      const job = await store.createAsync(request, model.revision, { ...operation, guard: createGuard });
+      const job = await store.createAsync(stored, model.revision, { ...operation, guard: createGuard });
       createGuard();
       const currentJob = store.read(request.agentId, request.jobId);
       if (currentJob.state !== "queued" || currentJob.generation !== job.generation) throw new PrivateBrainStoreError("cancelled");
       // No await between final post-commit checks and enqueue. Cancellation
       // during archive traversal is also fenced before the durable commit.
+      if (split.line) this.setupLines.set(request.jobId, split.line);
       this.pending.set(request.agentId, request.jobId); this.schedule();
       return privateBrainSuccess(request, { job });
     } catch (error: unknown) { return privateBrainFailure(request, this.error(error)); }
@@ -1511,6 +1610,12 @@ export class PrivateBrainService {
       const rules = this.options.readConfirmedRules(agentId, receipt.signal.chain);
       if (!rules.revision || !rules.head.revisionId) throw new SignalHold("rules_missing");
       if (rules.head.state !== "compiled") throw new SignalHold("rules_held");
+      // D-20261204-03 (option B): with chat plans and one-off buys on, a head that requires the owner's approval before a trade trades only
+      // the one-off buys approved on their row; its signals are held here, before any research or model call (never written with either
+      // switch off, so the stored reader floor of D-20261203-04 holds).
+      if (this.chatPlansEnabled() && this.adhocBuysEnabled() && privateRevisionApprovalRequired(rules.revision)) {
+        throw new SignalHold("approval_before_trade");
+      }
       const model = this.models.current(agentId);
       const sizingPolicy = store.sizingPolicy(agentId);
       const conversationId = "main";
@@ -1569,6 +1674,20 @@ export class PrivateBrainService {
         if (age >= SIGNAL_MAX_AGE_MS) throw new SignalHold("signal_stale");
         if (launchpad && !this.options.launchpads?.admitted(agentId, receipt)) throw new SignalHold("launchpad_unavailable");
       };
+      // 0.13.0 (D-20261205-01 (2)): before any research or model call of a launchpad signal, the confirmed rule conditions the runner reads
+      // itself: the revision's own shape, then the launch age (an allow-listed launchpad's observedAt), then a never-buy mint. Only a
+      // definite fail holds (existing codes); an unknown fact never does, so the full prefilter after research still decides every buy.
+      if (launchpad) {
+        const shape = privateRuleShapeHold(rules.revision);
+        if (shape) throw new SignalHold(shape);
+        const nowMs = Date.now();
+        const launchAt = privateLaunchObservedAtMs({ platform: receipt.signal.platform, sourceId: receipt.signal.sourceId, observedAt: receipt.signal.observedAt });
+        if (privateTypedEntryFails(rules.revision.rules, privateEntryFacts(rules.revision.rules, [], {}, { nowMs,
+          ...(launchAt === undefined ? {} : { launchpadObservedAtMs: launchAt }) }))) throw new SignalHold("entry_rule_failed");
+        if (privateAvoidOutcome(rules.revision.rules, { mint: receipt.signal.assetId, symbol: null, creator: null }) === "listed") {
+          throw new SignalHold("entry_rule_failed");
+        }
+      }
       guard();
       // The first autonomous use may validate historical reservations. Neither
       // readback nor configuring a model initializes or resets this accounting.
@@ -1599,11 +1718,18 @@ export class PrivateBrainService {
       const queryScope = { localAgentId: agentId, conversationId };
       const working = await this.getWorkingSet(); guard();
       let research: PrivateResearchReceipt;
-      try { research = await this.options.researchReceipt(agentId, request, active.abort.signal); }
-      catch {
+      // 0.13.0: paced per agent; a signal waits only within what is left of its age budget (keeping time for the decision after it), and a
+      // launchpad signal is refused at once while Balchemy's research budget blocks it.
+      const pacing: PrivateResearchPacing = { maxWaitMs: Math.max(0, Date.parse(receipt.signal.observedAt) + SIGNAL_MAX_AGE_MS - Date.now()
+        - PRIVATE_SIGNAL_RESEARCH_RESERVE_MS), launchpadSignal: launchpad };
+      try { research = await this.options.researchReceipt(agentId, request, active.abort.signal, pacing); }
+      catch (error: unknown) {
         guard();
-        await working.appendFailureAsync({ ...queryScope, jobId: active.jobId, requestId: requestDigest,
-          request, failedAt: new Date().toISOString(), reason: "transport_unavailable" }, guard, active.abort.signal);
+        // A pacer refusal sent nothing, so there is no failed request to record.
+        if (!(error instanceof PrivateResearchError && error.blocker !== undefined)) {
+          await working.appendFailureAsync({ ...queryScope, jobId: active.jobId, requestId: requestDigest,
+            request, failedAt: new Date().toISOString(), reason: "transport_unavailable" }, guard, active.abort.signal);
+        }
         throw new PrivateConversationError("research_unavailable");
       }
       guard();
@@ -1732,8 +1858,12 @@ export class PrivateBrainService {
       } catch (error: unknown) { throw allowanceHold(error); }
       guard();
       let decision: Awaited<ReturnType<typeof requestPrivateSignalDecision>>;
-      // The metered adapter refuses without a provider call when the budget changed since the check above.
-      try { decision = await requestPrivateSignalDecision({ adapter: model.adapter, signal: active.abort.signal,
+      // The metered adapter refuses without a provider call when the budget changed since the check above. 0.13.0: the signal sibling,
+      // which also leaves the owner's chat keep (a missing sibling refuses before the provider).
+      const signalAdapter = this.signalAdapters.get(model.adapter);
+      try {
+        if (!signalAdapter) throw new PrivateModelBudgetError("state_unavailable");
+        decision = await requestPrivateSignalDecision({ adapter: signalAdapter, signal: active.abort.signal,
         observation, revision: rules.revision, context, ...(decisionV3 ? { v3: decisionV3 } : decisionV2 ? { v2: decisionV2 } : {}) }); }
       catch (error: unknown) { throw error instanceof PrivateModelBudgetError ? allowanceHold(error) : error; }
       guard();
@@ -1835,6 +1965,7 @@ export class PrivateBrainService {
       // stable ID survives daemon instances without mixing agents or profiles.
       const scope = { localProfileId: this.options.localProfileId, localAgentId: agentId, conversationId: "main" };
       const queryScope = { localAgentId: agentId, conversationId: scope.conversationId };
+      const setupLine = this.setupLines.get(active.jobId); this.setupLines.delete(active.jobId);
       const history = await this.getStore().historyAsync(agentId, 8, { signal: active.abort.signal, guard: () => guard(active.abort.signal) });
       guard(active.abort.signal);
       // Delivery 3a-1: AI judgment mode only under the entries seam and for a judgment head (a read that fails is legacy).
@@ -1844,6 +1975,7 @@ export class PrivateBrainService {
       }
       let reply: string;
       try { reply = await runPrivateConversation({ text: work.text, history, ...(judgmentMode ? { judgment: true as const } : {}),
+        ...(setupLine ? { setupLine } : {}),
         adapter: model.adapter, signal: active.abort.signal,
         research: (request, signal) => this.conversationResearch(agentId, active.jobId, request, signal, guard),
         // L5 (test seam only; off in production): an `interpret` reply reads the owner's current message only into a stored plan.
@@ -1859,6 +1991,8 @@ export class PrivateBrainService {
             ...(this.adhocBuysEnabled() ? { buyBasis: this.planBuyBasis(agentId) } : {}), save: (record) => {
               this.assertJobCurrent(agentId, active, model.revision, work.job.generation, signal);
               this.getPlanStore().create(agentId, record, record.createdAt);
+              // 0.13.0 B4 (N-1): the 2-minute window's monotonic anchor, taken when the plan is made.
+              this.anchorPlan(record.planId, record.createdAt);
             } });
         } } } : {}),
         ...(this.options.researchReceipt ? { context: {
@@ -1914,9 +2048,14 @@ export class PrivateBrainService {
         } } : {}),
       }); } catch (error: unknown) {
         // The daily AI budget refused a model call before the provider was reached: the owner gets a short answer.
-        if (!(error instanceof PrivateModelBudgetError) || (error.code !== "model_budget_exhausted" && error.code !== "clock_rollback"
-          && error.code !== "review_budget_reserved")) throw error;
-        reply = privateModelBudgetReply(agentId, error);
+        if (error instanceof PrivateModelBudgetError && (error.code === "model_budget_exhausted" || error.code === "clock_rollback"
+          || error.code === "review_budget_reserved")) reply = privateModelBudgetReply(agentId, error);
+        // 0.13.0 (D-20261205-01 (5), D-20261204-04 (3)): a provider failure, or a budget record that cannot be read, answers the owner with
+        // the specific sentence of its local label (a code-built reply, like the budget reply), so no stored code or wire shape changes.
+        else if (error instanceof PrivateConversationError && error.code === "provider_unavailable" && error.label !== undefined) {
+          reply = privateProviderFailureText(error.label);
+        } else if (error instanceof PrivateModelBudgetError) reply = privateProviderFailureText(classifyPrivateProviderFailure(error));
+        else throw error;
       }
       if (this.closed || active.abort.signal.aborted || this.models.current(agentId).revision !== model.revision) return;
       this.getStore().complete(agentId, active.jobId, generation, reply);

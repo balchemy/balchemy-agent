@@ -17,13 +17,14 @@
  *   every rewrite but is never shown as readable and never run, until its own expiry and run bound have passed and room is needed (review R2
  *   fix round N1); nothing in it reads as a buy approval (`readOnlyConfirmedAt` is the owner's
  *   yes for the read-only steps only). A step written `running` is never run again: after a restart it becomes `interrupted`.
- * Everything that writes a plan is behind PRIVATE_CHAT_PLANS_ENABLED (off); the readers (card line, record, store) are always on. */
+ * Everything that writes a plan is behind PRIVATE_CHAT_PLANS_ENABLED; the readers (card line, record, store) are always on. */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BEHAVIOR_RULE_READING_CHAT_KINDS, BEHAVIOR_RULE_READING_CONFLICT_TEXT, BEHAVIOR_RULE_READING_NEEDS_DATA_TOPICS,
   BEHAVIOR_RULE_READING_CHAT_SCHEMA, BEHAVIOR_RULE_READING_QUESTION_TEXT, BEHAVIOR_RULE_READING_REFUSAL_TEXT, BEHAVIOR_RULE_READING_REPORTS,
-  BEHAVIOR_RULE_READING_UNCLEAR_ASKS, behaviorRuleJudgmentCanonicalText, behaviorRuleReadingAssetSlice, behaviorRuleReadingsUnusedNumbers,
+  BEHAVIOR_RULE_READING_UNCLEAR_ASKS, behaviorRuleJudgmentCanonicalText, behaviorRuleJudgmentOtherSizeTokens, behaviorRuleJudgmentSizingTokens,
+  behaviorRuleReadingAssetSlice, behaviorRuleReadingsUnusedNumbers,
   parseBehaviorRuleReadings, splitRuleStatements, type BehaviorRuleReading, type BehaviorRuleReadingBody, type BehaviorRuleReadingConflict,
   type BehaviorRuleReadingConflictCode, type BehaviorRuleReadingNumberRole, type BehaviorRuleReadingQuestion, type BehaviorRuleReadingRefusal }
   from "@balchemyai/agent-rules";
@@ -40,14 +41,15 @@ import { setupCardLine, withoutSetupCardLines } from "./private-setup-card.js";
 import { PRIVATE_MAX_FEE_BPS } from "./private-fee-policy.js";
 import { PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS } from "./private-sizing.js";
 
-/** Off in production: no chat message is read as a plan, no plan is written and plan_read / plan_confirm are refused before any store,
- * model or budget is touched. Only a constructor test seam (PrivateBrainService `chatPlans`, cockpit `seams.chatPlans`) turns it on; never
- * an env var, file or IPC. Flipped only in an owner-authorised release step. */
-export const PRIVATE_CHAT_PLANS_ENABLED = false;
-/** D-20261202-09 (one-off buys get their own switch after chat plans), D-20261202-16: off in production. The owner's approval of one trading
- * row (plan_approve) is refused before any store is touched unless this AND PRIVATE_CHAT_PLANS_ENABLED are on. Only a constructor test seam
- * (PrivateBrainService `adhocBuys`, daemon `adhocBuys`) turns it on; never an env var, file or IPC. Nothing here builds, signs or sends a buy. */
-export const PRIVATE_ADHOC_BUYS_ENABLED = false;
+/** With it off, no chat message is read as a plan, no plan is written and plan_read / plan_confirm are refused before any store, model or
+ * budget is touched. A constructor test seam (PrivateBrainService `chatPlans`, daemon `chatPlans`, cockpit `seams.chatPlans`) replaces it,
+ * true or false; never an env var, file or IPC. Flipped only in an owner-authorised release step. */
+export const PRIVATE_CHAT_PLANS_ENABLED = true;
+/** D-20261202-09 (one-off buys get their own switch after chat plans), D-20261202-16. The owner's approval of one trading row (plan_approve)
+ * is refused before any store is touched unless this AND PRIVATE_CHAT_PLANS_ENABLED are on. A constructor test seam (PrivateBrainService
+ * `adhocBuys`, daemon `adhocBuys`, cockpit `seams.adhocBuys`) replaces it, true or false; never an env var, file or IPC. Nothing here builds,
+ * signs or sends a buy. */
+export const PRIVATE_ADHOC_BUYS_ENABLED = true;
 /** Agent language layer L8 (D-20261202-16): off in production. The owner's yes on a conditional exit row (plan_approve with the data choice)
  * is taken only while this, PRIVATE_CHAT_PLANS_ENABLED and AI sells (PRIVATE_MODEL_EXITS_ENABLED) are on; only then does a new plan show
  * its exit rows as needing the owner's yes (`chatExits`). Only a constructor test seam (PrivateBrainService `chatExits`, daemon `chatExits`)
@@ -253,7 +255,8 @@ export function privateChatPlanDigest(fields: Pick<PrivateChatPlanRecord, "planI
 export const PRIVATE_CHAT_PLAN_STATUSES = Object.freeze(["now", "needs_yes", "waits_3b", "not_available"] as const);
 export type PrivateChatPlanStatus = (typeof PRIVATE_CHAT_PLAN_STATUSES)[number];
 export const PRIVATE_CHAT_PLAN_STATUS_TEXT: Readonly<Record<PrivateChatPlanStatus, string>> = Object.freeze({
-  now: "now", needs_yes: "needs your yes", waits_3b: "waits for AI sells (3b)", not_available: "not available" });
+  // Conformance review 4: `waits_3b` (a code name; a sell condition written in chat while chat exits are off) reads as what it is for the owner.
+  now: "now", needs_yes: "needs your yes", waits_3b: "not on in this version", not_available: "not available" });
 /** The closed notes a row may carry, each with its fixed owner text (design 1.4: the card asks, it never picks). Module-level code here
  * uses only this file's own values and @balchemyai/agent-rules: store-registry.ts imports this module (for its file names) from inside the
  * OwnedJsonSnapshot import cycle. */
@@ -262,16 +265,21 @@ export const PRIVATE_CHAT_PLAN_NOTES = Object.freeze(["coin_check", "coin_paste"
   "sell_words_placement", "share_words", "share_is_condition", "coin_unit", "coin_words", "size_words", "buy_yes", "exit_numbers", "exit_ai_yes"] as const);
 export type PrivateChatPlanNote = (typeof PRIVATE_CHAT_PLAN_NOTES)[number];
 export const PRIVATE_CHAT_PLAN_NOTE_TEXT: Readonly<Record<PrivateChatPlanNote, string>> = Object.freeze({
-  coin_check: "Names can be copied: check the address before you type RUN.",
+  // Conformance review 3: true on every card (a buy-only card offers no RUN, only each buy's YES). The approval digest binds this text, so a
+  // cockpit and a runner of different builds refuse a yes (approval_mismatch); a yes is only ever held in one runner's memory for 2 minutes.
+  coin_check: "Names can be copied: check this address before you approve any step of this plan.",
   coin_paste: "Paste the coin's full address: the program looks up only a few well-known names, never a name from a research list.",
   coin_one: "One coin per plan in this version: this step is not run.",
   buy_unavailable: "One-off buys are not available in this version: RUN buys nothing. When they come, a buy needs its own yes and expires 2 minutes after it is shown.",
-  buy_share_base: "A share is a share of your per-buy amount. A share of your most per buy, your wallet or your daily limit is not offered; type an amount in SOL instead.",
+  // Conformance review 15 (glossary 6, 8): the fixed names Buy size, Max per buy and Max per day.
+  buy_share_base: "A share is a share of your buy size. A share of your Max per buy, your wallet or your Max per day is not offered; type an amount in SOL instead.",
   buy_strategy: "Your strategy here means this coin's exits (stop-loss, take-profit and AI sells as your strategy allows); its buy filters apply only if you say so.",
-  exit_unavailable: "AI sells are not available in this version: this plan sells nothing, and only your stop-loss and take-profit numbers sell.",
-  exit_data: "The program has no news or X data: the AI could judge this only from the coin's price, liquidity, volume and holder numbers. When AI sells come you choose: keep it on those numbers, write a number (it becomes a code stop), or remove it.",
-  // D-20261130-06: the owner's yes on the numbers above stays required once AI sells come.
-  exit_yes: "When AI sells come, this step still needs your own yes on its numbers above before it can sell.",
+  // Conformance review 4: only sell conditions written in chat (chat exits) are off; AI sells from the strategy are on with model exits
+  // (PRIVATE_MODEL_EXITS_ENABLED), so these rows never say that AI sells do not exist. Exit rows of such a plan take no yes (row_unavailable).
+  exit_unavailable: "A sell condition written in chat is not on in this version: this step sells nothing. Your strategy's stop-loss and take-profit, and in AI mode its AI sell parts, still apply.",
+  exit_data: "The program has no news or X data, so a sell condition about news or posts on X can only ever be read from the coin's price, liquidity, volume and holder numbers.",
+  // D-20261130-06: a sell from a chat condition never runs without the owner's own yes on its numbers; none is taken here.
+  exit_yes: "No yes is taken on this step.",
   sell_unavailable: "Selling from chat is not available yet: nothing is sold.",
   follow_up_line: "No scheduled analyses: later, news about a coin you hold is only the short line of the regular position check (no extra AI cost).",
   analysis_one: "One analysis per plan: this step is not run.",
@@ -408,6 +416,12 @@ function bpsText(bps: number): string {
   const fraction = (bps % 100).toString().padStart(2, "0").replace(/0+$/, "");
   return `${Math.trunc(bps / 100)}${fraction ? `.${fraction}` : ""}%`;
 }
+/** A buy row's size in words. Conformance review 15 (glossary 8): the shared reading words (PRIVATE_READING_SIZE_TEXT, also in stored
+ * reading lines, so unchanged) say "per-buy amount"; the plan card shows them as "buy size" (as the feed does). Card text only: the plan
+ * digest binds the reading, never this text. */
+function sizeWords(size: Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]["size"]): string {
+  return size === "per_buy" ? "your buy size" : "bps" in size ? PRIVATE_READING_SIZE_TEXT[size.bps].replace(/per-buy amount/g, "buy size") : `${size.sol} SOL`;
+}
 function limitText(name: string, limit: PrivateChatPlanBuyLimit | undefined): string {
   if (!limit || limit.kind === "unknown") return `${name}: could not be read now`;
   return limit.kind === "lamports" ? `${name}: ${solText(limit.lamports)} SOL` : limit.kind === "none" ? `${name}: none` : `${name}: not set (no buy until you set it)`;
@@ -423,12 +437,13 @@ export function privateChatPlanSlippageTooHigh(basis: PrivateChatPlanBuyBasis | 
  * estimated when the swap is signed. */
 export function privateChatPlanBuyTerms(basis: PrivateChatPlanBuyBasis): string {
   const slippage = basis.slippageBps === null || basis.slippageBps === undefined
-    ? "Slippage: your setup's slippage could not be read, so this buys nothing."
+    ? "Price tolerance: yours could not be read, so this buys nothing."
     // Review M4: a stored slippage above what a buy may use (PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS) is shown as buying nothing; the row takes no yes.
-    : privateChatPlanSlippageTooHigh(basis) ? `Slippage: your setup's ${bpsText(basis.slippageBps)} is above the ${bpsText(PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS)} `
+    : privateChatPlanSlippageTooHigh(basis) ? `Price tolerance: your ${bpsText(basis.slippageBps)} is above the ${bpsText(PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS)} `
       + "a buy may use, so this buys nothing."
-    : `Slippage: up to ${bpsText(basis.slippageBps)} (your setup's slippage; a change before it buys stops it).`;
-  return `${slippage} Your limits now: ${limitText("most per buy", basis.perTrade)}, ${limitText("daily limit", basis.daily)} `
+    : `Price tolerance: up to ${bpsText(basis.slippageBps)} (yours; a change before it buys stops it).`;
+  // Conformance review 15 (glossary 6, 10): the fixed names Max per buy and Max per day, and Price tolerance.
+  return `${slippage} Your limits now: ${limitText("Max per buy", basis.perTrade)}, ${limitText("Max per day", basis.daily)} `
     + `(each is checked again when it buys). Fee: Balchemy's swap fee comes out of the amount above (at most ${bpsText(PRIVATE_MAX_FEE_BPS)}: `
     + "your runner refuses more); the Solana network fee is paid on top and is only estimated when the swap is signed.";
 }
@@ -439,9 +454,9 @@ export function privateChatPlanStepLine(reading: BehaviorRuleReadingBody, buy?: 
   switch (reading.kind) {
     case "adhoc_buy": {
       const { size, strategyExits, strategyFilters } = reading.value;
-      const words = size === "per_buy" ? "your per-buy amount" : "bps" in size ? PRIVATE_READING_SIZE_TEXT[size.bps] : `${size.sol} SOL`;
+      const words = sizeWords(size);
       const amount = buy === undefined || (typeof size === "object" && "sol" in size) ? words
-        : buy.lamports === null ? `${words} (no SOL amount: your per-buy amount could not be read, so this buys nothing)` : `${words} = ${solText(buy.lamports)} SOL`;
+        : buy.lamports === null ? `${words} (no SOL amount: your buy size could not be read, so this buys nothing)` : `${words} = ${solText(buy.lamports)} SOL`;
       const terms = buy?.basis !== undefined && buy.basis.slippageBps !== undefined ? ` ${privateChatPlanBuyTerms(buy.basis)}` : "";
       return `One-off buy of this coin: ${amount}${strategyExits ? ", with your strategy's exits" : ""}`
         + `${strategyFilters ? ", only if it passes your strategy's filters" : ""}. Not part of your strategy's signals.${terms}`;
@@ -471,7 +486,7 @@ function numberLine(reading: BehaviorRuleReading, role: BehaviorRuleReadingNumbe
   if (role === "condition") return "condition number";
   if (reading.kind === "adhoc_buy") {
     const size = reading.value.size;
-    return `buy size: ${size === "per_buy" ? "your per-buy amount" : "bps" in size ? PRIVATE_READING_SIZE_TEXT[size.bps] : `${size.sol} SOL`}`;
+    return `buy size: ${sizeWords(size)}`;
   }
   if (reading.kind === "adhoc_sell" || reading.kind === "conditional_exit") {
     return `sell share: ${PRIVATE_READING_SELL_TEXT[reading.value.sellBps]} (${reading.value.sellBps / 100}%)`;
@@ -652,6 +667,321 @@ export function privateChatPlanApprovalDigest(view: PrivateChatPlanView, rowInde
  * on an AI-mode head (`headAi`, D-20261202-16, D-20261203-02; review AA-5). Review AA-3: a row whose shown notes say it trades nothing
  * (PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES) is never approved, so in this version every exit row and every buy row of a plan made without one-off
  * buys refuses `row_unavailable`. */
+/** 0.13.0 B4 (stage A follow-up): the shared word list behind the `size_words` question (agent-rules) matches Turkish stems by prefix, so
+ * "yarın" (tomorrow), "yarış" (race), "çiftlik" (farm) and "çiftçi" (farmer) raise it like "yarısı" (half) or "çift" (double). These whole
+ * non-size words are the only sizing words the row refusal leaves out; any other sizing word (or one this check reads differently) refuses.
+ * The note itself is unchanged (notes feed both digests). Pure. */
+// Read on the Turkish lower case, not folded: folded "yaris" is both "yarış" (race) and "yarısı" (half), so only the written ş counts.
+const NOT_SIZE_WORD = /^(?:yar[ıi]n|yarış|[çc]iftlik|[çc]ift[çc]i)\p{L}*$/u;
+const FOLDED_SIZE_WORD = /^(?:yari|ceyre|dortte|bucuk|misl|cift)|^kat(?:i|in|ini|ina|inda|a|ta|li|lik)?$|^(?:\p{N}+[x×]|[x×]\p{N}+|×)$/u;
+/** A digit multiple ("2x", "x3", "×"): a sizing word although it holds a digit. */
+const DIGIT_MULTIPLE = /^(?:\p{N}+[x×]|[x×]\p{N}+|×)$/u;
+/** The pasted Solana address run of agent-rules (`withoutAddresses`, review R2 finding 1): one base58 run of 32 to 44 characters with a
+ * letter, on word boundaries. Blanked before the words are read, so a mint that starts with a size stem ("yari…", "cift…") is never one. */
+const PASTED_ADDRESS = /(?<![\p{L}\p{M}\p{N}])[1-9A-HJ-NP-Za-km-z]{32,44}(?![\p{L}\p{M}\p{N}])/gu;
+function foldWord(word: string): string {
+  return word.toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/gu, "i");
+}
+/** Security review c finding 3 (fail closed for one-off buys): the unit words amounts are written in, read on the folded form. They are left out
+ * of the shared T4 reader's count, comparative and base words (behaviorRuleJudgmentOtherSizeTokens), so "0.1 sol" never counts. */
+const UNIT_WORD = /^(?:sol|eth|usd|usdc|usdt|lamports?|tl|dolar\p{L}*|lira\p{L}*)$/u;
+/** Folded forms the shared reader lists only with Turkish letters ("butce", "cuzdan", "tum" typed without them). */
+const FOLDED_BASE_WORD = /^(?:bakiye\p{L}*|butce\p{L}*|cuzdan\p{L}*|sermaye\p{L}*|hepsi\p{L}*|tum|tumu\p{L}*)$/u;
+/** More share and multiple words the shared list does not hold, read on the folded form: percent, and the verb forms of double, triple and
+ * halve ("double" and "triple" themselves are the shared list's, with its "double bottom" exception). */
+const EXTRA_SIZE_WORD = /^(?:yuzde\p{L}*|percent\p{L}*|pct|doubled|doubles|doubling|tripled|triples|tripling|quadrupl\p{L}*|halve\p{L}*|halving|twofold|threefold|fourfold)$/u;
+/** Round 2 (security review d finding 5), one-off buys only, read folded: counts, repeats, wholes, remainders, maximums, ordinal fractions
+ * and multiples ("times" whatever follows it, "iki tane", "adet", "tekrar", "again", "ikiye katla", "tamamını", "bütün", "maksimum", "kalan",
+ * "the rest", "entire", "a fifth", "fivefold"). A word missing here never changes the amount on the card; the buy is made once. */
+const COUNT_SIZE_WORD = new RegExp(`^(?:${[
+  "times", "tane\\p{L}*", "adet\\p{L}*", "tekrar\\p{L}*", "again", "katla\\p{L}*", "tamam(?:i|in|ini|ina|inda|indan|en)", "butun\\p{L}*",
+  "maks", "maksimum\\p{L}*", "maxim\\p{L}*", "kalan\\p{L}*", "rest", "remain\\p{L}*", "leftover\\p{L}*", "entire\\p{L}*", "whole",
+  "(?:third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)s?", "(?:two|three|four|five|six|seven|eight|nine|ten|hundred)fold",
+  "(?:quintupl|sextupl|multipl)\\p{L}*",
+].join("|")})$`, "u");
+/** A number word (one to ten, "bir" to "on"), counted when it stands right before a unit word or a count noun ("bir sol", "five sol",
+ * "iki tane", "two times"), read folded. */
+const NUMBER_WORD = /^(?:one|two|three|four|five|six|seven|eight|nine|ten|bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on)$/u;
+const COUNT_NOUN = /^(?:times?|tane\p{L}*|adet\p{L}*|kez\p{L}*|kere\p{L}*|defa\p{L}*|sefer\p{L}*)$/u;
+/** A Turkish fraction ("üçte bir", "onda iki"): a number word with -de/-da/-te/-ta followed by a number word or digits, read folded. */
+const TR_FRACTION = /^(?:iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on|yuz)(?:de|da|te|ta)$/u;
+const TR_FRACTION_COUNT = /^(?:bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on)$/u;
+/** The count words (kez, kere, defa, sefer) after these mean "this time", "first time", "last time", never a count. */
+const TR_THIS_TIME = /^(?:bu|su|o|ilk|son)$/u;
+const TR_COUNT_WORD = /^(?:kez|kere|defa|sefer)\p{L}*$/u;
+/** A percent sign, with the number written beside it: a share in digits ("%50", "50 %") is never part of a plain buy. */
+const PERCENT_SIGN = /[%\u066a\uff05]\s?\p{N}+(?:\.\p{N}+)?|\p{N}+(?:\.\p{N}+)?\s?[%\u066a\uff05]|[%\u066a\uff05]/gu;
+/** The sizing words of one statement: `flagged`, every token the shared list (or its folded Turkish stems) reads as a share or a multiple,
+ * and (security review c finding 3) every count, comparative and base word of the shared T4 reader except the unit words, "daha" (only a
+ * modifier: "daha sonra" is "later"), "az önce/sonra" and a count word after "bu", "şu", "o", "ilk" or "son"; also percent words and signs,
+ * the verb forms of double, triple and halve, and Turkish fractions ("üçte bir"). `real`, those that are not one of the whole non-size words
+ * above; `words`, their original tokens (for the refusal text). Security review finding 3: the statement is split once, then each token is
+ * lower-cased the Turkish way and the plain way (marks stripped, review c finding 4) and both lists are read (same indexes), so "TWICE"
+ * (Turkish "twıce") and "half" with a combining mark still count; the non-size words are read on the Turkish lower case only. Delta review
+ * finding 3: pasted addresses are blanked first. Review c finding 4: a token holding a digit is read by its letters ("çift1", "2kere"),
+ * unless it is a digit multiple ("2x"), which counts as it is. The text is read in NFC with marks kept inside a token, so a decomposed
+ * "çift" stays one word. Pure. */
+function sizingWords(statement: string): { readonly flagged: number; readonly real: number; readonly words: readonly string[] } {
+  const source = blankPastedAddresses(statement.normalize("NFC"));
+  const raw = source.split(/[^\p{L}\p{M}\p{N}×]+/u).filter((word) => word.length > 0);
+  // Index-aligned forms (map, never filter): the shared list reads the next token for its "double bottom" and "times a" exceptions.
+  const letters = raw.map((word) => (DIGIT_MULTIPLE.test(word.toLocaleLowerCase("tr-TR")) ? word : word.replace(/\p{N}+/gu, "")));
+  const turkish = letters.map((word) => word.toLocaleLowerCase("tr-TR"));
+  const plain = letters.map((word) => word.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase());
+  const folded = letters.map(foldWord);
+  const other = [...behaviorRuleJudgmentOtherSizeTokens(turkish), ...behaviorRuleJudgmentOtherSizeTokens(plain),
+    ...folded.flatMap((word, index) => (FOLDED_BASE_WORD.test(word) || TR_COUNT_WORD.test(word) ? [index] : []))]
+    .filter((index) => {
+      const word = folded[index]!;
+      if (UNIT_WORD.test(word)) return false;
+      // Round 2: only the plain time words "daha sonra", "daha önce", "az sonra" and "az önce" are left out ("daha fazla" counts).
+      if ((word === "daha" || word === "az") && /^(?:once|sonra)$/u.test(folded[index + 1] ?? "")) return false;
+      return !(TR_COUNT_WORD.test(word) && TR_THIS_TIME.test(folded[index - 1] ?? ""));
+    });
+  const flagged = [...new Set([...behaviorRuleJudgmentSizingTokens(turkish), ...behaviorRuleJudgmentSizingTokens(plain),
+    ...folded.flatMap((word, index) => (FOLDED_SIZE_WORD.test(word) || EXTRA_SIZE_WORD.test(word) || COUNT_SIZE_WORD.test(word)
+      || (NUMBER_WORD.test(word) && (UNIT_WORD.test(folded[index + 1] ?? "") || COUNT_NOUN.test(folded[index + 1] ?? "")))
+      || (TR_FRACTION.test(word) && (TR_FRACTION_COUNT.test(folded[index + 1] ?? "") || /^\p{N}+$/u.test(raw[index + 1] ?? ""))) ? [index] : [])),
+    ...other])]
+    .filter((index) => letters[index]!.length > 0).sort((a, b) => a - b);
+  const real = flagged.filter((index) => !NOT_SIZE_WORD.test(turkish[index]!));
+  const signs = source.match(PERCENT_SIGN) ?? [];
+  return { flagged: flagged.length + signs.length, real: real.length + signs.length,
+    words: [...real.map((index) => raw[index]!), ...signs] };
+}
+/** The pasted Solana address runs (PASTED_ADDRESS, with a letter) blanked with spaces of the same length. Pure. */
+function blankPastedAddresses(text: string): string {
+  return text.replace(PASTED_ADDRESS, (run) => (/[A-Za-z]/.test(run) ? " ".repeat(run.length) : run));
+}
+const ANY_DIGIT = /^\p{N}$/u;
+const ASCII_DIGIT = /^[0-9]$/;
+const STATEMENT_CUT = new Set([",", ";", ".", "\n"]);
+/** Security review c finding 1 (D-20261205-06): every place where splitRuleStatements (agent-rules, frozen) cuts the owner's text so that a
+ * number is split: it cuts at a newline, ",", ";" and "." except a "." with an ASCII digit right before and after it (a decimal point) or a
+ * letter on both sides. So "0,5", "0, 5", "1;5", "0. 5", "0.\n5" and digits of other scripts around a point are cut, and the part after the
+ * cut can read as a whole SOL amount ("0,5 sol bonk al" as 5 SOL). Found here: a cut with a digit before and after it (spaces allowed,
+ * Unicode digits too), except the plain ASCII decimal point "d.d"; and a ".", "," or ";" with no digit right before it and a digit right
+ * after it (".5", ",5"). Pasted addresses are blanked first. Returns the owner's own number text of each (spaces folded), in order. Pure. */
+export function privateChatAmountCuts(ownerText: string): string[] {
+  const chars = Array.from(blankPastedAddresses(ownerText.normalize("NFC")));
+  const digit = (index: number): boolean => index >= 0 && index < chars.length && ANY_DIGIT.test(chars[index]!);
+  const space = (index: number): boolean => index >= 0 && index < chars.length && /^\s$/u.test(chars[index]!);
+  const cuts: string[] = [];
+  for (let at = 0; at < chars.length; at += 1) {
+    const char = chars[at]!;
+    if (!STATEMENT_CUT.has(char)) continue;
+    if (char === "." && ASCII_DIGIT.test(chars[at - 1] ?? "") && ASCII_DIGIT.test(chars[at + 1] ?? "")) continue;
+    let before = at - 1; while (space(before)) before -= 1;
+    let after = at + 1; while (space(after)) after += 1;
+    const touches = digit(before) && digit(after);
+    const leading = char !== "\n" && !digit(at - 1) && digit(at + 1);
+    if (!touches && !leading) continue;
+    let start = touches ? before : at; while (digit(start - 1)) start -= 1;
+    let end = touches ? after + 1 : at + 2; while (digit(end)) end += 1;
+    cuts.push(chars.slice(start, end).join("").replace(/\s+/gu, " "));
+  }
+  return cuts;
+}
+/** Round 2 (security review d findings 1 and 4): a character a one-off buy's message may not hold, because a reader or the screen can drop it
+ * while the statement split or the word reader does not: every character the reply sanitiser removes (private-judgment.ts, controls, bidi,
+ * zero-width and invisible characters, variation selectors, tags), any format character (\p{Cf}: zero-width space and joiner, word joiner,
+ * soft hyphen, BOM...), and any whitespace other than a space, a tab, CR and LF (hair space, no-break space, ideographic space...). Security
+ * review e finding 1: also the braille blank (U+2800, which the screen drops), every default-ignorable code point (the Hangul fillers U+115F,
+ * U+1160, U+3164 and U+FFA0, U+034F, the variation selectors from U+E0100), and private-use, unassigned and surrogate code points. */
+const HIDDEN_OR_UNUSUAL = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u2800\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}]|\p{Cf}|\p{Default_Ignorable_Code_Point}|\p{Co}|\p{Cn}|\p{Cs}|[^\S \t\r\n]/u;
+/** Whether the owner's message holds a hidden or unusual character (HIDDEN_OR_UNUSUAL). A one-off buy refuses then. Pure. */
+export function privateChatHiddenCharacter(ownerText: string): boolean {
+  return HIDDEN_OR_UNUSUAL.test(ownerText);
+}
+/** Round 2 (security review d finding 2): the only form a one-off buy's amount is written in: ASCII digits with no leading zero but "0", and
+ * an optional point with ASCII digits after it ("0.1", "1", "0.25"; never "0,1", ".5", "0.005k", "\uff11" or "\u0660\u066b\u0661"). */
+const PLAIN_AMOUNT = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+/** What may stand right before the amount's first digit inside its statement: nothing (the statement's start), ASCII whitespace or an opening
+ * bracket. A leading mark the split does not cut ("\uff0e5", "\u00b75", "\u066b5") is anything else. */
+const BEFORE_AMOUNT = /^[ \t\r\n([{]$/;
+/** Whether the owner wrote the buy amount at `at` of `statement` in the plain form (PLAIN_AMOUNT) with nothing but the statement's start,
+ * ASCII whitespace or an opening bracket right before it. Pure. */
+function plainAmountAt(statement: string, at: readonly [number, number]): boolean {
+  const before = at[0] > 0 ? statement[at[0] - 1] : undefined;
+  return PLAIN_AMOUNT.test(statement.slice(at[0], at[1])) && (before === undefined || BEFORE_AMOUNT.test(before));
+}
+/** Each statement of splitRuleStatements (agent-rules, frozen) with its raw start in the owner's text: the same cut rule (a newline, ",", ";"
+ * and "." except a point with an ASCII digit on both sides or an ASCII letter on both sides), the same trim, empty statements skipped. Pure. */
+function ruleStatementPlaces(input: string): Array<{ readonly start: number; readonly text: string }> {
+  const places: Array<{ readonly start: number; readonly text: string }> = [];
+  let from = 0;
+  const close = (end: number): void => {
+    const piece = input.slice(from, end);
+    if (piece.trim()) places.push({ start: from + piece.length - piece.trimStart().length, text: piece.trim() });
+  };
+  for (let index = 0; index < input.length; index += 1) {
+    const character = input[index];
+    if (character !== "\n" && character !== ";" && character !== "," && character !== ".") continue;
+    if (character === "." && ((/\d/.test(input[index - 1] ?? "") && /\d/.test(input[index + 1] ?? ""))
+      || (/[a-z]/i.test(input[index - 1] ?? "") && /[a-z]/i.test(input[index + 1] ?? "")))) continue;
+    close(index);
+    from = index + 1;
+  }
+  close(input.length);
+  return places;
+}
+/** Security review e finding 3: when the buy amount opens its statement (only ASCII whitespace or an opening bracket before it) and the owner's
+ * text before that statement ends, ASCII whitespace skipped, with ".", "," or ";" ("buy . 5 sol of bonk", "buy , 5 sol of bonk": the split
+ * cut there, so the amount may be the end of another number), that mark with the amount, spaces folded (". 5"); else null (also for an
+ * amount written from "0", owner decision of G5). When the statements
+ * cannot be placed in the owner's text as splitRuleStatements returns them, the amount itself (fail closed). Pure. */
+export function privateChatCutBeforeAmount(ownerText: string, sentence: number, at: readonly [number, number]): string | null {
+  const statements = splitRuleStatements(ownerText);
+  const statement = statements[sentence];
+  if (statement === undefined) return null;
+  if (!Array.from(statement.slice(0, at[0])).every((char) => BEFORE_AMOUNT.test(char))) return null;
+  const places = ruleStatementPlaces(ownerText);
+  const place = places[sentence];
+  if (places.length !== statements.length || places.some((item, index) => item.text !== statements[index]) || place === undefined
+    || !ownerText.startsWith(statement, place.start)) {
+    return statement.slice(at[0], at[1]);
+  }
+  // Owner decision (G5): an amount written from "0" ("tamam, 0.5 sol bonk al") is exempt: a mark before it cannot make it larger, and a digit
+  // before the mark is already refused as another number.
+  if (statement.slice(at[0], at[1]).startsWith("0")) return null;
+  let before = place.start - 1;
+  while (before >= 0 && /^[ \t\r\n\f\v]$/.test(ownerText[before] ?? "")) before -= 1;
+  const mark = before >= 0 ? ownerText[before] : undefined;
+  return mark === "." || mark === "," || mark === ";"
+    ? `${ownerText.slice(before, place.start)}${statement.slice(0, at[1])}`.replace(/\s+/gu, " ") : null;
+}
+/** Round 2 (security review d finding 3, while chat exits are off): every number of the owner's message (a digit run of any script, with
+ * points and commas between digits kept in one number) that is not inside the buy amount the owner wrote (`sentence` and the statement
+ * offsets `at`; null: no amount, so every number is returned). Pasted addresses are blanked first, as the shared reader does. In order,
+ * as written. Security review e finding 4: a statement with no such number is read on its NFKD form as well, character by character, so a
+ * character that folds to a digit ("\u32c4" is "5\u6708", "\u33e0" is "1\u65e5") counts; it is named as written. Pure. */
+export function privateChatOtherNumbers(ownerText: string, sentence: number, at: readonly [number, number] | null): string[] {
+  return splitRuleStatements(ownerText).flatMap((statement, index) => {
+    const inside = (start: number, length: number): boolean => index === sentence && at !== null && at[0] <= start && start + length <= at[1];
+    const source = blankPastedAddresses(statement);
+    const numbers = [...source.matchAll(/\p{N}+(?:[.,]\p{N}+)*/gu)].filter((match) => !inside(match.index ?? 0, match[0].length))
+      .map((match) => match[0]);
+    if (numbers.length > 0) return numbers;
+    const folded: string[] = [];
+    let offset = 0;
+    for (const char of source) {
+      if (!inside(offset, char.length) && /\p{N}/u.test(char.normalize("NFKD"))) folded.push(char);
+      offset += char.length;
+    }
+    return folded;
+  });
+}
+export function privateSizeWordsFalseMatch(statement: string): boolean {
+  const words = sizingWords(statement);
+  return words.flagged > 0 && words.real === 0;
+}
+/** D-20261205-06 (delta review findings 1 and 2): how many real sizing words (sizingWords) the owner's whole message holds, read statement by
+ * statement (splitRuleStatements), so a word after a comma, a period or a newline ("bonk al 0.1 sol, yarısı kadar") counts like one inside
+ * the buy. A one-off buy takes the yes only when this is 0. Pure. */
+export function privateMessageSizeWordCount(ownerText: string): number {
+  return splitRuleStatements(ownerText).reduce((count, statement) => count + sizingWords(statement).real, 0);
+}
+/** Conformance review N3 and N4: what in the owner's message stops a one-off buy's yes under D-20261205-06, as the owner's own text: `cuts`,
+ * the numbers the statement split cuts in two (privateChatAmountCuts: "0,5", ".5"); `words`, the sizing words of the whole message ("2x",
+ * "kere", "%50"); `numbers`, the numbers no step uses (left out when a cut is named: the cut is their cause; and one inside a named word).
+ * Each list without repeats. Round 2 (security review d): `hidden`, the message holds a hidden or unusual character; `form`, the buy amount as
+ * written when it is not in the plain form or something other than a space or an opening bracket stands right before it (else null);
+ * `numbers` also holds, while chat exits are off, every number outside the buy's own amount (privateChatOtherNumbers; only with `steps`).
+ * Pure. */
+export interface PrivateChatPlanAmountCauses {
+  readonly hidden: boolean;
+  readonly cuts: readonly string[];
+  readonly form: string | null;
+  readonly words: readonly string[];
+  readonly numbers: readonly string[];
+}
+/** Release review a (security minor): whether a number outside a one-off buy's own amount may stand in its message, as a chat exit's
+ * condition number: only while the compiled chat-exits switch is on AND the plan was made under it. The stored record alone never decides
+ * it, so a plan file rewritten with `chatExits: true` still refuses while the switch is off. Record parsing is unchanged. */
+function privateChatExitNumbersAllowed(record: Pick<PrivateChatPlanRecord, "chatExits">): boolean {
+  return PRIVATE_CHAT_EXITS_ENABLED && record.chatExits === true;
+}
+export function privateChatPlanAmountCauses(view: Pick<PrivateChatPlanView, "record" | "unused"> & { readonly steps?: PrivateChatPlanView["steps"] }):
+  PrivateChatPlanAmountCauses {
+  const ownerText = view.record.ownerText;
+  const words = [...new Set(splitRuleStatements(ownerText).flatMap((statement) => sizingWords(statement).words))];
+  const step = view.steps?.find((item) => item.kind === "adhoc_buy");
+  const sentence = step === undefined ? undefined : view.record.readings[Number(step.stepId.slice(1)) - 1]?.sentence;
+  const at = step === undefined ? null : buyAmountAt(step);
+  const statement = sentence === undefined ? undefined : splitRuleStatements(ownerText)[sentence];
+  // Security review e finding 3: a mark the split cut at right before a statement the amount opens (". 5") is named as a cut, only when no
+  // other cut is named (a cut such as "0,5" already names that mark).
+  const found = privateChatAmountCuts(ownerText);
+  const lead = found.length === 0 && sentence !== undefined && at !== null ? privateChatCutBeforeAmount(ownerText, sentence, at) : null;
+  const cuts = [...new Set([...found, ...(lead !== null ? [lead] : [])])];
+  // The amount with the character right before it (whole code point), so a mark like "\uff0e" in "\uff0e5" is named too.
+  const form = statement !== undefined && at !== null && !plainAmountAt(statement, at)
+    ? `${Array.from(statement.slice(0, at[0])).pop() ?? ""}${statement.slice(at[0], at[1])}`.trim() : null;
+  const others = sentence !== undefined && at !== null && !privateChatExitNumbersAllowed(view.record) ? privateChatOtherNumbers(ownerText, sentence, at) : [];
+  // A number inside a named word ("2" of "2x", "50" of "%50") is named by that word.
+  return { hidden: privateChatHiddenCharacter(ownerText), cuts, form, words,
+    numbers: cuts.length > 0 ? [] : [...new Set([...view.unused, ...others])].filter((number) => !words.some((word) => word.includes(number))) };
+}
+/** D-20261205-06: the one amount form a one-off buy takes. UX recheck M5: a point only for a fraction ("buy BONK 1 SOL" takes a yes too). */
+export const PRIVATE_CHAT_PLAN_AMOUNT_RULE_TEXT = "Write one amount in SOL with digits (a point, never a comma, for a fraction), like 0.5 SOL.";
+/** Conformance review N3 and N4: what the owner writes instead, naming the cause in the owner's own words (each quoted, display-safe, at most
+ * 32 characters, at most 4 named). Pure. */
+export function privateChatPlanAmountFixText(view: Pick<PrivateChatPlanView, "record" | "unused"> & { readonly steps?: PrivateChatPlanView["steps"] }): string {
+  const { hidden, cuts, form, words, numbers } = privateChatPlanAmountCauses(view);
+  const quoted = (items: readonly string[]): string => {
+    const shown = items.slice(0, 4).map((item) => {
+      const text = privateDecisionDisplayText(item.replace(/\s+/gu, " ").trim());
+      return `"${Array.from(text).length > 32 ? `${Array.from(text).slice(0, 31).join("")}…` : text}"`;
+    });
+    return `${shown.join(", ")}${items.length > 4 ? " and more" : ""}`;
+  };
+  const parts = [PRIVATE_CHAT_PLAN_AMOUNT_RULE_TEXT];
+  // UX recheck NP1: the whole message is checked, so the whole message is typed again.
+  if (hidden) {
+    parts.push("Your message holds a hidden or unusual character (a no-break space such as Option+Space, a zero-width character copied with text, "
+      + "or an emoji). Type the whole message again by hand with plain spaces and no emoji; paste only the coin's address.");
+  }
+  // UX recheck M5: a cut between digits ("0,5") reads as two numbers; a leading mark (".5") reads as the digits after it (5).
+  const split = cuts.filter((cut) => ANY_DIGIT.test(Array.from(cut)[0] ?? ""));
+  // Security review e finding 3: a mark with a space or a line break before an amount that opens its statement (". 5", ", 0.5") is named on
+  // its own: the amount is written plainly, and only the mark has to go.
+  const apart = cuts.filter((cut) => !split.includes(cut) && !ANY_DIGIT.test(Array.from(cut)[1] ?? ""));
+  const leading = cuts.filter((cut) => !split.includes(cut) && !apart.includes(cut));
+  if (split.length > 0) {
+    parts.push(`${quoted(split)} ${split.length === 1 ? "reads" : "read"} as two numbers: write the amount as one number with a point and a digit before it.`);
+  }
+  if (leading.length > 0) {
+    parts.push(`${leading.slice(0, 4).map((cut) => `${quoted([cut])} reads as ${quoted([Array.from(cut).slice(1).join("")])}`).join(", ")}`
+      + `${leading.length > 4 ? " and more" : ""}: write the amount as one number with a point and a digit before it.`);
+  }
+  for (const cut of apart.slice(0, 4)) {
+    const mark = Array.from(cut)[0] ?? "";
+    parts.push(`${quoted([cut])}: the "${mark}" right before the amount splits your message there, so the amount could be read as part of `
+      + `another number. Remove that "${mark}".`);
+  }
+  if (form !== null && cuts.length === 0) {
+    parts.push(`${quoted([form])} is not written plainly: type the amount with the digits 0 to 9, a point for a fraction and a space before it.`);
+  }
+  const extra = [...words, ...numbers];
+  if (extra.length > 0) parts.push(`Remove ${quoted(extra)}.`);
+  if (!hidden && cuts.length === 0 && form === null && extra.length === 0) parts.push("Leave out words like half or twice and any other number.");
+  return parts.join(" ");
+}
+/** D-20261205-06: the one-off buy row's amount is an explicit SOL amount the owner wrote with digits inside the buy: a `{sol}` size, not read
+ * from words (no `words` note), and its one buy size number carries the owner's own digits (the validator placed them inside the buy's span).
+ * Round 2 (security review d finding 2): written in the plain form, with only the statement's start, ASCII whitespace or an opening bracket
+ * right before it (plainAmountAt, read on the owner's own statement). Pure. */
+function privateBuyAmountInDigits(step: PrivateChatPlanStep, size: Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]["size"],
+  statement: string): boolean {
+  if (typeof size !== "object" || !("sol" in size) || step.notes.includes("words")) return false;
+  const at = buyAmountAt(step);
+  return at !== null && plainAmountAt(statement, at);
+}
+/** The statement offsets of a buy row's one buy size the owner wrote with digits, or null (none, more than one, or read from words). Pure. */
+function buyAmountAt(step: PrivateChatPlanStep): readonly [number, number] | null {
+  const sizes = (step.numbers ?? []).filter((number) => number.role === "buy_size");
+  return sizes.length === 1 && sizes[0]!.written !== null && sizes[0]!.at !== null && /\p{N}/u.test(sizes[0]!.written) ? sizes[0]!.at : null;
+}
 export function privateChatPlanApprovalRefusal(view: PrivateChatPlanView, rowIndex: number, stepId: string,
   exitData: PrivateChatPlanExitData | null, headAi: boolean): PrivateChatPlanRefusal | undefined {
   const step = Number.isSafeInteger(rowIndex) ? view.steps[rowIndex] : undefined;
@@ -666,6 +996,38 @@ export function privateChatPlanApprovalRefusal(view: PrivateChatPlanView, rowInd
   if (step.kind === "adhoc_buy" && (reading.value as Record<string, unknown>).strategyFilters === true) return "row_filters";
   if ((step.kind === "conditional_exit") !== (exitData !== null)) return "exit_choice";
   if (step.notes.some((note) => PRIVATE_CHAT_PLAN_UNAVAILABLE_NOTES.includes(note))) return "row_unavailable";
+  // D-20261205-03 (1), D-20261203-20 (1): a buy row whose amount words conflict (its `size_words` question, kept a note and never added to
+  // here: notes feed both digests) takes no yes; the owner writes one amount and the request in full.
+  if (step.kind === "adhoc_buy") {
+    // Delta review finding 1: a statement that cannot be found refuses (never read as an empty statement).
+    const statement = splitRuleStatements(view.record.ownerText)[reading.sentence];
+    if (statement === undefined) return "row_amount_unclear";
+    // Round 2 (security review d findings 1 and 4): a hidden or unusual character anywhere in the message refuses (fail closed): the screen
+    // and the readers may drop it, so ".\u{feff}5" or "tw\u{200b}ice" could read otherwise than the owner saw.
+    if (privateChatHiddenCharacter(view.record.ownerText)) return "row_amount_unclear";
+    // Security review c findings 1 and 2 (each refuses on its own): a number the statement split cuts in two ("0,5 sol bonk al" can read as
+    // 5 SOL, "buy .5 sol of bonk" as 5 SOL with no number left over), and any number of the message no step uses ("bonk al 0.1 sol, %50").
+    if (privateChatAmountCuts(view.record.ownerText).length > 0 || view.unused.length > 0) return "row_amount_unclear";
+    if (step.notes.includes("size_words") && !privateSizeWordsFalseMatch(statement)) return "row_amount_unclear";
+    // D-20261205-06 (delta review findings 1 to 3): only one SOL amount the owner wrote with digits inside the buy takes the yes, and only
+    // when the whole message has no sizing word. The per-buy amount, a share or multiple (in words or digits), a SOL amount read from words,
+    // and digits beside any sizing word anywhere in the message all refuse. Local and pure (no note, no digest change).
+    const size = (reading.value as Extract<BehaviorRuleReadingBody, { kind: "adhoc_buy" }>["value"]).size;
+    if (!privateBuyAmountInDigits(step, size, statement) || privateMessageSizeWordCount(view.record.ownerText) > 0) return "row_amount_unclear";
+    // Security review e finding 3: an amount that opens its statement right after a ".", "," or ";" the split cut at ("buy . 5 sol of bonk").
+    const amountAt = buyAmountAt(step);
+    if (amountAt === null || privateChatCutBeforeAmount(view.record.ownerText, reading.sentence, amountAt) !== null) return "row_amount_unclear";
+    // Round 2 (security review d finding 3): while chat exits are off, no number of the message may stand outside the buy's own amount, even
+    // one a reading claims as a condition number (view.unused lists only the numbers no reading claims). Release review a: "off" is the
+    // compiled switch, never the plan file's own chatExits field alone (a rewritten record cannot skip this refusal).
+    if (!privateChatExitNumbersAllowed(view.record) && privateChatOtherNumbers(view.record.ownerText, reading.sentence, buyAmountAt(step)).length > 0) {
+      return "row_amount_unclear";
+    }
+  }
+  // D-20261205-03 (2), D-20261205-04 (1), D-20261203-20 (2): a buy row whose coin is only flagged from words (`coin_words`) takes no yes.
+  // A coin on the program's own short list is still bought by name, and every other coin only by a pasted address: both resolve before this
+  // point, and a flag is raised only when the coin words stand outside the row's own words.
+  if (step.kind === "adhoc_buy" && step.notes.includes("coin_words")) return "row_coin_words";
   // L8: an exit after the buy is set on the lot this plan's own buy opens, so the plan must have a buy of its coin.
   if (step.kind === "conditional_exit" && (reading.value as Record<string, unknown>).after === "this_buy"
     && !view.steps.some((item) => item.kind === "adhoc_buy" && !item.notes.some((note) => note === "coin_one" || note === "coin_paste" || note === "coin_unit"
@@ -891,7 +1253,7 @@ Return exactly one JSON object and nothing else: {"schema":"${BEHAVIOR_RULE_READ
 Each reading is {"id":"r1".."r${PRIVATE_CHAT_PLAN_MAX_READINGS}","sentence":the index of one item of sentences,"span":"the owner's exact words of that one sentence that state this step","kind":one of kinds,"value":the closed value of that kind}; a conditional_exit reading also has "condition", and no other reading has it.
 The span must be copied from that sentence exactly; never paraphrase, translate, join two sentences or add words. No two readings share a word: the spans and condition words of all readings are separate. Assign every number the owner wrote to exactly one role of one step: a buy size, a sell share, or a condition number (or to no step at all); never give one number two roles or two steps. Every number you give must be written in that step's own span (a condition number in its own condition words); if the owner wrote it in words, the span has no digit and the owner checks it. The program shows each number with the role you gave it, and the owner's yes is the only proof of that role.
 "asset" is the owner's own words naming the coin (a ticker or a full address), copied exactly from one sentence of the message; a step that refers to a coin named in another sentence uses those words. At most one adhoc_buy, with one size: if its sentence states another amount or share, the program shows a conflict. If the buy's sentence writes any digit outside a pasted address, the buy amount must be one the owner wrote in digits for the buy itself, never a number of a condition (in "jup al %25 düşerse yarısını sat" the "%25" belongs to the condition "%25 düşerse", not to the buy); otherwise use kind unclear for the buy. Never give an address, a mint, a name or a number the owner did not write. If a step is not clear, use kind unclear; if it needs data the program does not have, use kind needs_data; if a part asks for nothing, use kind no_rule.
-Values: adhoc_buy {"asset":"...","size":{"bps":2500|5000|7500|20000|30000} (a quarter, half, three quarters, twice or three times the owner's per-buy amount) or {"sol":"the owner's SOL amount"} or "per_buy","strategyExits":true|false,"strategyFilters":true|false}; adhoc_sell {"asset":"...","sellBps":2500|5000|10000}; analysis {"asset":"...","reports":["candidate"|"risk", ...]}; conditional_exit {"after":"this_buy"|"held_position","asset":"...","sellBps":2500|5000|10000,"conditionNumbers":[every number written in its condition, in order, as a plain decimal string, e.g. ["30"] for "%30 düşerse"; [] when none]}, whose "condition" is the owner's exact condition words of the same sentence and whose span is only the owner's sell words with the sell verb and the share they state (a number written right beside the sell verb, such as "%50" in "%30 düşerse %50 sat", is the sell's share and never part of the condition), never sharing a word with the condition: sellBps is the share the sell words state, never the condition's number; follow_up {"asset":"...","mode":"once_now"|"with_reviews"}; needs_data {"topic":one of needsDataTopics}; unclear {"ask":one of unclearAsks}; no_rule {}.`;
+Values: adhoc_buy {"asset":"...","size":{"bps":2500|5000|7500|20000|30000} (a quarter, half, three quarters, twice or three times the owner's buy size) or {"sol":"the owner's SOL amount"} or "per_buy","strategyExits":true|false,"strategyFilters":true|false}; adhoc_sell {"asset":"...","sellBps":2500|5000|10000}; analysis {"asset":"...","reports":["candidate"|"risk", ...]}; conditional_exit {"after":"this_buy"|"held_position","asset":"...","sellBps":2500|5000|10000,"conditionNumbers":[every number written in its condition, in order, as a plain decimal string, e.g. ["30"] for "%30 düşerse"; [] when none]}, whose "condition" is the owner's exact condition words of the same sentence and whose span is only the owner's sell words with the sell verb and the share they state (a number written right beside the sell verb, such as "%50" in "%30 düşerse %50 sat", is the sell's share and never part of the condition), never sharing a word with the condition: sellBps is the share the sell words state, never the condition's number; follow_up {"asset":"...","mode":"once_now"|"with_reviews"}; needs_data {"topic":one of needsDataTopics}; unclear {"ask":one of unclearAsks}; no_rule {}.`;
 /** The exact provider messages of one chat interpret call (design 2.9): the owner's current message split by code, and closed lists. Never
  * the history, the working set, research reports, token names or descriptions or earlier replies: none of them is a parameter. */
 export function privateChatPlanMessages(statements: readonly string[]): LlmMessage[] {
@@ -944,12 +1306,18 @@ export async function requestPrivateChatReadings(options: { adapter: LlmAdapter;
   catch (error: unknown) { if (error instanceof PrivateModelBudgetError) throw error; return parsed; }
   return parseBehaviorRuleReadings(second.trim(), input);
 }
-/** The code-built reply of a plan: what was read, that nothing was done, and the card line. */
+/** The code-built reply of a plan: what was read, that nothing was done, and the card line. 0.13.0 card stage (R3-6): a plan made while
+ * one-off buys are on says that a buy needs its own typed YES and passphrase on the card; any other plan buys and sells nothing. Reply text
+ * only (never bound by a digest). */
 export function privateChatPlanReply(view: PrivateChatPlanView): string {
   const count = view.steps.length;
+  const buys = view.record.oneOffBuys === true && view.steps.some((step) => step.kind === "adhoc_buy")
+    ? `A buy is made only after your typed ${PRIVATE_CHAT_PLAN_APPROVAL_WORD} and your trading wallet passphrase on its row, within 2 minutes.`
+      // Conformance review 10: a plan without a buy row says what this plan does, never that buys do not exist.
+      : "This plan buys and sells nothing.";
   return `I read your message as ${count} step${count === 1 ? "" : "s"}. Nothing was done yet. The plan card opens now (Ctrl+E opens it again): `
     + "it shows each step beside your own words, and only your typed RUN there starts the steps marked \"now\" (reports and one summary). "
-    + `Nothing is bought or sold in this version.\n${setupCardLine({ kind: "chat_plan", planId: view.record.planId })}`;
+    + `${buys}\n${setupCardLine({ kind: "chat_plan", planId: view.record.planId })}`;
 }
 /** The interpret step of a chat message (design 2.7 "Gate"): read, validate, build, save, reply with the code-built card line. Every outcome
  * is a code-built reply; a budget refusal is rethrown (the conversation's own budget answer). */
@@ -1030,6 +1398,9 @@ export const PRIVATE_CHAT_PLAN_REFUSALS = Object.freeze(["plan_not_found", "plan
   "row_amount_unknown",
   // Review M4: a buy row whose slippage is above what a buy may use.
   "row_slippage_high",
+  // 0.13.0 adhoc A (D-20261205-03): a buy row whose amount words conflict, or whose coin is only flagged from words, takes no yes. Local only:
+  // returned to the owner's own cockpit and noted in memory, never stored in a plan or sent to the backend.
+  "row_amount_unclear", "row_coin_words",
   // L8: the owner's yes on a standing chat exit (held_position: the coin's lots at the yes; the record that keeps the exit).
   "exit_no_position", "exit_position_not_ai", "exit_position_count", "exit_positions_unreadable", "exit_not_saved",
   // Review R3: a kept exit needs the unlocked trading wallet (its tag, R3-1) and a position the AI reviews (D-20261202-08, R3-4).
@@ -1071,7 +1442,7 @@ export const PRIVATE_CHAT_PLAN_REFUSAL_TEXT: Readonly<Record<PrivateChatPlanRefu
   approval_late: "This plan was shown more than 2 minutes ago, and no answer within 2 minutes means no buy, so your yes was not recorded. Send "
     + "your message again for a new plan. Nothing was done.",
   // Review AA-6: the agent was armed, disarmed or stopped after the yes.
-  approval_agent_changed: "Your agent was armed, disarmed or stopped after your yes, so your yes does not count. Send your message again for "
+  approval_agent_changed: "Your agent was armed or stopped, or its arming ended, after your yes, so your yes does not count. Send your message again for "
     + "a new plan. Nothing was done.",
   agent_unreadable: "Your agent's state could not be read just now, so your yes was not recorded. Try again in a moment. Nothing was done.",
   // Review AA-5, D-20261202-16 (D-20261203-02).
@@ -1081,10 +1452,23 @@ export const PRIVATE_CHAT_PLAN_REFUSAL_TEXT: Readonly<Record<PrivateChatPlanRefu
   row_unavailable: "This step's own text says it is not available in this version, so your yes was not recorded: nothing is bought or sold. "
     + "Nothing was done.",
   exit_removed: "You chose to remove this exit, so it never sells. Nothing was done.",
-  row_amount_unknown: "This buy step shows no SOL amount (your per-buy amount could not be read when the plan was made), so your yes was not "
-    + "recorded: nothing is bought without its amount on the card. Set your per-buy amount, then send your message again. Nothing was done.",
-  row_slippage_high: `This buy step shows a slippage above the ${PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS / 100}% a buy may use, so your yes was not recorded: `
-    + "it would never be bought. Lower your slippage (balchemy runner sizing), then send your message again. Nothing was done.",
+  // Conformance review N3 (D-20261205-06): only a SOL amount written with digits reaches this check, so the amount itself cannot be bought.
+  row_amount_unknown: "This buy step's SOL amount cannot be bought as written (it is 0, has more than 9 digits after the point, or is too "
+    + `large), so your yes was not recorded and nothing is bought. ${PRIVATE_CHAT_PLAN_AMOUNT_RULE_TEXT} Then send `
+    + "your message again. Nothing was done.",
+  // Conformance review 15 (glossary 10): Price tolerance, changed in Settings.
+  row_slippage_high: `This buy step shows a price tolerance above the ${PRIVATE_EXECUTION_MAX_SLIPPAGE_BPS / 100}% a buy may use, so your yes was not `
+    + "recorded: it would never be bought. Lower your price tolerance in Settings, then send your message again. Nothing was done.",
+  // D-20261205-06: a one-off buy takes the yes only with one SOL amount written with digits and no sizing word in the message. Conformance
+  // review N3: true for every cause (no amount in digits, a sizing word, another number, a decimal comma or a leading point).
+  // UX recheck M3 and M5: "count or share word" (glossary 8 retires "sizing"), and a point only for a fraction.
+  row_amount_unclear: "This buy step takes your yes only with one amount in SOL written with digits (a point, never a comma, for a fraction) "
+    + "inside the buy, and no other number or count or share word in your message (no 2x, half or twice; no decimal comma as in 0,5 and no "
+    + "leading point as in .5; no hidden or unusual character), so your yes was not recorded and nothing is bought. Write one amount in SOL "
+    + "with digits, like 0.5 SOL, for example: buy <CA> 0.5 SOL. Then send your message again. Nothing was done.",
+  row_coin_words: "This buy step's coin was read from your words outside this step, so your yes was not recorded and nothing is bought. Write "
+    + "the coin's name (only a few well-known names are looked up) or paste its full address (CA) inside the buy step itself, then send your "
+    + "message again. Nothing was done.",
   exit_no_position: "You hold no AI-bought position of this coin now, so this exit has nothing to sell and your yes was not recorded. Nothing was done.",
   exit_position_not_ai: "You hold a position of this coin that the AI did not buy, and a chat exit sells only AI-bought positions, so your yes "
     + "was not recorded: use your own stop-loss and take-profit there. Nothing was done.",
@@ -1103,13 +1487,13 @@ export const PRIVATE_CHAT_PLAN_REFUSAL_TEXT: Readonly<Record<PrivateChatPlanRefu
  * other recorded yes (it buys and sells nothing). privateChatPlanApprovedText picks one from the stored plan. */
 export const PRIVATE_CHAT_PLAN_APPROVED_TEXT = Object.freeze({
   buy: "Your yes for this buy is recorded. It counts only until 2 minutes after the plan was shown, and only on this runner until it "
-    + "restarts. The runner now tries this one buy under every limit and gate; runner status shows the outcome. Do not send the message again "
+    + "restarts. The runner now tries this one buy under every limit and gate; the plan card shows the outcome while it is open. Do not send the message again "
     + "for the same buy: a new plan is a new buy.",
   exit_kept: "Your yes for this exit is recorded and kept for the life of the position. The program sells the share shown only when a review "
     + "by your own model finds your condition holds, inside every limit; your stop-loss and take-profit always act first.",
   exit_removed: "Your choice is recorded: this exit is removed and never sells. Your stop-loss and take-profit still act.",
   none: "Your yes for this step is recorded. It counts only until 2 minutes after the plan was shown, and only on this runner until it "
-    + "restarts. One-off buys and AI sells from chat are not available in this version: nothing is bought or sold.",
+    + "restarts. This step buys and sells nothing.",
 } as const);
 export type PrivateChatPlanApprovedOutcome = keyof typeof PRIVATE_CHAT_PLAN_APPROVED_TEXT;
 /** Review R3-6: which approved text a recorded yes of `stepId` reads as (pure, from the stored plan alone): `buy` for a buy row of a plan made

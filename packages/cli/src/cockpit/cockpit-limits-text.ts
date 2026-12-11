@@ -27,8 +27,8 @@ export const COCKPIT_LIMITS_UNDESCRIBED = "× A part this version cannot describ
 
 /** The runner's server-check notes (PRIVATE_GUARDRAILS_SERVER_CHECK_TEXT) in the cockpit's words: the same two cases, the same meaning. */
 export const COCKPIT_LIMITS_SERVER_CHECK_TEXT: Readonly<Record<PrivateGuardrailsServerCheck, string>> = Object.freeze({
-  unanswered: "Balchemy did not answer the check for a newer signed version of your safety limits just now, so the version kept on this computer applies.",
-  unverified: "Balchemy answered the check for a newer signed version of your safety limits, but its answer did not verify on this computer "
+  unanswered: "Balchemy did not answer the check for a newer signed version of your limits just now, so the version kept on this computer applies.",
+  unverified: "Balchemy answered the check for a newer signed version of your limits, but its answer did not verify on this computer "
     + "(the record or its wallet signature did not match), so it was not used and the version kept on this computer applies. "
     + "This is not a connection problem; if it repeats, check that this agent is still linked to your own Hub wallet.",
 });
@@ -45,7 +45,7 @@ export function cockpitLimitsUsageLines(limits: RunnerGuardrailsLimits, usage: P
 export function cockpitLimitsSummary(limits: RunnerGuardrailsLimits): string {
   const cap = (field: "bankroll" | "maxTrade" | "maxOpenExposure" | "daily", none: string, some: (text: string) => string): string =>
     limits[field].kind === "none" ? none : some(privateGuardrailValue(limits, field));
-  return [cap("bankroll", "total budget no limit", (text) => `total budget ${text}`), cap("maxTrade", "no limit per trade", (text) => `${text} per trade`),
+  return [cap("bankroll", "total budget no limit", (text) => `total budget ${text}`), cap("maxTrade", "no limit per buy", (text) => `${text} per buy`),
     cap("maxOpenExposure", "no limit in open trades", (text) => `${text} in open trades`),
     limits.maxOpenTrades.kind === "none" ? "no limit on open trades" : `${limits.maxOpenTrades.count} open trade${limits.maxOpenTrades.count === 1 ? "" : "s"}`,
     `stop loss never deeper than ${privateGuardrailPercent(limits.maxStopLossBps)}`, cap("daily", "per day no limit", (text) => `${text} per day`)].join(" · ");
@@ -57,8 +57,8 @@ export function cockpitLimitsLines(limits: RunnerGuardrailsLimits, indent = "  "
 /** A runner-built sentence about the limits (a review row, a refusal reason) in the cockpit's words. The runner's numbers and order are kept;
  * only the banned words are replaced. */
 export function cockpitLimitsWords(text: string): string {
-  return text.replace(/\bguardrails\b/g, "safety limits").replace(/\bGuardrails\b/g, "Safety limits")
-    .replace(/\bguardrail\b/g, "safety limit").replace(/\bGuardrail\b/g, "Safety limit")
+  return text.replace(/\bguardrails\b/g, "signed limits").replace(/\bGuardrails\b/g, "Signed limits")
+    .replace(/\bguardrail\b/g, "signed limit").replace(/\bGuardrail\b/g, "Signed limit")
     .replace(/\bbankroll\b/g, "total budget").replace(/\bBankroll\b/g, "Total budget")
     .replace(/\bdirective\b/g, "strategy").replace(/\bDirective\b/g, "Strategy")
     .replace(/\bper UTC day\b/g, "per day");

@@ -116,6 +116,24 @@ export function privateModelPrice(provider: PrivateBrainProvider, model: string)
   return price ? { price, known: true } : { price: PRIVATE_MODEL_HIGHEST_PRICE, known: false };
 }
 
+/** 0.13.0 (D-20261205-01 (4)): the model marked recommended and shown first. Anthropic only: Claude Opus 5.5, which passed every scenario of
+ * the real-model canary (D-20261204-08). Conformance review 14 (UX spec decision 2): no OpenAI model has that evidence, so none is marked
+ * (the same answer as the first setup's model list). */
+export const PRIVATE_MODEL_RECOMMENDED: Readonly<Partial<Record<"openai" | "anthropic", string>>> = Object.freeze({ anthropic: "claude-opus-5-5" });
+/** The model IDs of this price table for a saved OpenAI or Anthropic key (the key never leaves the runner, so the provider's own list cannot
+ * be read here): the recommended one first when the provider has one (else the table's order), each with its price per million tokens. */
+export function privateModelTableChoices(provider: "openai" | "anthropic"): Array<{ id: string; label: string; hint: string }> {
+  const table = provider === "openai" ? OPENAI : ANTHROPIC;
+  const recommended = PRIVATE_MODEL_RECOMMENDED[provider];
+  const ids = recommended === undefined ? Object.keys(table) : [recommended, ...Object.keys(table).filter((id) => id !== recommended)];
+  return ids.map((id) => {
+    const price = table[id]!;
+    return { id, label: id, hint: `${id === recommended ? "recommended; " : ""}${formatPrivateModelUsd(price.input)} in / ${formatPrivateModelUsd(price.output)} out per 1M tokens` };
+  });
+}
+/** True when this table prices `model` for `provider` (an Anthropic dated snapshot counts as its alias). */
+export function privateModelListed(provider: PrivateBrainProvider, model: string): boolean { return privateModelPrice(provider, model).known; }
+
 function tokens(value: number): boolean { return Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000; }
 /** Integer micro-USD of one call, rounded up. */
 export function privateModelCallMicroUsd(price: PrivateModelPrice, inputTokens: number, outputTokens: number): number {

@@ -122,8 +122,9 @@ export async function runLocalEntry(options: Options): Promise<LocalEntryResult>
       const started = state.agents.find((agent) => agent.agentId === agentId);
       if (state.process !== "running" || !started || started.mode !== "shadow" || started.lifecycle !== "idle"
         || started.armed || started.execution !== "unavailable") throw unavailable(true);
-      options.write([`Local agent ${agentId} is running in shadow mode.`, "Execution is unavailable.",
-        `Next: pair with Hub (menu: pair), connect a model (menu: model), then create a trading wallet (menu: wallet).`,
+      // 0.13.0 U4 (spec 6.2, decision 10): the old launcher keeps its code; its lines name the guided setup (balchemy) as the next step.
+      options.write([`Local agent ${agentId} is running in shadow mode.`, "It cannot trade until it is set up and armed.",
+        "Next: run balchemy to set it up step by step (AI model, trading wallet, Hub link, strategy and limits).",
         "The runner stops when this computer restarts or shuts down, and does nothing while it sleeps; an unlocked wallet stays unlocked "
           + `across sleep (lock it with: balchemy runner wallet ${agentId} lock). After a restart, start it again with: balchemy runner start ${agentId}, then unlock your wallet.`, ""].join("\n"));
     } else {

@@ -1,8 +1,10 @@
 /** Review I3 (D-20261203-17): `balchemy runner chat-exits <agent>` lists the agent's standing chat exits (their `cx_` ids; read-only, no
  * passphrase), and `balchemy runner chat-exits <agent> withdraw <cx_id|all>` withdraws one, or all of them (the recover of a
  * `chat_exits_unverified` hold), with the trading-wallet passphrase over the owner's local socket (a hidden prompt, never echoed or kept).
- * A withdrawal only removes sell authority: nothing is bought, sold or signed. While chat exits are off in this version
- * (PRIVATE_CHAT_EXITS_ENABLED) it only says so and sends nothing; the daemon refuses both frames then too. */
+ * A withdrawal only removes sell authority: nothing is bought, sold or signed. 0.13.0 U5 (D-20261203-19 (2), D-20261205-04): the command
+ * is reachable while chat exits OR AI sells are on (PRIVATE_CHAT_EXITS_ENABLED or PRIVATE_MODEL_EXITS_ENABLED), the same gate the daemon
+ * serves both frames under, since the reviewer reads stored exits whenever AI sells are on. With both off it only says so and sends nothing;
+ * the daemon refuses both frames then too. */
 import { randomUUID } from "node:crypto";
 import type { CliFlags } from "../cli-options.js";
 import { TerminalError } from "../errors.js";
@@ -12,6 +14,7 @@ import { readPrivateBrainTarget, requestPrivateBrain, type PrivateBrainTarget } 
 import { parsePrivateBrainRequest, type PrivateBrainChatExitItem, type PrivateBrainRequest, type PrivateBrainResponse,
   type PrivateChatExitWithdrawRefusal } from "./private-brain-protocol.js";
 import { PRIVATE_CHAT_EXITS_ENABLED } from "./private-chat-plans.js";
+import { PRIVATE_JUDGMENT_CAPABILITIES } from "./private-judgment.js";
 import { exchangeWithSocketProof, socketProofFailure, socketProofUnlock, type SocketProofOutcome, type SocketProofSecret } from "./private-socket-proof-client.js";
 import type { PrivateTradingWalletTransport } from "./private-trading-keystore-client.js";
 
@@ -22,7 +25,7 @@ export type PrivateChatExitCommandResult = { kind: "off"; command: PrivateChatEx
 export interface PrivateChatExitCommandOptions {
   args: string[]; directory: string;
   flags: Pick<CliFlags, "json" | "dryRun">;
-  /** Test-only seam (PRIVATE_CHAT_EXITS_ENABLED, off): host code never passes it. */
+  /** Test-only seam (the chat exits OR AI sells gate, privateChatExitCommandsOn): host code never passes it. */
   enabled?: boolean;
   resolveTarget?(agentId: string): PrivateBrainTarget;
   transport?: (socketPath: string, input: PrivateBrainRequest) => Promise<PrivateBrainResponse>;
@@ -58,10 +61,13 @@ function refused(code: PrivateChatExitWithdrawRefusal, agentId: string, withdraw
     exitCode: code === "exit_not_found" || code === "already_withdrawn" ? 2 : 1 });
 }
 
+/** The gate of both frames, as the daemon reads it: chat exits on, or AI sells on (the reviewer reads stored exits then; the daemon's
+ * privatePositionReviewsOn of the compiled capabilities is this same `modelExits` value). */
+export function privateChatExitCommandsOn(): boolean { return PRIVATE_CHAT_EXITS_ENABLED || PRIVATE_JUDGMENT_CAPABILITIES.modelExits === true; }
 export async function runPrivateChatExitCommand(options: PrivateChatExitCommandOptions): Promise<PrivateChatExitCommandResult> {
   const command = parsePrivateChatExitArguments(options.args);
-  // While chat exits are off no exit is ever stored and the daemon refuses both frames: nothing is sent.
-  if (!(options.enabled ?? PRIVATE_CHAT_EXITS_ENABLED)) return { kind: "off", command };
+  // With chat exits and AI sells both off no exit is ever read and the daemon refuses both frames: nothing is sent.
+  if (!(options.enabled ?? privateChatExitCommandsOn())) return { kind: "off", command };
   if (options.flags.dryRun) return { kind: "dry_run", command };
   let target: PrivateBrainTarget;
   try { target = Object.freeze({ ...(options.resolveTarget ? options.resolveTarget(command.agentId) : readPrivateBrainTarget(options.directory, command.agentId)) }); }
@@ -78,7 +84,7 @@ export async function runPrivateChatExitCommand(options: PrivateChatExitCommandO
   const daemonError = (error: string, withdraw: boolean): never => {
     const off = error === "invalid_request";
     throw new TerminalError({ code: "RUNTIME_ERROR", title: withdraw ? "Chat exit not withdrawn" : "Chat exits not listed",
-      cause: off ? "The running runner does not take chat exit commands (chat exits are off in its version)." : `The local runner returned ${error}.`,
+      cause: off ? "The running runner does not take chat exit commands (its version keeps no chat exits)." : `The local runner returned ${error}.`,
       fix: off ? "Nothing was changed. If you upgraded, run balchemy runner shutdown, then balchemy runner start." : "Nothing was changed. Check: balchemy runner status.",
       exitCode: 1 });
   };
@@ -119,12 +125,12 @@ export async function runPrivateChatExitCommand(options: PrivateChatExitCommandO
 const AFTER_TEXT = { this_buy: "after the buy", held_position: "while you hold it" } as const;
 const SHARE_TEXT = { 2500: "a quarter", 5000: "half", 10000: "all" } as const;
 export function formatPrivateChatExitResult(result: PrivateChatExitCommandResult): string {
-  if (result.kind === "off") return "Chat exits are off in this version: no chat exit is kept, so there is nothing to list or withdraw. Nothing was sent.\n";
+  if (result.kind === "off") return "This version keeps no chat exits (chat exits and AI sells are both off), so there is nothing to list or withdraw. Nothing was sent.\n";
   if (result.kind === "dry_run") return result.command.action === "list" ? "Read-only chat exits preview; no connection made.\n"
     : `Withdrawal preview: ${result.command.exitId}. Nothing was changed.\n`;
   if (result.kind === "withdrawn") {
     const lines = result.ids.length === 0 ? [result.exitId === "all" ? "No standing chat exit was left to withdraw." : "Nothing was withdrawn."]
-      : [`Withdrawn: ${result.ids.join(", ")}.`, "The AI no longer sells on them; any AI sell already proposed under them was dropped."];
+      : [`Withdrawn: ${result.ids.join(", ")}.`, "Your AI model no longer sells on them; any AI sell already proposed under them was dropped."];
     return [`Chat exits for ${result.agentId}`, ...lines, "Your stop-loss and take-profit are unchanged.", ""].join("\n");
   }
   if (result.exits.length === 0) return `Chat exits for ${result.agentId}\nNo standing chat exit.\n`;

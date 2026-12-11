@@ -19,6 +19,7 @@
  * The guardrails card keeps its CONFIRM <agent>; with nothing to save, or an agent already armed, today's arm card runs as before. */
 import { BehaviorRuleCompilerService, coachBehaviorRuleCompilation, isTypedEntryCondition, type BehaviorRuleCoachReport, type BehaviorRuleCompilation,
   type BehaviorRuleRevision, type BehaviorRules, type DeterministicBehaviorRuleAmountInstruction, type TypedEntryCondition } from "@balchemyai/agent-rules";
+import { choiceLines, choiceNoDefault, choiceNotListed, choicePrompt, readChoice } from "./cockpit-choose.js";
 import { isRuleSource } from "../runner/private-rule-protocol.js";
 import { privateRuleDefaultContext, privateRuleJudgmentContext, privateRuleReadingsContext, type PrivateRuleMode, type RuleProposal } from "../runner/private-rule-store.js";
 import { DRAFT_LABEL, draftForeignLines, type DraftNumber } from "./cockpit-draft.js";
@@ -27,8 +28,8 @@ import { privateRuleApproval, privateRuleDiff, PRIVATE_RULE_JUDGMENT_DISARM_TEXT
 import { PRIVATE_JUDGMENT_CAPABILITIES, privateJudgmentFactlessItems } from "../runner/private-judgment.js";
 import { privateReviewSellRules } from "../runner/private-position-review.js";
 import { PRIVATE_JUDGMENT_LIMIT_CONFLICT_TEXT, privateJudgmentLimitPhrases, type PrivateJudgmentLimitPhrase } from "../runner/private-judgment-unseen.js";
-import { judgmentHoldNotes, judgmentReadingsBlock, judgmentSellBlocks, judgmentSizeNotes, judgmentStartBlocks, SETUP_LIFT_REFUSAL_TEXT, SETUP_READINGS_NEEDS_DATA_CHOICE,
-  SETUP_READINGS_NONE, SETUP_READINGS_TITLE, setupReadingSells, SETUP_READINGS_UNAVAILABLE, SETUP_TRIPWIRE_CHOICE, setupJudgmentSizing,
+import { judgmentHoldNotes, judgmentReadingsBlock, judgmentSellBlocks, judgmentSizeNotes, judgmentStartBlocks, SETUP_LIFT_REFUSAL_TEXT, SETUP_READINGS_NEEDS_DATA_CHOICE, SETUP_READINGS_NEEDS_DATA_CHOICES,
+  SETUP_READINGS_NONE, SETUP_READINGS_TITLE, setupReadingSells, SETUP_READINGS_UNAVAILABLE, SETUP_TRIPWIRE_CHOICE, SETUP_TRIPWIRE_CHOICES, setupJudgmentSizing,
   setupJudgmentUnseenLine, setupJudgmentView, setupLiftSentence, setupReadingLines, setupReadingsBind, setupReadingsFilterProposals, setupReadingsKey,
   setupReadingsOverrides, setupTripwireQuestionLines, SETUP_READING_WORDS_TEXT, SETUP_READINGS_SIZE_HELD, SETUP_READINGS_SIZE_REST_HELD, setupReadingsHeldSentences,
   type SetupFilterProposal, type SetupJudgmentView, type SetupReading, type SetupReadingsRead } from "./cockpit-judgment.js";
@@ -67,15 +68,33 @@ import { COCKPIT_LIMIT_FIELDS, COCKPIT_LIMITS_OVERRIDE, COCKPIT_LIMITS_UNDESCRIB
   cockpitLimitsWords } from "./cockpit-limits-text.js";
 
 // The example directives live with the runner (setup-examples.ts) so the chat guide can offer them too (canary finding 19).
-import { SETUP_EXAMPLE_DIRECTIVES } from "../runner/setup-examples.js";
-export { SETUP_EXAMPLE_DIRECTIVES };
+import { SETUP_EXAMPLE_DIRECTIVES, SETUP_EXAMPLE_DIRECTIVES_AI, SETUP_EXAMPLE_JUDGED_PHRASE } from "../runner/setup-examples.js";
+import { guideBlock } from "./cockpit-guide.js";
+import { setupModeChoices, SETUP_STEP_GUIDE } from "../runner/setup-guide.js";
+import { privateReadingsSetupInput } from "../runner/private-readings.js";
+export { SETUP_EXAMPLE_DIRECTIVES, SETUP_EXAMPLE_DIRECTIVES_AI };
 /** Room for fees, the token account rent and the priority fee on top of one buy (owner suggestion: about 0.02 SOL). */
 export const SETUP_FUNDING_MARGIN_LAMPORTS = 20_000_000n;
 const FUNDING_POLL_MS = 5_000;
-/** The stop-loss suggested when a directive names none (Enter takes it). */
+/** Conformance review 17 (UX spec 2.11): the funding wait's line while the balance cannot be read, with the reason Balchemy's connection gives
+ * when it is known (deps.connectionReason), and that SOL already sent is not lost. */
+export function setupBalanceUnreadableLine(reason: string | undefined): string {
+  return ownerTextLine("warn", `The balance cannot be read right now${reason ? ` (${reason})` : ""}. SOL you already sent is on the chain and shows up `
+    + "when the balance can be read.");
+}
+/** Conformance review N2: the same facts while the wait runs in a card with a title slot. Nothing may be written after the QR code then
+ * (finding 29), so the first read happens before it and this line stands above the code; it names the moment it was read, because the title
+ * keeps the balance current afterwards. */
+export function setupBalanceUnreadableStartLine(reason: string | undefined): string {
+  return ownerTextLine("warn", `When this wait began, the balance could not be read${reason ? ` (${reason})` : ""}. SOL you already sent is on the `
+    + "chain; the balance shows in this card's title once it can be read.");
+}
+/** The stop-loss an empty Enter took at the rules-only stop question before 0.13.0. Since 0.13.0 U2 (UX spec 2.8, decision 5) the owner
+ * types the percent; this value is kept only to recognise that older program-added clause in a saved strategy. */
 const STOP_LOSS_SUGGESTION = "15";
-/** Review A F-4: the stop clause the program appends to a directive on Enter at the stop question (directiveStep), at the very end of the
- * text. Such a saved clause cannot be told apart from one the owner typed, so in AI mode it is never taken as the owner's own stop. */
+/** Review A F-4: the stop clause a version before 0.13.0 appended to a directive on Enter at the stop question (directiveStep), at the very
+ * end of the text. Such a saved clause cannot be told apart from one the owner typed, so in AI mode it is never taken as the owner's own stop
+ * (a stop the owner typed since 0.13.0 at that question is appended the same way, and is asked again too). */
 const PROGRAM_STOP_SUFFIX = new RegExp(`\\s*;\\s*stop loss at ${STOP_LOSS_SUGGESTION}%\\s*$`);
 /** The text without a trailing program-suggested stop clause (`; stop loss at 15%`), or undefined when it has none or nothing else is left. */
 export function setupWithoutProgramStop(text: string): string | undefined {
@@ -83,19 +102,19 @@ export function setupWithoutProgramStop(text: string): string | undefined {
   const rest = text.replace(PROGRAM_STOP_SUFFIX, "").trim();
   return rest.length ? rest : undefined;
 }
-export const SETUP_PROGRAM_STOP_TEXT = `Your saved strategy ends with "stop loss at ${STOP_LOSS_SUGGESTION}%", the stop the program adds when Enter is pressed at the `
-  + "stop question, so it is not taken as your own worst-case loss. It is asked below.";
+export const SETUP_PROGRAM_STOP_TEXT = `Your saved strategy ends with "stop loss at ${STOP_LOSS_SUGGESTION}%", which may be the stop the program added at the `
+  + "stop question rather than your own words, so it is not taken as your own stop-loss. It is asked below.";
 
 /** F16: the two spend-limit questions. Each one plus " [Enter = X]" for any default (at most 10 SOL with 9 decimals) stays a labelled
  * input line (card-host FIELD_LABEL_MAX), never a bare "answer ›". */
 export const SETUP_LIMIT_QUESTIONS = {
-  perTrade: "Most one buy may spend (SOL, N% or none)",
-  daily: "Daily limit for all buys (SOL, N% or none)",
+  perTrade: "Max per buy (SOL, % or none)",
+  daily: "Max per day (SOL, % or none)",
 } as const;
 /** Delivery 3a-1 (AI mode): the same questions without `none` (an AI buy is sized from the per-buy limit, so both limits are required). */
 export const SETUP_JUDGMENT_LIMIT_QUESTIONS = {
-  perTrade: "Most one buy may spend (SOL or N%)",
-  daily: "Daily limit for all buys (SOL or N%)",
+  perTrade: "Max per buy (SOL or %)",
+  daily: "Max per day (SOL or %)",
 } as const;
 /** AI mode: an empty answer or `none`. */
 export const SETUP_JUDGMENT_MONEY_REQUIRED = "AI mode needs a per-buy and a daily limit, so none is not offered. Type a SOL amount (0.1) or a percentage (5%). "
@@ -105,26 +124,29 @@ export const SETUP_MONEY_REQUIRED = "Type a SOL amount (0.1), a percentage (5%),
 /** S3: the buy-size question of the setup card (no default; the unit is in the label). */
 export const SETUP_BUY_SIZE_QUESTION = "Buy size in SOL: ";
 /** Delivery 3a-2 (plan 2.1, 12.2): AI mode's per-buy amount, asked after the limits (required, no default, at or below the most per buy). */
-export const SETUP_JUDGMENT_EACH_BUY_QUESTION = "Each buy (SOL): ";
+export const SETUP_JUDGMENT_EACH_BUY_QUESTION = "Buy size (SOL): ";
 /** Plan 12.2 (D-20261128-06): the fixed program text of the unbreakable-limits step (never model text; the model never phrases or suggests
  * a number). */
-export const SETUP_JUDGMENT_LIMITS_INTRO = "These are limits only you set. The AI can never set, change or loosen them; the program enforces them on every "
-  + "buy and sell.";
+export const SETUP_JUDGMENT_LIMITS_INTRO = "Limits are numbers only you set. The program enforces them on every buy and sell. Your AI model can never set, "
+  + "change or loosen them.";
 /** D-20261128-06, D-20261129-07: the worst-case loss per coin is the safety-net stop; in AI mode it is typed (the compiler's default never
  * counts), so there is no Enter default. */
-export const SETUP_JUDGMENT_STOP_TEXT = "Worst-case loss per coin: the program sells a coin that falls this far, even when the AI cannot run (the AI may "
+export const SETUP_JUDGMENT_STOP_TEXT = "Stop-loss: the program sells a coin that falls this far, even when your AI model cannot run (your AI model may "
   + "sell earlier). Type a percent from 1 to 99. There is no default: it is your choice.";
-export const SETUP_JUDGMENT_STOP_QUESTION = "Worst-case loss per coin (%)";
-/** The offered max open positions (D-20261128-09: "max N trades" is coins held at once). */
-export const SETUP_JUDGMENT_MAX_POSITIONS_QUESTION = "Most coins held at once (1 to 50)";
-/** Stage K (TK2; plan 12.2 items 6-8, D-20261128-06, D-20261128-10): the offered kernel limits, one question each. Enter means no such limit
- * (or keeps the saved one); no Balchemy value is prefilled (D-20261126-03), only the owner's own strategy number (D-20261129-14). The labels
- * match none of the per-buy and per-day questions. */
-export const SETUP_JUDGMENT_OPEN_TOTAL_QUESTION = "Most in open trades (SOL)";
+export const SETUP_JUDGMENT_STOP_QUESTION = "Stop-loss, percent (1 to 99)";
+/** 0.13.0 U2 (UX spec 2.8, decision 5): the rules-only stop-loss question, asked only when the strategy names none (no Enter default). */
+export const SETUP_STOP_QUESTION = SETUP_JUDGMENT_STOP_QUESTION;
+export const SETUP_STOP_REQUIRED = "Type a percent from 1 to 99, such as 15. There is no default: it is your choice.";
+/** The offered max open positions (D-20261128-09: "max N trades" is coins held at once). 0.13.0 U2: no Enter default; `none` is typed. */
+export const SETUP_JUDGMENT_MAX_POSITIONS_QUESTION = "Max coins at once (1 to 50, or none)";
+/** Stage K (TK2; plan 12.2 items 6-8, D-20261128-06, D-20261128-10): the offered kernel limits, one question each. 0.13.0 U2: `none` is typed
+ * for no such limit (an empty Enter only keeps a saved value or the owner's own strategy number); no Balchemy value is prefilled
+ * (D-20261126-03), only the owner's own strategy number (D-20261129-14). The labels match none of the per-buy and per-day questions. */
+export const SETUP_JUDGMENT_OPEN_TOTAL_QUESTION = "Max in open trades (SOL)";
 export const SETUP_JUDGMENT_DAILY_LOSS_QUESTION = "Daily loss stop (SOL)";
-export const SETUP_JUDGMENT_AI_COST_QUESTION = "AI daily cost (USD)";
+export const SETUP_JUDGMENT_AI_COST_QUESTION = "AI budget (USD a day)";
 export const SETUP_JUDGMENT_OPEN_TOTAL_TEXT = "Optional: the most SOL all your open trades together may hold (what they cost, plus a buy not opened yet). "
-  + "A buy that would go above it is not made. At least the most per buy, at most 10 SOL.";
+  + "A buy that would go above it is not made. At least Max per buy, at most 10 SOL.";
 export const SETUP_JUDGMENT_DAILY_LOSS_TEXT = "Optional: the daily loss stop. Once today's realised losses from sells, after today's earlier realised "
   + "profits, reach it (a later profit does not reopen it; coins you still hold do not count), no new buys until 00:00 UTC. Sells keep running. "
   + "At most 10 SOL.";
@@ -134,19 +156,24 @@ export function setupKernelSavedText(sol: string): string {
 }
 /** D-20261202-04: a most in open trades written in the strategy while this version cannot set one. */
 export function setupKernelUnenforcedText(words: string, sol: string): string {
-  return `Your strategy says "${words}" (${sol} SOL in open trades). This version cannot set the most in open trades yet, so the program does `
+  return `Your strategy says "${words}" (${sol} SOL in open trades). This version cannot set the Max in open trades yet, so the program does `
     + "not enforce it; the AI reads it as part of your strategy.";
 }
-/** Plan 12.2 item 8: the AI daily cost question shows the current value; a typed new one is saved with START (the budget save). */
+/** Plan 12.2 item 8: the AI budget question (a change of the strategy only; the first setup asks it once, in step 3) shows the current value;
+ * a typed new one is saved with START (the budget save). */
 export function setupAiCostText(current: string): string {
-  return `The AI daily cost: the most your AI model may cost per day (the day resets at 00:00 UTC), billed by your provider. Now ${current}. Press Enter to keep it, `
+  return `The AI budget: the most your AI model may cost per day (the day resets at 00:00 UTC), billed by your provider. Now ${current}. Press Enter to keep it, `
     + "or type a new amount in USD (0.10 to 1000).";
 }
-export const SETUP_AI_COST_UNREAD = "The AI daily cost could not be read right now, so it stays as it is (change it later in Settings).";
-export const SETUP_KERNEL_AMOUNT_HELP = "Use a SOL amount above 0 and up to 10 with at most 9 decimals (0.4), none for no such limit, or Enter.";
+export const SETUP_AI_COST_UNREAD = "The AI budget could not be read right now, so it stays as it is (change it later with /budget).";
+/** 0.13.0 U2 (UX spec 2.1): the first setup asks the AI budget once, in step 3; the limits step shows it as a fact. */
+export function setupAiBudgetFact(current: string): string { return `AI budget: ${current} a day (set in step 3; change it with /budget).`; }
+export const SETUP_KERNEL_AMOUNT_HELP = "Use a SOL amount above 0 and up to 10 with at most 9 decimals (0.4), or none for no such limit.";
+/** 0.13.0 U2 (A-5): an empty answer where no value is kept. */
+export const SETUP_KERNEL_REQUIRED = "Type a SOL amount such as 0.4, or none. Nothing is chosen for you here.";
 export const SETUP_AI_COST_HELP = "Use a dollar amount from 0.10 to 1000 with at most two decimals (5), or Enter to keep it.";
 /** D-20261129-03: the choice on the unseen-condition card. */
-export const SETUP_JUDGMENT_UNSEEN_CHOICE = "1 = remove them, 2 = keep them and wait";
+export const SETUP_JUDGMENT_UNSEEN_CHOICE = choicePrompt("Parts the program cannot see", 2);
 /** A cockpit default limit at or below the signed ceiling (both in lamports), as SOL text (kept for callers outside setup). */
 export function cockpitLimitDefault(fallbackSol: string, ceilingLamports: string | null | undefined): string {
   if (!ceilingLamports) return fallbackSol;
@@ -293,7 +320,7 @@ const DESCRIBED_PATHS = ["risk.stopLossPct", "risk.maxConcurrentPositions", "exi
   "version", "customRules", "examples", "personality.explainTrades", "personality.language", "personality.tone",
   // Delivery 3a-1: the judgment marker is described by setupRulesSummary (each judged statement) and the START card.
   "judgment"];
-const APPROVAL_WORDS = { automatic_within_limits: "automatic within your limits, no question per trade",
+const APPROVAL_WORDS = { automatic_within_limits: "automatic within your limits, no question before each buy",
   approval_required: "asks before each trade (arming refuses while this applies)" } as const;
 /** A1: the cockpit's review of one rule proposal, replacing the raw JSON preview and field diff (private-rule-commands.ts keeps those for
  * the CLI command; `--json` reads them). Built by code from the proposal the command validated (the typed confirmation stays bound to its
@@ -371,8 +398,8 @@ export function setupGuardedProposalReview(context: SetupGuardedReviewContext, p
     const { compilation } = proposal;
     const before = parent ? privateRuleApproval(parent.compiled, parent.rules) : "approval_required";
     const after = privateRuleApproval(compilation.compiled, compilation.rules);
-    const lines = ["What your strategy does under your signed safety limits (built by the program from the checked strategy; not written by the AI model):",
-      "  ✓ runs as written   ! changed by a safety limit   × cannot run here"];
+    const lines = ["What your strategy does under your signed limits (built by the program from the checked strategy; not written by the AI model):",
+      "  ✓ runs as written   ! changed by a signed limit   × cannot run here"];
     const exact = "exactSource" in compilation.source && typeof compilation.source.exactSource === "string" ? compilation.source.exactSource : undefined;
     if (proposal.input.kind !== "approval" && exact !== undefined) lines.push(`  Your strategy: ${exact.replace(/\s+/g, " ").trim()}`);
     const guarded = setupGuardedRuleLines({ rules: compilation.rules, compiled: compilation.compiled, maxPositions: privateCompilationMaxPositions(compilation),
@@ -407,7 +434,7 @@ export async function readSetupRulesReview(directory: string, agentId: string, r
       const guarded = setupGuardedRuleLines({ rules: revision.rules, compiled: revision.compiled ?? {}, maxPositions: privateStatedMaxPositions(revision),
         directiveAmountSol: amount?.state === "exact" && amount.unit === "SOL" ? amount.decimal : undefined, sizingAmountSol: guardrails.sizingAmountSol,
         stopLossSource: privateStopLossSource(revision), directiveBuyLine: true }, guardrails.limits);
-      return [...(exact !== undefined ? [`Your strategy: ${exact.replace(/\s+/g, " ").trim()}`] : []), "✓ runs as written   ! changed by a safety limit   × cannot run here",
+      return [...(exact !== undefined ? [`Your strategy: ${exact.replace(/\s+/g, " ").trim()}`] : []), "✓ runs as written   ! changed by a signed limit   × cannot run here",
         ...guarded.lines, ...undescribed, ...guarded.blocked];
     }
     return [...(exact !== undefined ? [`Your strategy: ${exact.replace(/\s+/g, " ").trim()}`] : []),
@@ -430,38 +457,43 @@ type DirectiveStep = { kind: "ok"; text: string; review: SetupRuleReview } | { k
 async function directiveStep(io: CockpitIo, ask: (question: string) => Promise<string | undefined>, stopLoss: "ask" | "guardrail" = "ask",
   options: { judgment?: boolean; initial?: string; readings?: boolean; rewritten?: boolean } = {}): Promise<DirectiveStep> {
   const judgment = options.judgment === true;
+  // 0.13.0 U2 (UX spec 2.8): the examples differ per mode; AI mode's each have one part your AI model judges (setup-examples.ts).
+  const examples: readonly { title: string; text: string; measures?: string }[] = judgment ? SETUP_EXAMPLE_DIRECTIVES_AI : SETUP_EXAMPLE_DIRECTIVES;
   if (judgment && !options.rewritten) {
-    await io.write("AI mode: your own words are the strategy. The program enforces what it can read (your limits, stop loss, take profit, filters); "
-      + "the AI judges the rest, without a guarantee. The AI never writes the strategy for you.\n");
+    await io.write("AI mode: your own words are the strategy. The program enforces what it can measure (your limits, stop-loss, take-profit, filters); "
+      + "your AI model judges the rest, without a guarantee. Your AI model never writes the strategy for you.\n");
   }
   if (options.initial !== undefined) await io.write(`${options.rewritten ? "Your strategy" : "Your saved strategy"}: ${options.initial.replace(/\s+/g, " ").trim()}\n`);
   // Finding 26 (27 Nov 2026): the owner's own words come first; the examples follow as inspiration only.
-  if (options.initial === undefined) await io.write(["Type your strategy in your own words: when to buy and when to sell, with parts separated by ;.",
-    `Or type a number from 1 to ${SETUP_EXAMPLE_DIRECTIVES.length} to start from an example (you can edit it). Some examples, for inspiration only:`,
-    ...SETUP_EXAMPLE_DIRECTIVES.flatMap((item, index) => [`  ${index + 1}  ${item.title}`, `     ${item.text}`]), ""].join("\n"));
+  if (options.initial === undefined) await io.write([guideBlock("strategy.text", { index: 2, noExample: true, facts: [judgment
+    ? "Your AI model judges the sentences the program cannot measure, inside your limits."
+    : "A part the program cannot measure is listed and must be changed or removed."] }).trimEnd(), "",
+    `EXAMPLES (type 1, 2 or 3 to put one in the input, then edit it)`, "The numbers are placeholders, not advice. Change every one to your own.",
+    ...examples.flatMap((item, index) => [`  ${index + 1}  ${item.title}`, `       ${item.text}`,
+      `       program measures: ${item.measures ?? "all of it"}`, ...(judgment ? [`       AI judges: "${SETUP_EXAMPLE_JUDGED_PHRASE}"`] : [])]), ""].join("\n"));
   const typedText = async (question: string): Promise<string | undefined> => {
     for (;;) {
       const answer = await ask(question);
       if (answer === undefined) return undefined;
       // Finding 32: a bare number selects only an example that exists; any other bare number asks again (never becomes strategy text).
       const number = /^[0-9]{1,3}$/.test(answer) ? Number(answer) : undefined;
-      if (number !== undefined && (number < 1 || number > SETUP_EXAMPLE_DIRECTIVES.length)) {
-        await io.write(`There is no example ${answer}. Type a strategy, or a number from 1 to ${SETUP_EXAMPLE_DIRECTIVES.length} for an example.\n`);
+      if (number !== undefined && (number < 1 || number > examples.length)) {
+        await io.write(`There is no example ${answer}. Type a strategy, or a number from 1 to ${examples.length} for an example.\n`);
         continue;
       }
-      const example = number !== undefined ? SETUP_EXAMPLE_DIRECTIVES[number - 1] : undefined;
+      const example = number !== undefined ? examples[number - 1] : undefined;
       if (example && io.edit) {
         // A1 (owner decision of 23 Nov 2026): the example opens in the input to be edited; Enter keeps it as it is.
         await io.write(`Example ${answer} is in the input: change any part, then press Enter (Ctrl+U clears it).\n`);
         const edited = await io.edit(question, example.text);
         if (edited === null) return undefined;
         if (edited.trim()) return edited.trim();
-        await io.write(`Type a strategy, or a number from 1 to ${SETUP_EXAMPLE_DIRECTIVES.length} for an example.\n`);
+        await io.write(`Type a strategy, or a number from 1 to ${examples.length} for an example.\n`);
         continue;
       }
       if (example) { await io.write(`Example ${answer} copied: ${example.text}\n`); return example.text; }
       if (answer) return answer;
-      await io.write(`Type a strategy, or a number from 1 to ${SETUP_EXAMPLE_DIRECTIVES.length} for an example.\n`);
+      await io.write(`Type a strategy, or a number from 1 to ${examples.length} for an example.\n`);
     }
   };
   let text = options.initial ?? await typedText("strategy");
@@ -500,13 +532,16 @@ async function directiveStep(io: CockpitIo, ask: (question: string) => Promise<s
           ...unseen.map((item) => `  ${setupJudgmentUnseenLine(item, false)}`),
           ""].join("\n"));
         if (unseen.some((item) => !item.sell)) {
-          await io.write(["  1  Remove them and start with the rest: you take those parts out of your strategy.",
-            "  2  Keep them and wait: every buy waits until the program has this data.", ""].join("\n"));
+          // 0.13.0 U1: the one numbered-choice form (cockpit-choose.ts); no Enter default.
+          await io.write([...choiceLines([{ label: "Remove them", effect: "You take those parts out of your strategy; the rest is checked again." },
+            { label: "Keep them and wait", effect: "Every buy waits until the program has this data." }]), ""].join("\n"));
           let choice: string | undefined;
           for (;;) {
             choice = await ask(SETUP_JUDGMENT_UNSEEN_CHOICE);
-            if (choice === undefined || choice === "1" || choice === "2") break;
-            await io.write("Type 1 to remove them or 2 to keep them and wait.\n");
+            if (choice === undefined) break;
+            const index = readChoice(choice, 2);
+            if (index !== undefined) { choice = String(index + 1); break; }
+            await io.write(`${choice.trim() === "" ? choiceNoDefault(2) : "Type 1 to remove them or 2 to keep them and wait."}\n`);
           }
           if (choice === undefined) return { kind: "left" };
           if (choice === "1") {
@@ -527,15 +562,15 @@ async function directiveStep(io: CockpitIo, ask: (question: string) => Promise<s
     }
     // Delivery 3a-2 (D-20261129-07): in AI mode the worst-case loss stop is asked in the limits step, never here.
     if (!review.stopLossStated && stopLoss === "ask" && !judgment) {
-      // A1: asked only when the directive names none (the runner refuses rules without one, stop_loss_missing).
-      await io.write(`Your strategy has no stop loss, and in this version the agent buys only when your strategy has one. At what loss should a position `
-        + `be sold? Type a percent, or press Enter for ${STOP_LOSS_SUGGESTION}%.\n`);
+      // A1: asked only when the directive names none (the runner refuses rules without one, stop_loss_missing). 0.13.0 U2 (decision 5): the
+      // owner types the percent; an empty Enter asks again.
+      await io.write(guideBlock("strategy.stop"));
       for (;;) {
-        const answer = await ask("stop loss percent");
+        const answer = await ask(SETUP_STOP_QUESTION);
         if (answer === undefined) return { kind: "left" };
-        const percent = answer === "" ? STOP_LOSS_SUGGESTION : answer.replace(/%$/, "");
+        const percent = answer.replace(/%$/, "");
         if (/^(?:[1-9]\d?)(?:\.\d{1,2})?$/.test(percent)) { text = `${text}; stop loss at ${percent}%`; break; }
-        await io.write("Use a percent from 1 to 99, such as 15.\n");
+        await io.write(`${SETUP_STOP_REQUIRED}\n`);
       }
       continue;
     }
@@ -655,10 +690,12 @@ export interface SetupCardDeps {
   walletAddress(): Promise<string | undefined>;
   /** The wallet's balance in lamports; undefined when it cannot be read. */
   balance(): Promise<bigint | undefined>;
+  /** Conformance review 17 (UX spec 2.11): why Balchemy's connection is not ready (one closed line), or undefined; optional. */
+  connectionReason?(): Promise<string | undefined>;
   /** The limits command's read-only quote: each percentage fixed into SOL from the wallet balance on the owner's RPC (nothing saved). */
   quoteLimits(perTrade: string, daily: string): Promise<{ ok: true; quote: PrivateSpendCapQuote } | { ok: false; text: string }>;
   /** Esc while waiting for funds: the signal aborts; `release` stops listening. */
-  interrupt(): { signal: AbortSignal; release(): void };
+  interrupt(keys?: { readonly keys: Readonly<Record<string, () => void>>; readonly hint: string }): { signal: AbortSignal; release(): void };
   /** Finding 29: the funding wait's balance in the card's title progress slot (undefined clears it); absent: written as a line. */
   progress?(text: string | undefined): void;
   sleep(ms: number, signal: AbortSignal): Promise<void>;
@@ -687,7 +724,8 @@ export interface SetupCardDeps {
    * Absent (a card without START, such as a spec of the CONFIRM wording): the legacy card keeps its typed CONFIRM and `arm()`. */
   start?(shown: PrivateStartShown): Promise<PrivateArmResult>;
   /** Delivery 3a-1 test seam (the judgment entries switch; production private-judgment.ts PRIVATE_JUDGMENT_ENTRIES_ENABLED, false): the fresh card offers
-   * the mode choice (AI decides inside your limits, or rules only). Never read from a file, env or IPC. */
+   * the mode choice (AI mode: the owner's AI model judges inside the hard limits the code enforces; or Rules only). Never read from a file,
+   * env or IPC. */
   judgment?: boolean;
   /** Delivery 3a-1 (M9): the owner chose to switch this saved strategy (held on parts the runner does not understand) to AI mode: the
    * card reviews it in the judgment tier and goes through the summary and START, never silently. */
@@ -788,6 +826,8 @@ class Leave extends Error { constructor(readonly reason: string, readonly batch?
 /** T7: a long review shown from its first line, its one typed answer asked only once the last line was on screen (the card host); a
  * plain io writes the text and asks. */
 async function reviewThenAsk(io: CockpitIo, text: string, question: string): Promise<string | null> {
+  // 0.13.0 U1: the summary is step 10 of the shown list (setup-steps.ts SETUP_DISPLAY_STEPS).
+  io.step?.(10);
   if (io.review) return io.review(text, question);
   await io.write(text);
   return io.ask(question);
@@ -919,11 +959,11 @@ function batchSummary(agentId: string, batch: SetupBatch, saved: SetupSavedState
     const openTotal = kernelNow("openTotal"), dailyLoss = kernelNow("dailyLoss");
     const maxPositions = batch.rules ? batch.rules.maxPositions : savedRules?.maxPositions;
     const unbreakable = [
-      ...(stopBps !== undefined ? [`Worst-case loss per coin: ${(stopBps / 100).toFixed(2).replace(/\.?0+$/, "")}% (the program sells a coin that falls this far, even when the AI cannot run)`] : []),
-      `Most coins held at once: ${maxPositions !== undefined ? String(maxPositions) : "no limit"}`,
-      `Most in open trades: ${openTotal ? lamportsToSol(openTotal.lamports) : "no limit"}`,
+      ...(stopBps !== undefined ? [`Stop-loss: ${(stopBps / 100).toFixed(2).replace(/\.?0+$/, "")}% (the program sells a coin that falls this far, even when the AI cannot run)`] : []),
+      `Max coins at once: ${maxPositions !== undefined ? String(maxPositions) : "no limit"}`,
+      `Max in open trades: ${openTotal ? lamportsToSol(openTotal.lamports) : "no limit"}`,
       `Daily loss stop: ${dailyLoss ? `${lamportsToSol(dailyLoss.lamports)} (${PRIVATE_KERNEL_DAY_LOSS_WORDS}; sells keep running)` : "no limit"}`,
-      `AI daily cost: ${batch.budget ? formatPrivateModelUsd(batch.budget.microUsd) : extras.facts.budget ?? "as it is now (not readable right now)"} per day`
+      `AI budget: ${batch.budget ? formatPrivateModelUsd(batch.budget.microUsd) : extras.facts.budget ?? "as it is now (not readable right now)"} a day`
         + `${extras.facts.model ? ` (${extras.facts.model})` : ""}, billed by your provider${mark("budget")}`];
     const ending = executing && start ? [...cockpitStartingLines(start.rpcHost), "",
       `Type ${phrase} to save ${resumed ? "the rest" : "all of this"} and start live trading.${again} Any other answer saves nothing and starts nothing.`]
@@ -935,17 +975,17 @@ function batchSummary(agentId: string, batch: SetupBatch, saved: SetupSavedState
     return ["", `Confirm what ${agentId} will do`,
       "This step asks for: a typed phrase · your passphrase (at most once, only if the runner asks for it).",
       resumed ? "Lines marked ✓ already saved stay as they are; only the lines marked to save are sent." : "Nothing below is saved yet.", "",
-      ...judgmentStartBlocks({ text: shownRules.text, view, capsRow: perTrade && daily ? `Most per buy ${perTrade} · most per day ${daily} (the day resets at 00:00 UTC)` : undefined,
+      ...judgmentStartBlocks({ text: shownRules.text, view, capsRow: perTrade && daily ? `Max per buy ${perTrade} · Max per day ${daily} (the day resets at 00:00 UTC)` : undefined,
         codeLines: rules?.lines ?? [], sources, marks: { rules: mark("rules"), limits: mark("limits"), sources: mark("sources") },
         ...(shownRules.added?.length ? { added: shownRules.added } : {}), ...(executing ? { executing: true } : {}),
         ...(shownRules.saved && batch.rules === undefined ? { savedAlone: true } : {}), unseen: batch.rules !== undefined ? true : "saved",
         ...(readingsBlock.length ? { readings: readingsBlock } : {}), unbreakable, ...(sells ? { sells } : {}) }), "",
       "MONEY",
-      ...(sizing ? [sizing.fromStrategy ? row("Each buy", `${sizing.amountSol} SOL`, ` (from your strategy)${mark("sizing")}`)
-        : row("Each buy", setupJudgmentSizing(`${sizing.amountSol} SOL`), mark("sizing"))] : []),
+      ...(sizing ? [sizing.fromStrategy ? row("Buy size", `${sizing.amountSol} SOL`, ` (from your strategy)${mark("sizing")}`)
+        : row("Buy size", setupJudgmentSizing(`${sizing.amountSol} SOL`), mark("sizing"))] : []),
       ...sizeNotes.map((note) => `    ${note}`),
       row("Price tolerance", slippagePercent(sizing?.slippageBps ?? SETUP_DEFAULTS.slippageBps), " (change later in Settings)"),
-      ...(extras.ceiling ? [row("Your signed ceiling", `${lamportsToSol(extras.ceiling.perTradeLamports)} per buy · ${lamportsToSol(extras.ceiling.dailyLamports)} per day`)] : []),
+      ...(extras.ceiling ? [row("Signed ceiling", `${lamportsToSol(extras.ceiling.perTradeLamports)} per buy · ${lamportsToSol(extras.ceiling.dailyLamports)} per day`)] : []),
       ...(extras.address ? [row("Trading wallet", `${extras.address}${extras.balance === undefined ? "" : ` · ${solText(extras.balance)}`}`)] : []), "",
       `HOW IT DECIDES${mark("approval")}`, `    By itself inside these limits, without asking you before each trade.${executing ? "" : " In this version it only watches."}`, "",
       ...ending, ownerTextLine("type", phrase), ""].join("\n");
@@ -957,16 +997,16 @@ function batchSummary(agentId: string, batch: SetupBatch, saved: SetupSavedState
     "WHAT THE AGENT WILL DO (written by the program, not by the AI model)",
     ...(batch.guarded && states.rules !== "saved" ? batch.guarded.lines : rules?.lines ?? []).map((line) => `    ${line}`), "",
     "MONEY",
-    ...(sizing ? [row("Each buy", `${sizing.amountSol} SOL`, `${sizing.fromStrategy ? " (from your strategy)" : ""}${mark("sizing")}`)] : []),
-    ...(batch.mode === "guardrails" ? (batch.guarded ? [row("Safety limits", batch.guarded.summary)] : [])
-      : [...(perTrade ? [row("Most per buy", perTrade, mark("limits"))] : []), ...(daily ? [row("Most per day", daily, " (the day resets at 00:00 UTC)")] : []),
+    ...(sizing ? [row("Buy size", `${sizing.amountSol} SOL`, `${sizing.fromStrategy ? " (from your strategy)" : ""}${mark("sizing")}`)] : []),
+    ...(batch.mode === "guardrails" ? (batch.guarded ? [row("Signed limits", batch.guarded.summary)] : [])
+      : [...(perTrade ? [row("Max per buy", perTrade, mark("limits"))] : []), ...(daily ? [row("Max per day", daily, " (the day resets at 00:00 UTC)")] : []),
         // Stage K (review K-2): a saved most in open trades or daily loss stop is shown (START compares it with the runner's check).
-        ...((kernel) => [...(kernel?.openTotal ? [row("Most in open trades", lamportsToSol(kernel.openTotal.lamports))] : []),
+        ...((kernel) => [...(kernel?.openTotal ? [row("Max in open trades", lamportsToSol(kernel.openTotal.lamports))] : []),
           ...(kernel?.dailyLoss ? [row("Daily loss stop", `${lamportsToSol(kernel.dailyLoss.lamports)} (${PRIVATE_KERNEL_DAY_LOSS_WORDS}; sells keep running)`)] : [])])(
           shownKernelLimits(batch, saved))]),
     row("Price tolerance", slippagePercent(sizing?.slippageBps ?? SETUP_DEFAULTS.slippageBps), " (change later in Settings)"),
-    ...(extras.ceiling ? [row("Your signed ceiling", `${lamportsToSol(extras.ceiling.perTradeLamports)} per buy · ${lamportsToSol(extras.ceiling.dailyLamports)} per day`)] : []),
-    ...(extras.facts.budget ? [row("AI model per day", `${extras.facts.budget}${extras.facts.model ? ` (${extras.facts.model})` : ""}, billed by your provider`)] : []),
+    ...(extras.ceiling ? [row("Signed ceiling", `${lamportsToSol(extras.ceiling.perTradeLamports)} per buy · ${lamportsToSol(extras.ceiling.dailyLamports)} per day`)] : []),
+    ...(extras.facts.budget ? [row("AI budget", `${extras.facts.budget} a day${extras.facts.model ? ` (${extras.facts.model})` : ""}, billed by your provider`)] : []),
     ...(extras.address ? [row("Trading wallet", `${extras.address}${extras.balance === undefined ? "" : ` · ${solText(extras.balance)}`}`)] : []), "",
     `HOW IT TRADES${mark("approval")}`, "    By itself, inside these limits. It does not ask you before each trade. Every safety check still applies.", "",
     `LOOKS FOR TOKENS ON${mark("sources")}`, `    ${sources}`, "",
@@ -1014,7 +1054,7 @@ async function confirmSetupBatch(deps: SetupCardDeps, batch: SetupBatch, first: 
       case "limits": return batch.limits!.kernel ? deps.apply.limits(batch.limits!.perTrade, batch.limits!.daily, batch.limits!.fixed, batch.limits!.kernel)
         : deps.apply.limits(batch.limits!.perTrade, batch.limits!.daily, batch.limits!.fixed);
       case "sizing": return deps.apply.sizing(batch.sizing!.amountSol, batch.sizing!.slippageBps);
-      case "budget": return deps.apply.budget ? deps.apply.budget(batch.budget!.usd) : Promise.resolve({ ok: false, text: "this card cannot save the AI daily cost." });
+      case "budget": return deps.apply.budget ? deps.apply.budget(batch.budget!.usd) : Promise.resolve({ ok: false, text: "this card cannot save the AI budget." });
       case "sources": return deps.apply.sources(batch.sources!.ids);
     }
   };
@@ -1029,7 +1069,7 @@ async function confirmSetupBatch(deps: SetupCardDeps, batch: SetupBatch, first: 
       const perTrade = batch.limits.fixed.perTrade;
       const size = batch.sizing && states.sizing === "to_save" ? sizingLamports(agentId, batch.sizing.amountSol, batch.sizing.slippageBps) : undefined;
       if (perTrade.kind === "lamports" && size !== undefined && size > BigInt(perTrade.lamports)) {
-        await io.write(`A buy of ${batch.sizing!.amountSol} SOL is above that per-buy limit now. Nothing was sent; answer the questions for what is left again.\n`);
+        await io.write(`A buy of ${batch.sizing!.amountSol} SOL is above that Max per buy now. Nothing was sent; answer the questions for what is left again.\n`);
         deps.forgetProof?.();
         return "change";
       }
@@ -1057,7 +1097,7 @@ async function confirmSetupBatch(deps: SetupCardDeps, batch: SetupBatch, first: 
       let result: SetupApplyResult;
       // A save that throws is not known to be unsaved: the read-back below decides.
       try { result = await save(item.id); } catch { result = { ok: false, text: "", unknown: true }; }
-      if (result.ok) { await io.write(`✓ Saved       ${item.label}\n`); done.push(item.label); continue; }
+      if (result.ok) { await io.write(`${ownerTextLine("ok", `Saved       ${item.label}`)}\n`); done.push(item.label); continue; }
       // Review F3: read back what the runner now reports before wording anything (a lost reply may have saved it after all).
       if (result.unknown) await io.write(`· ${item.label}: not confirmed yet; checking what the runner saved.\n`);
       let now: SetupSavedState | undefined;
@@ -1065,16 +1105,26 @@ async function confirmSetupBatch(deps: SetupCardDeps, batch: SetupBatch, first: 
       const after = now ? batchStates(batch, now) : undefined;
       if (now) saved = now;
       // A refusal is the runner's own answer (nothing saved); only an unknown outcome is decided by the read-back.
-      if (result.unknown && after?.[item.id] === "saved") { await io.write(`✓ Saved       ${item.label} (checked)\n`); done.push(item.label); continue; }
+      if (result.unknown && after?.[item.id] === "saved") { await io.write(`${ownerTextLine("ok", `Saved       ${item.label} (checked)`)}\n`); done.push(item.label); continue; }
       // Review F1: a save that did not succeed drops the cached passphrase (it may be the reason), so the next typed CONFIRM asks again.
       deps.forgetProof?.();
       if (!after || SETUP_BATCH_ITEMS.some((other) => after[other.id] === "unknown")) throw new Leave(NOT_READABLE, batch);
       let armed: boolean | undefined = false;
       if (deps.armed) { try { armed = await deps.armed(); } catch { armed = undefined; } }
-      await io.write(`× Not saved   ${item.label}: ${result.unknown || !result.text ? "the runner did not confirm it, and it is not saved now." : result.text}\n`
+      // U5 (spec 1.9): the card draws the role marks (✓, ×); no hand-written mark.
+      await io.write(`${ownerTextLine("err", `Not saved   ${item.label}: ${result.unknown || !result.text ? "the runner did not confirm it, and it is not saved now." : result.text}`)}\n`
         + `The rest was not sent.${armed === false ? " Nothing is trading." : ""}\n`);
-      const retry = await io.ask("Try the rest again? [Enter = show what is left · Esc = later]");
-      if (retry === null) return { kind: "partial", saved: done, failed: item.label, batch };
+      // 0.13.0 U2 (spec 2.12): numbered; Enter shows what is left (a read of the summary: nothing is sent again by itself).
+      await io.write(`\n${choiceLines(SETUP_RETRY_CHOICES).join("\n")}\n\n`);
+      let later = false;
+      for (;;) {
+        const retry = await io.ask(SETUP_RETRY_QUESTION);
+        if (retry === null) { later = true; break; }
+        const index = readChoice(retry, 2, 0);
+        if (index !== undefined) { later = index === 1; break; }
+        await io.write(`${choiceNotListed(2)}\n`);
+      }
+      if (later) return { kind: "partial", saved: done, failed: item.label, batch };
       stopped = true; break;
     }
     if (!stopped) return start ? { started: { states, saved } } : true;
@@ -1082,6 +1132,11 @@ async function confirmSetupBatch(deps: SetupCardDeps, batch: SetupBatch, first: 
   }
 }
 
+/** 0.13.0 U2 (spec 2.12): the choices after a save that stopped part way (the summary of what is left, or later from the chat). */
+export const SETUP_RETRY_QUESTION = choicePrompt("What now?", 2, 0);
+export const SETUP_RETRY_CHOICES = Object.freeze([
+  { label: "Show what is left", effect: "The summary of the unsaved parts, with the phrase to type again." },
+  { label: "Later", effect: "Back to the chat. Ctrl+E opens this again." }]);
 /** Delivery 2 A.3/A.4: what the START summary showed, as the arm command compares it. A string: the plain reason it cannot be built from
  * what was shown and read back (START then falls back to today's arm card). */
 function startShown(agentId: string, batch: SetupBatch, at: SetupShownAt, now: SetupSavedState, extras: SummaryExtras,
@@ -1093,7 +1148,7 @@ function startShown(agentId: string, batch: SetupBatch, at: SetupShownAt, now: S
   const sizing = at.states.sizing === "saved" && typeof at.saved.sizing === "object" ? at.saved.sizing : batch.sizing;
   const exit = (at.states.rules === "saved" || !batch.rules) && typeof at.saved.rules === "object" ? at.saved.rules.exit : batch.rules?.exit;
   const revisionId = typeof now.rules === "object" ? now.rules.revisionId : undefined;
-  if (!shownLimits) return "the spend limits could not be compared with the runner's check";
+  if (!shownLimits) return "the limits could not be compared with the runner's check";
   if (!sizing || !/^[0-9]+$/.test(sizing.slippageBps)) return "the buy size could not be compared with the runner's check";
   if (!exit) return "the stop loss of the strategy could not be compared with the runner's check";
   if (!revisionId) return "the saved strategy could not be read back";
@@ -1127,7 +1182,7 @@ async function startAfterSaves(deps: SetupCardDeps, batch: SetupBatch, at: Setup
   const sourcesDiffer = shownSources !== undefined && (sourcesNow === "unset" ? shownSources.length > 0
     : typeof sourcesNow === "object" && !sameIds(sourcesNow.ids, shownSources));
   const shown = notSaved ? "a saved setting does not read back as the summary showed it"
-    : sourcesDiffer ? "the signal sources read back differently from the summary"
+    : sourcesDiffer ? "the sources read back differently from the summary"
       : startShown(agentId, batch, at, now, extras, rpcHost);
   if (typeof shown === "string") { await io.write(`Saved, not started: ${shown}.\n`); await deps.arm(); return; }
   await io.write("\nEverything is saved. Starting live trading.\n");
@@ -1137,21 +1192,28 @@ async function startAfterSaves(deps: SetupCardDeps, batch: SetupBatch, at: Setup
   await deps.arm();
 }
 
+/** 0.13.0 U2 (spec 1.2): a question's place in its step, for the `Question y of n` line. */
+type QuestionPlace = { index?: number; count?: number };
 /** The signal-source step of both setup cards: the live launchpads by number (undefined: the catalog could not be read; sources unchanged). */
-async function sourcesStep(io: CockpitIo, ask: (question: string) => Promise<string>, deps: Pick<SetupCardDeps, "launchpads">): Promise<SetupBatch["sources"]> {
-  await io.write("\nStep: sources. Where the agent looks for new tokens. A source only shows it tokens to check; your strategy still decides every buy.\n");
+/** 0.13.0 U1: the sources question (no Enter default). */
+export const SETUP_SOURCES_QUESTION = "Sources by number, comma separated, or none: ";
+async function sourcesStep(io: CockpitIo, ask: (question: string) => Promise<string>, deps: Pick<SetupCardDeps, "launchpads">,
+  place: QuestionPlace = {}): Promise<SetupBatch["sources"]> {
+  io.step?.(8);
   let launchpadIds: SetupBatch["sources"];
   const catalog = await deps.launchpads();
-  if (!catalog) await io.write("The list of sources could not be read right now; they stay as they are (choose them later with /signals).\n");
+  if (!catalog) await io.write("\nThe list of sources could not be read right now; they stay as they are. Nothing was changed; choose them later with /sources.\n");
   else {
     const live = catalog.launchpads.filter((item) => item.status === "live");
-    // A1: launchpads that are not live yet are hidden (unfinished options are not shown).
-    await io.write([...live.map((item, index) => `  ${index + 1}) [${item.subscribed ? "x" : " "}] ${item.name}`),
-      "     -  Telegram and Discord sources: added and managed on your Hub page", ""].join("\n"));
+    // A1: launchpads that are not live yet are hidden (unfinished options are not shown). 0.13.0 U2 (spec 2.10): the guide's text, then the
+    // sources as numbered choices (multi-select: numbers separated by commas, or none).
+    await io.write(guideBlock("sources.pick", { ...place, happensWithChoices: true, choices: live.map((item) => ({ label: item.name,
+      effect: `New tokens from ${item.name}.${item.subscribed ? " On now." : ""}` })) }));
     const current = live.flatMap((item, index) => (item.subscribed ? [index + 1] : []));
-    const fallback = current.length ? current.join(",") : live.length ? "1" : "none";
+    // 0.13.0 U1 (spec 1.3, A-5): the sources have no Enter default; an empty answer asks again (what is on now is marked [x]).
     for (;;) {
-      const answer = (await ask(`Sources by number, comma separated, or none [Enter = ${fallback}]: `)) || fallback;
+      const answer = await ask(SETUP_SOURCES_QUESTION);
+      if (answer === "") { await io.write(`Type numbers from 1 to ${live.length} separated by commas, or none. Nothing is chosen for you here.\n`); continue; }
       if (answer.toLowerCase() === "none") { launchpadIds = { ids: [], names: [] }; break; }
       const picks = answer.split(",").map((value) => Number(value.trim()));
       if (picks.length && picks.every((value) => Number.isInteger(value) && value >= 1 && value <= live.length)) {
@@ -1164,6 +1226,15 @@ async function sourcesStep(io: CockpitIo, ask: (question: string) => Promise<str
   return launchpadIds;
 }
 
+/** 0.13.0 U2 (spec 2.9): the facts above the first limit: what limits are, the signed ceiling and the AI budget (asked in step 3). */
+function limitsIntro(ceiling: SummaryExtras["ceiling"], judgment: boolean, budget: string | undefined): string {
+  const row = (label: string, value: string): string => `  ${label.padEnd(16)} ${value}`;
+  return ["", SETUP_JUDGMENT_LIMITS_INTRO, "",
+    row("Signed ceiling", ceiling ? `up to ${lamportsToSol(ceiling.perTradeLamports)} per buy · ${lamportsToSol(ceiling.dailyLamports)} per day `
+      + `(a limit above it${judgment ? "" : ", or none,"} asks for a new wallet signature before the agent can start)`
+      : "not signed yet (starting asks for your wallet approval)"),
+    ...(budget ? [row("AI budget", `${budget} a day (set in step 3; change it with /budget)`)] : []), ""].join("\n") + "\n";
+}
 /** The spend-limit questions (legacy): the signed ceiling, the per-buy and per-day limits (no pre-filled value, S3), and the checks
  * against each other and the strategy's own buy amount. */
 async function limitsStep(io: CockpitIo, ask: (question: string) => Promise<string>, ceiling: SummaryExtras["ceiling"],
@@ -1172,11 +1243,11 @@ async function limitsStep(io: CockpitIo, ask: (question: string) => Promise<stri
    * was written in words: then only a typed value keeps it, review R1 I3). */
   prefill?: SetupPrefill<string>,
   /** L4 (design 2.2 `limit`): the daily limit the owner wrote, from a checked reading (as `prefill`). */
-  dailyPrefill?: SetupPrefill<string>): Promise<{ perTrade: string; daily: string }> {
-  await io.write(judgment ? "\nThe most one buy, and all buys in one day, may spend (the day resets at 00:00 UTC).\n"
-    : "\nStep: spend limits. The most one buy, and all buys in one day, may spend (the day resets at 00:00 UTC).\n");
-  if (ceiling) await io.write(`Your signed ceiling (the most you allowed with your own wallet): up to ${lamportsToSol(ceiling.perTradeLamports)} per buy, ${lamportsToSol(ceiling.dailyLamports)} per day. `
-    + `Limits at or below it need no new browser signature; a higher one${judgment ? "" : " (or none)"} asks for a new wallet signature when you arm.\n`);
+  dailyPrefill?: SetupPrefill<string>,
+  /** 0.13.0 U2: the step's question count (`Question 1 of n`), and the AI budget shown as a fact (asked once, in step 3). */
+  shown: { count?: number; budget?: string; intro?: boolean } = {}): Promise<{ perTrade: string; daily: string }> {
+  io.step?.(7);
+  if (shown.intro !== false) await io.write(limitsIntro(ceiling, judgment, shown.budget));
   // Owner decision of 26 Nov 2026 (cockpit UX S3): no pre-filled money value; the owner types each limit (or none). An empty answer asks again.
   // Delivery 3a-1: in AI mode `none` is not offered (plan section 3 row 4).
   const cap = async (question: string, given?: SetupPrefill<string>): Promise<string> => {
@@ -1192,25 +1263,30 @@ async function limitsStep(io: CockpitIo, ask: (question: string) => Promise<stri
         if (judgment && parsed.kind === "none") { await io.write(SETUP_JUDGMENT_MONEY_REQUIRED); continue; }
         if (parsed.kind !== "lamports" || BigInt(parsed.lamports) <= PRIVATE_SPEND_CAP_MAX_LAMPORTS) return value;
       } catch { /* Shown below. */ }
-      await io.write(judgment ? "Use a SOL amount up to 10 with at most 9 decimals (0.1) or a percentage from 1% to 100% (5%).\n"
-        : "Use a SOL amount up to 10 with at most 9 decimals (0.1), a percentage from 1% to 100% (5%), or none.\n");
+      await io.write(judgment ? "Use a SOL amount up to 10 with at most 9 decimals (0.1) or a percentage from 1% to 100% (5%). The most this version allows is 10 SOL.\n"
+        : "Use a SOL amount up to 10 with at most 9 decimals (0.1), a percentage from 1% to 100% (5%), or none. The most this version allows is 10 SOL.\n");
     }
   };
   const questions = judgment ? SETUP_JUDGMENT_LIMIT_QUESTIONS : SETUP_LIMIT_QUESTIONS;
   const offer = (given: SetupPrefill<string>, unit: string): string => (given.inWords
     ? `${SETUP_READING_WORDS_TEXT}. From your strategy: "${given.words}" (${given.value} ${unit}). Type ${given.value} to keep it, or type another limit.\n`
     : `From your strategy: "${given.words}" (${given.value} ${unit}). Press Enter to keep it, or type another limit.\n`);
-  if (prefill) await io.write(offer(prefill, "SOL per buy"));
-  if (dailyPrefill) await io.write(offer(dailyPrefill, "SOL per day"));
+  const place = (index: number): QuestionPlace => ({ index, ...(shown.count !== undefined ? { count: shown.count } : {}) });
+  let first = true;
   for (;;) {
+    if (first) await io.write(guideBlock("limits.per_buy", place(1)) + (judgment ? "" : "none sets no limit of your own here.\n"));
+    if (prefill) await io.write(offer(prefill, "SOL per buy"));
     const perTrade = await cap(questions.perTrade, prefill);
+    if (first) await io.write(guideBlock("limits.per_day", place(2)));
+    if (dailyPrefill) await io.write(offer(dailyPrefill, "SOL per day"));
     const daily = await cap(questions.daily, dailyPrefill);
+    first = false;
     const one = parsePrivateCapArgument(perTrade), day = parsePrivateCapArgument(daily);
     if (one.kind === "lamports" && day.kind === "lamports" && BigInt(one.lamports) > BigInt(day.lamports)) {
-      await io.write("The per-buy limit cannot be above the daily limit. Enter both again.\n"); continue;
+      await io.write(`Max per buy (${lamportsToSol(one.lamports)}) cannot be above Max per day (${lamportsToSol(day.lamports)}). Type both again.\n`); continue;
     }
     if (strategyAmount !== undefined && one.kind === "lamports" && strategyAmount.lamports > BigInt(one.lamports)) {
-      await io.write(`Your strategy buys ${strategyAmount.sol} SOL, above a per-buy limit of ${lamportsToSol(one.lamports)}. Set a per-buy limit of at least `
+      await io.write(`Your strategy buys ${strategyAmount.sol} SOL, above a Max per buy of ${lamportsToSol(one.lamports)}. Set a Max per buy of at least `
         + `${strategyAmount.sol} SOL, or leave and change the amount in your strategy.\n`); continue;
     }
     return { perTrade, daily };
@@ -1219,13 +1295,14 @@ async function limitsStep(io: CockpitIo, ask: (question: string) => Promise<stri
 /** The buy-size question (S3: no default), checked against a per-buy limit in SOL when there is one. */
 async function buySizeStep(io: CockpitIo, ask: (question: string) => Promise<string>, agentId: string, slippageBps: string,
   limitLamports: bigint | undefined, limitText: string, question = SETUP_BUY_SIZE_QUESTION): Promise<{ amountSol: string; lamports: bigint }> {
+  io.step?.(8);
   for (;;) {
     const amountSol = await ask(question);
     if (!amountSol) { await io.write("Type the SOL one buy may use, such as 0.05. There is no default.\n"); continue; }
     const lamports = sizingLamports(agentId, amountSol, slippageBps);
     if (lamports === undefined) { await io.write("Use a SOL amount with at most 9 decimals, such as 0.05.\n"); continue; }
     if (limitLamports !== undefined && lamports > limitLamports) {
-      await io.write(`A buy of ${amountSol} SOL is above your per-buy limit of ${limitText}. Choose a smaller size.\n`); continue;
+      await io.write(`A buy of ${amountSol} SOL is above your Max per buy of ${limitText}. Choose a smaller size.\n`); continue;
     }
     return { amountSol, lamports };
   }
@@ -1258,29 +1335,95 @@ async function fundingStep(io: CockpitIo, deps: SetupCardDeps, address: string |
  * nothing written during the wait pushes it out of the card. The balance poll goes to the card's title (`progress`); a card without it
  * (a plain io) writes it as a line. "Funds received." ends the wait. Esc skips it. The balance last read. */
 async function fundingWait(io: CockpitIo, deps: SetupCardDeps, address: string, minimum: bigint, send: string): Promise<bigint | undefined> {
-  await io.write(["", "Step: fund the trading wallet. Send SOL to this address (Solana only):", ownerTextLine("type", address),
-    `${send} Waiting for the balance... (Esc skips)`, ""].join("\n"));
+  io.step?.(9);
+  // 0.13.0 U2 (spec 2.11): the guide's text, the address alone on its own line, the amount, and the wait's numbered choice (1 skips; Esc
+  // still stops the wait too). The QR code stays the last block.
+  await io.write([guideBlock("fund.wait", { choices: [] }).trimEnd(), "", "Send SOL on the Solana network to this address:", ownerTextLine("type", address),
+    send, "", ...choiceLines([FUNDING_SKIP]), "", "Waiting for the balance. Type 1 to skip for now.", ""].join("\n"));
+  // Conformance review N2: the first read comes before the QR code, so with the title slot an unreadable balance says why (and that sent SOL
+  // is on the chain) while the wait runs, above the code; nothing is written after the code until the wait ends (finding 29).
+  const reasonOf = async (): Promise<string | undefined> => (deps.connectionReason ? await deps.connectionReason().catch(() => undefined) : undefined);
+  type FundingRead = { balance: bigint | undefined; reason: string | undefined };
+  // The wait ends on Esc (the card's own stop) or on 1 (skip); either wakes the poll at once.
+  const skip = new AbortController();
+  const keys = { keys: { "1": () => { skip.abort(); } }, hint: "1 skip for now" };
+  // UX recheck M1: the first read (before the QR code) runs under its own short wait with the same 1 and Esc, released before the code is
+  // written, so a key during it skips the wait (never kept for a later question, never closing the card). The read is not abortable: the
+  // wait stops waiting for it, and its late answer is dropped. The code's own wait starts after the code (the card host ties it to the code).
+  const early = deps.interrupt(keys);
+  const earlyEnded = (): boolean => early.signal.aborted || skip.signal.aborted;
+  const stopped = new Promise<undefined>((resolve) => {
+    if (earlyEnded()) { resolve(undefined); return; }
+    early.signal.addEventListener("abort", () => { resolve(undefined); }, { once: true });
+    skip.signal.addEventListener("abort", () => { resolve(undefined); }, { once: true });
+  });
+  let first: FundingRead | undefined;
+  try {
+    const read = <T>(work: Promise<T>): Promise<T | undefined> => { work.catch(() => undefined); return Promise.race([work, stopped]); };
+    const firstBalance = earlyEnded() ? undefined : await read(deps.balance());
+    if (!earlyEnded()) {
+      first = { balance: firstBalance, reason: undefined };
+      if (first.balance === undefined) first.reason = await read(reasonOf());
+    }
+  } finally { early.release(); }
+  if (earlyEnded() || !first) {
+    // Skipped before the code was written: no QR code, the card goes on.
+    await io.write(`${ownerTextLine("warn", "Funding wait skipped. The agent cannot buy until the wallet holds enough SOL.")}\n`);
+    return first?.balance;
+  }
+  const started = deps.progress && first.balance === undefined ? setupBalanceUnreadableLine(first.reason) : undefined;
+  if (deps.progress && first.balance === undefined) await io.write(`${setupBalanceUnreadableStartLine(first.reason)}\n`);
   // Review F1: the code is marked, so the card host ties its dedicated view to this wait (it ends with the next line written after it).
   try { await io.write(ownerTextQr(renderTerminalQrPlain(address))); } catch { /* The text address above is complete. */ }
   let balance: bigint | undefined;
-  const stop = deps.interrupt();
+  const stop = deps.interrupt(keys);
+  const wake = new AbortController();
+  const ended = (): boolean => stop.signal.aborted || skip.signal.aborted;
+  stop.signal.addEventListener("abort", () => { wake.abort(); }, { once: true });
+  skip.signal.addEventListener("abort", () => { wake.abort(); }, { once: true });
+  if (stop.signal.aborted || skip.signal.aborted) wake.abort();
+  // Release review a M1: each poll read (the balance and the reason) is raced against 1 or Esc as the first read is, so a key ends the wait
+  // at once; a read lost to the key is dropped (its late answer never shows), and the balance last read stays the one returned.
+  const woken = new Promise<undefined>((resolve) => {
+    if (wake.signal.aborted) { resolve(undefined); return; }
+    wake.signal.addEventListener("abort", () => { resolve(undefined); }, { once: true });
+  });
+  const poll = <T>(work: Promise<T>): Promise<T | undefined> => { work.catch(() => undefined); return Promise.race([work, woken]); };
+  let funded = false;
   try {
-    let shown = "";
-    while (!stop.signal.aborted) {
-      balance = await deps.balance();
+    let shown = ""; let unreadable: string | undefined;
+    while (!ended()) {
+      // The first round uses the read made before the QR code (one read per round, as before).
+      const read: FundingRead = first ?? { balance: await poll(deps.balance()), reason: undefined };
+      if (!first && read.balance === undefined && !ended()) read.reason = await poll(reasonOf());
+      // A poll read that 1 or Esc ended gives nothing: the wait ends with the balance and the reason last shown.
+      const lost = !first && read.balance === undefined && ended();
+      first = undefined;
+      if (lost) break;
+      balance = read.balance;
+      // Conformance review 17 (spec 2.11): an unreadable balance says why (Balchemy's connection) and that sent SOL is not lost.
+      unreadable = balance === undefined ? setupBalanceUnreadableLine(read.reason) : undefined;
       if (deps.progress) deps.progress(balance === undefined ? "balance not readable" : `Balance ${solText(balance)}`);
       else {
-        const line = balance === undefined ? "The balance could not be read right now; trying again." : `Balance: ${solText(balance)}`;
+        const line = unreadable ?? `Balance: ${solText(balance!)}`;
         if (line !== shown) { shown = line; await io.write(`${line}\n`); }
       }
-      if (balance !== undefined && balance >= minimum) { await io.write(`${ownerTextLine("ok", "Funds received.")}\n`); break; }
-      await deps.sleep(FUNDING_POLL_MS, stop.signal);
+      if (balance !== undefined && balance >= minimum) {
+        funded = true; await io.write(`${ownerTextLine("ok", `Funds received: ${solText(balance)}.`)}\n`); break;
+      }
+      if (ended()) break;
+      await deps.sleep(FUNDING_POLL_MS, wake.signal);
     }
-    if (stop.signal.aborted) await io.write(`${ownerTextLine("warn", "Funding wait skipped. The agent cannot buy until the wallet holds enough SOL.")}\n`);
+    // Finding 29: with the title slot nothing is written after the QR code while the wait runs, so a reason that differs from the one shown
+    // above the code (N2) follows once it ended. M1: a funded wait never says it was skipped (a key pressed as the funds arrived).
+    if (!funded && ended() && deps.progress && unreadable && unreadable !== started) await io.write(`${unreadable}\n`);
+    if (!funded && ended()) await io.write(`${ownerTextLine("warn", "Funding wait skipped. The agent cannot buy until the wallet holds enough SOL.")}\n`);
   } finally { stop.release(); deps.progress?.(undefined); }
   return balance;
 }
 
+/** 0.13.0 U2: the funding wait's one numbered choice (a wait key, so nothing is typed into a field while the balance is read). */
+const FUNDING_SKIP = Object.freeze({ label: "Skip for now", effect: "You can finish setup, but the agent cannot buy until the wallet has enough SOL." });
 /** The saved state the card starts from; a strategy that cannot be read stops the card (fresh or resume cannot be told apart). */
 async function startState(deps: SetupCardDeps, pending: SetupBatch | undefined): Promise<SetupSavedState> {
   let saved: SetupSavedState;
@@ -1289,20 +1432,22 @@ async function startState(deps: SetupCardDeps, pending: SetupBatch | undefined):
   return saved;
 }
 
-/** Delivery 3a-1: the mode choice of a fresh setup card under the judgment entries seam (AI decides inside your limits, or rules only). */
+/** Delivery 3a-1: the mode choice of a fresh setup card under the judgment entries seam (AI mode: the owner's AI model judges inside the hard
+ * limits the code enforces; or Rules only). */
 async function modeStep(io: CockpitIo, ask: (question: string) => Promise<string>, executing: boolean): Promise<"judgment" | "rules"> {
-  await io.write(["", "Step: how the agent decides.",
-    "  1  AI decides inside your limits. The program enforces your limits, stop loss, take profit and filters; the AI judges the rest of your",
-    executing ? "     words. Each buy spends real SOL from your trading wallet inside your limits."
-      : "     words. In this version it only watches: its decisions appear in your feed and nothing is bought.",
-    "  2  Rules only. Only what the program can check decides a buy; a part it cannot check holds every buy.", ""].join("\n"));
+  // 0.13.0 U1: the one numbered-choice form (cockpit-choose.ts); the mode has no Enter default (spec 1.3). U2 (spec 2.8): drawn from its guide
+  // entry, with an example of each mode (the AI-mode effect follows the execution switch or its seam).
+  await io.write(guideBlock("strategy.mode", { index: 1, choices: setupModeChoices(executing) }));
   for (;;) {
-    const answer = await ask("mode (1 = AI decides, 2 = rules only)");
-    if (answer === "1") return "judgment";
-    if (answer === "2") return "rules";
-    await io.write("Type 1 for AI mode or 2 for rules only.\n");
+    const answer = await ask(SETUP_MODE_QUESTION);
+    const index = readChoice(answer, 2);
+    if (index === 0) return "judgment";
+    if (index === 1) return "rules";
+    await io.write(`${answer.trim() === "" ? choiceNoDefault(2) : "Type 1 for AI mode or 2 for Rules only."}\n`);
   }
 }
+/** 0.13.0 U1: the mode question (no Enter default). */
+export const SETUP_MODE_QUESTION = choicePrompt("mode", 2);
 /** Delivery 3a-2 (plan 2.1, 12.2): what the program appends to the owner's directive from the owner's own answers: the lifted filters
  * (D-20261129-06), the worst-case loss stop (D-20261129-07) and the max open positions (D-20261128-09). */
 interface JudgmentAdditions { filters: { sentence: string; condition: TypedEntryCondition }[]; stopPct?: string; maxPositions?: number }
@@ -1361,7 +1506,8 @@ async function liftFiltersStep(deps: SetupCardDeps, ask: (question: string) => P
   try { proposals = await deps.proposeFilters(own); } catch { proposals = undefined; }
   if (!Array.isArray(proposals) || !proposals.length) return [];
   const { io } = deps;
-  await io.write("\nStep: filters the program can check. Parts of your strategy the program can check by itself, built only from your own numbers.\n");
+  // 0.13.0 U2: the step's guide text once; each proposal below shows its own two choices.
+  await io.write(guideBlock("strategy.filters", { choices: [] }));
   const accepted: JudgmentAdditions["filters"] = []; const seen = new Set<string>();
   for (const proposal of proposals.slice(0, SETUP_LIFT_MAX)) {
     const built = setupLiftSentence(own, proposal);
@@ -1377,30 +1523,37 @@ async function liftFiltersStep(deps: SetupCardDeps, ask: (question: string) => P
     // D-20261129-14.1: the owner reads their own words next to the code-built sentence and answers a question; the program does not claim it
     // is the same thing.
     await io.write(`You wrote: "${built.clause}". The program could read that as the rule: "${built.sentence}". Does that say the same thing?\n`);
-    // Review A F-5: words that do not say which way the limit goes are named, so the owner checks the direction before the yes.
+    // Review A F-5: words that do not say which way the limit goes are named, so the owner checks the direction before the answer.
     if (!built.directionStated) await io.write(`${SETUP_LIFT_DIRECTION_TEXT}\n`);
-    const answer = (await ask(SETUP_LIFT_QUESTION)).toLowerCase();
-    if (answer === "yes" || answer === "y") accepted.push(next[next.length - 1]!);
+    // 0.13.0 U2 (spec 2.8, A-4): numbered, no default; 1 is today's typed yes, 2 leaves it to the AI model as an empty answer did.
+    await io.write(`\n${choiceLines(SETUP_STEP_GUIDE["strategy.filters"].choices!).join("\n")}\n\n`);
+    for (;;) {
+      const answer = await ask(SETUP_LIFT_QUESTION);
+      const index = readChoice(answer, 2);
+      if (index === 0) { accepted.push(next[next.length - 1]!); break; }
+      if (index === 1) break;
+      await io.write(`${answer.trim() === "" ? choiceNoDefault(2) : choiceNotListed(2)}\n`);
+    }
   }
   return accepted;
 }
 /** Review A F-5: shown when the owner's words name no direction for a lifted limit (or both). */
 export const SETUP_LIFT_DIRECTION_TEXT = "Your words there do not say whether this is a lowest or a highest value, so check the direction (at least, "
   + "at most, above or below) before you answer.";
-/** The owner's typed yes for one lifted filter (anything else leaves that part to the AI). */
-export const SETUP_LIFT_QUESTION = "Enforce it in code? (yes, or Enter to leave it to the AI)";
+/** 0.13.0 U2: one lifted filter: 1 makes it a program rule, 2 leaves it to the owner's AI model (no default). */
+export const SETUP_LIFT_QUESTION = choicePrompt("Program rule or AI judgment?", 2);
 /** D-20261128-06, D-20261129-07: the worst-case loss per coin: listed when the strategy states it, otherwise typed (no default). The percent
  * to append, or undefined when the strategy states it. */
 /** L4 (design 2.2 `limit` stop_loss_pct, `code_exit` stop_loss): `prefill` is the stop the owner wrote, from a checked reading (Enter keeps
  * it; the same 1 to 99 rule applies). */
 async function judgmentStopStep(io: CockpitIo, ask: (question: string) => Promise<string>, review: SetupRuleReview,
-  prefill?: SetupPrefill<string>): Promise<string | undefined> {
+  prefill?: SetupPrefill<string>, place?: QuestionPlace): Promise<string | undefined> {
   if (review.stopLossStated) {
-    await io.write(`Worst-case loss per coin: ${Math.abs(review.compilation.rules.risk.stopLossPct)}%, from your strategy. The program sells a coin that `
-      + "falls this far, even when the AI cannot run.\n");
+    await io.write(`Stop-loss: ${Math.abs(review.compilation.rules.risk.stopLossPct)}%, from your strategy. The program sells a coin that `
+      + "falls this far, even when your AI model cannot run.\n");
     return undefined;
   }
-  await io.write(`${SETUP_JUDGMENT_STOP_TEXT}\n`);
+  await io.write(guideBlock("limits.stop_loss", place ?? {}));
   const offered = prefill && /^(?:[1-9]\d?)(?:\.\d{1,2})?$/.test(prefill.value) ? prefill.value : undefined;
   // Review R1 I3 (D-20261129-27): a stop written in words carries the mark, and only a typed value keeps it.
   const words = offered !== undefined && prefill?.inWords === true;
@@ -1420,18 +1573,24 @@ async function judgmentStopStep(io: CockpitIo, ask: (question: string) => Promis
 /** D-20261128-06 (offered), D-20261128-09: the most coins held at once: listed when the strategy states it as a rule; otherwise one question,
  * prefilled from the owner's own words (D-20261129-14) or Enter for no such limit. The count to append, or undefined. */
 async function judgmentMaxPositionsStep(io: CockpitIo, ask: (question: string) => Promise<string>, review: SetupRuleReview,
-  prefill: SetupPrefill<number> | undefined): Promise<number | undefined> {
+  prefill: SetupPrefill<number> | undefined, place?: QuestionPlace): Promise<number | undefined> {
   const stated = privateCompilationMaxPositions(review.compilation);
-  if (typeof stated === "number") { await io.write(`Most coins held at once: ${stated}, from your strategy.\n`); return undefined; }
+  if (typeof stated === "number") { await io.write(`Max coins at once: ${stated}, from your strategy.\n`); return undefined; }
   // Review R1 I3 (D-20261129-27): a count written in words carries the mark, and only a typed value keeps it.
   const words = prefill?.inWords === true;
-  await io.write(prefill ? words ? `${SETUP_READING_WORDS_TEXT}. From your strategy: "${prefill.words}" (at most ${prefill.value} coins held at once). `
-    + `Type ${prefill.value} to keep it, type another number, or none for no such limit.\n`
-    : `From your strategy: "${prefill.words}" (at most ${prefill.value} coins held at once). Press Enter to keep it, type another `
-    + "number, or none for no such limit.\n" : "Optional: the most coins held at once. Press Enter for no such limit.\n");
+  await io.write(guideBlock("limits.max_coins", place ?? {}));
+  if (prefill) {
+    await io.write(words ? `${SETUP_READING_WORDS_TEXT}. From your strategy: "${prefill.words}" (at most ${prefill.value} coins at once). `
+      + `Type ${prefill.value} to keep it, type another number, or none for no such limit.\n`
+      : `From your strategy: "${prefill.words}" (at most ${prefill.value} coins at once). Press Enter to keep it, type another `
+      + "number, or none for no such limit.\n");
+  }
+  // 0.13.0 U2 (spec 2.9, A-5): Enter no longer means no limit; the owner types none. Only the owner's own number is kept by Enter.
+  const hint = words ? ` [type ${prefill!.value} to keep it]` : prefill ? ` [Enter = ${prefill.value}]` : "";
   for (;;) {
-    const answer = (await ask(`${SETUP_JUDGMENT_MAX_POSITIONS_QUESTION} ${words ? `[type ${prefill!.value} to keep it]` : `[Enter = ${prefill ? prefill.value : "no limit"}]`}`)).toLowerCase();
+    const answer = (await ask(`${SETUP_JUDGMENT_MAX_POSITIONS_QUESTION}${hint}`)).toLowerCase();
     if (answer === "" && words) { await io.write(SETUP_READINGS_TYPE_WORDS_TEXT); continue; }
+    if (answer === "" && !prefill) { await io.write("Type a whole number from 1 to 50, or none. Nothing is chosen for you here.\n"); continue; }
     if (answer === "") return prefill?.value;
     if (answer === "none") return undefined;
     if (/^[1-9][0-9]?$/.test(answer) && Number(answer) <= 50) return Number(answer);
@@ -1444,10 +1603,14 @@ async function judgmentMaxPositionsStep(io: CockpitIo, ask: (question: string) =
  * when typed (review K-5); `none` removes a saved one. `min` (the most in open trades): the per-buy limit in SOL, when known now. The change
  * to save (undefined: the saved value, or none, stays as it is). */
 async function kernelLimitStep(io: CockpitIo, ask: (question: string) => Promise<string>, input: { question: string; text: string;
-  stored: PrivateKernelCap | undefined; prefill?: SetupPrefill<string>; min?: bigint; reason?: string }): Promise<SetupKernelChoice | undefined> {
+  stored: PrivateKernelCap | undefined; prefill?: SetupPrefill<string>; min?: bigint; reason?: string;
+  /** 0.13.0 U2: the setup card's guide block, written instead of `text`. */
+  block?: string }): Promise<SetupKernelChoice | undefined> {
   const { stored, prefill } = input;
   const words = prefill?.inWords === true;
-  await io.write(`${input.reason ? `${input.reason}\n` : ""}${input.text}${stored ? ` ${setupKernelSavedText(lamportsToSol(stored.lamports))}` : ""}\n`);
+  if (input.block !== undefined) {
+    await io.write(`${input.reason ? `\n${input.reason}\n` : ""}${input.block}${stored ? `${setupKernelSavedText(lamportsToSol(stored.lamports))}\n` : ""}`);
+  } else await io.write(`${input.reason ? `${input.reason}\n` : ""}${input.text}${stored ? ` ${setupKernelSavedText(lamportsToSol(stored.lamports))}` : ""}\n`);
   if (prefill) {
     const from = `${words ? `${SETUP_READING_WORDS_TEXT}. ` : ""}From your strategy: "${prefill.words}" (${prefill.value} SOL).`;
     await io.write(stored ? `${from} Type ${prefill.value} to use it instead of the saved value; Enter keeps the saved value.\n`
@@ -1455,12 +1618,14 @@ async function kernelLimitStep(io: CockpitIo, ask: (question: string) => Promise
         : `${from} Press Enter to keep it, type another amount, or none for no such limit.\n`);
   }
   const fallback = prefill && !words && !stored ? prefill.value : undefined;
-  const hint = stored ? `[Enter = keep ${lamportsToSol(stored.lamports)}]` : prefill ? (words ? `[type ${prefill.value} to keep it]` : `[Enter = ${prefill.value}]`)
-    : "[Enter = no limit]";
+  // 0.13.0 U2 (A-5): Enter keeps a saved value or the owner's own number; it never means "no limit" (the owner types none).
+  const hint = stored ? ` [Enter = keep ${lamportsToSol(stored.lamports)}]` : prefill ? (words ? ` [type ${prefill.value} to keep it]` : ` [Enter = ${prefill.value}]`)
+    : "";
   for (;;) {
-    const typed = (await ask(`${input.question} ${hint}`)).toLowerCase();
+    const typed = (await ask(`${input.question}${hint}`)).toLowerCase();
     if (typed === "" && words && !stored) { await io.write(SETUP_READINGS_TYPE_WORDS_TEXT); continue; }
     const value = typed || fallback;
+    if (value === undefined && !stored) { await io.write(`${SETUP_KERNEL_REQUIRED}\n`); continue; }
     if (value === undefined) {
       // Enter keeps the saved value: below the per-buy limit it cannot be kept (the ledger refuses that pair).
       if (stored && input.min !== undefined && BigInt(stored.lamports) < input.min) {
@@ -1549,8 +1714,9 @@ async function readingsStep(deps: SetupCardDeps, ask: (question: string) => Prom
     }
     for (const question of rewrite ? [] : read.questions) {
       await io.write(["", ...setupTripwireQuestionLines(question, read.statements, read.wordIds).map((line) => `  ${line}`), ""].join("\n"));
+      await io.write(`\n${choiceLines(SETUP_TRIPWIRE_CHOICES).join("\n")}\n\n`);
       let choice: string;
-      for (;;) { choice = await ask(SETUP_TRIPWIRE_CHOICE); if (choice === "1" || choice === "2") break; await io.write("Type 1 or 2.\n"); }
+      for (;;) { choice = await ask(SETUP_TRIPWIRE_CHOICE); if (choice === "1" || choice === "2") break; await io.write(`${choice.trim() === "" ? choiceNoDefault(2) : "Type 1 or 2."}\n`); }
       if (choice === "2") { rewrite = true; break; }
     }
     // D-20261129-03: a condition the program cannot see in a buy sentence is removed or kept (one in an AI sell sentence holds no buy).
@@ -1559,8 +1725,9 @@ async function readingsStep(deps: SetupCardDeps, ask: (question: string) => Prom
     if (unseen.length) {
       await io.write(["", "THE PROGRAM CANNOT SEE these parts of your strategy. The AI cannot check them and never uses other data instead.",
         ...unseen.flatMap((item) => setupReadingLines(item, undefined, sells, "early").map((line) => `  ${line}`)), ""].join("\n"));
+      await io.write(`\n${choiceLines(SETUP_READINGS_NEEDS_DATA_CHOICES).join("\n")}\n\n`);
       let choice: string;
-      for (;;) { choice = await ask(SETUP_READINGS_NEEDS_DATA_CHOICE); if (choice === "1" || choice === "2") break; await io.write("Type 1 or 2.\n"); }
+      for (;;) { choice = await ask(SETUP_READINGS_NEEDS_DATA_CHOICE); if (choice === "1" || choice === "2") break; await io.write(`${choice.trim() === "" ? choiceNoDefault(2) : "Type 1 or 2."}\n`); }
       if (choice === "1") rewrite = true;
     }
     if (!rewrite) {
@@ -1574,6 +1741,39 @@ async function readingsStep(deps: SetupCardDeps, ask: (question: string) => Prom
     }
     // The program never rewrites the owner's words: the owner changes them, and the text is checked and read again.
     await io.write(`${SETUP_READINGS_REWRITE}\n`);
+    const edited = io.edit ? await io.edit("strategy", own) : await io.ask("strategy");
+    if (!edited?.trim()) throw new Leave(LEFT_BEFORE_CONFIRM);
+    const again = await directiveStep(io, async (question) => (await io.ask(question))?.trim(), "ask",
+      { judgment: true, initial: edited.trim(), readings: true, rewritten: true });
+    if (again.kind === "left") throw new Leave(LEFT_BEFORE_CONFIRM);
+    if (again.kind === "unfinished") throw new Leave(`${UNFINISHED} Open the setup card again.`);
+    own = again.text; review = again.review;
+  }
+  throw new Leave(`${UNFINISHED} Open the setup card again.`);
+}
+/** 0.12.1: said when every part of the strategy is a rule the program checks itself (no statement the daemon's interpret call would read,
+ * privateReadingsSetupInput, the same split the daemon refuses as text_unreadable): the text is never sent to be read. */
+export const SETUP_READINGS_NOTHING_JUDGED = "Every part of this strategy is a rule the program checks itself, so in AI mode your model has nothing to judge.";
+export const SETUP_READINGS_NOTHING_JUDGED_ADD = "  1  Add a part for your model to judge, for example: buy only when buyers keep coming in.";
+export const SETUP_READINGS_NOTHING_JUDGED_RULES = "  2  Rules only: the program runs this strategy exactly as written.";
+/** 0.12.1 (option a): before the interpret call, a strategy with no part for the owner's model to judge is never sent to the daemon; the
+ * owner adds such a part (the text is checked again) or, on a fresh card (`rulesAllowed`), goes on in rules only with the same text. A text
+ * the split cannot read is left to the daemon's own refusal. */
+async function nothingJudgedStep(deps: SetupCardDeps, ask: (question: string) => Promise<string>, own: string, review: SetupRuleReview,
+  rulesAllowed: boolean): Promise<{ kind: "ai"; own: string; review: SetupRuleReview } | { kind: "rules"; text: string }> {
+  const { io } = deps;
+  for (let round = 0; round < 8; round++) {
+    if (privateReadingsSetupInput(own)?.judged.length !== 0) return { kind: "ai", own, review };
+    await io.write(["", SETUP_READINGS_NOTHING_JUDGED, SETUP_READINGS_NOTHING_JUDGED_ADD, ...(rulesAllowed ? [SETUP_READINGS_NOTHING_JUDGED_RULES] : []), ""].join("\n"));
+    let choice: string;
+    const count = rulesAllowed ? 2 : 1;
+    for (;;) {
+      choice = await ask(choicePrompt("What now?", count));
+      if (choice === "1" || (rulesAllowed && choice === "2")) break;
+      await io.write(rulesAllowed ? `${choice.trim() === "" ? choiceNoDefault(2) : "Type 1 or 2."}\n` : "Type 1, or press Esc to leave without saving.\n");
+    }
+    if (choice === "2") return { kind: "rules", text: own };
+    await io.write("Add that part to your strategy, then press Enter (Esc leaves without saving).\n");
     const edited = io.edit ? await io.edit("strategy", own) : await io.ask("strategy");
     if (!edited?.trim()) throw new Leave(LEFT_BEFORE_CONFIRM);
     const again = await directiveStep(io, async (question) => (await io.ask(question))?.trim(), "ask",
@@ -1627,7 +1827,7 @@ function keptReading(item: SetupReading, own: string, filterKeys: ReadonlySet<st
 /** Stage K (TK2): `saved` is the runner's saved state the card started from (the saved kernel limits and the AI daily cost are shown, and
  * Enter keeps them). */
 async function judgmentSetup(deps: SetupCardDeps, ask: (question: string) => Promise<string>, ceiling: SummaryExtras["ceiling"], slippageBps: string,
-  saved: SetupSavedState): Promise<{ batch: SetupBatch; address: string | undefined; balance: bigint | undefined }> {
+  saved: SetupSavedState): Promise<{ batch: SetupBatch; address: string | undefined; balance: bigint | undefined } | { rules: string }> {
   const { io, agentId } = deps;
   // D-20261129-30 (review A F-2): under the execution switch an armed agent is refused before any question (disarm first, then START); the
   // confirmation refuses it again (confirmJudgmentBatch).
@@ -1659,6 +1859,10 @@ async function judgmentSetup(deps: SetupCardDeps, ask: (question: string) => Pro
   // answers every question, and the rest of the card compiles with the readings override (compiler 1.7.0), as START saves it.
   let read: SetupReadingsRead | undefined;
   if (deps.interpretSetup) {
+    // 0.12.1: nothing for the owner's model to judge is never sent; rules only is offered on a fresh card (not a switch or an AI-mode edit).
+    const judged = await nothingJudgedStep(deps, ask, own, review, deps.judgmentSwitch === undefined && deps.judgmentEdit !== true);
+    if (judged.kind === "rules") return { rules: judged.text };
+    ({ own, review } = judged);
     const step = await readingsStep(deps, ask, own, review);
     own = step.own; read = step.read;
     const withReadings = reviewSetupRules(own, "judgment", setupReadingsOverrides(read.readings));
@@ -1681,29 +1885,41 @@ async function judgmentSetup(deps: SetupCardDeps, ask: (question: string) => Pro
       ? { statementIndex: item.statementIndex, words: item.quote, value: item.reading.value.pct, ...(item.words ? { inWords: true } : {}) } : undefined))(read.readings.find((entry) =>
       entry.reading.kind === "code_exit" && entry.reading.value.exit === "stop_loss")) } : undefined;
   const written = fromReadings ?? (phrases?.state === "found" ? phrases : undefined);
-  await io.write(`\nStep: unbreakable limits. ${SETUP_JUDGMENT_LIMITS_INTRO}\n`);
+  io.step?.(7);
+  // 0.13.0 U2 (spec 2.1, 2.9): the AI budget is asked once, in step 3; the first setup shows it here as a fact. A change of a saved strategy
+  // (a switch or an AI-mode edit) still offers it below, with Enter keeping it.
+  const firstSetup = deps.judgmentSwitch === undefined && deps.judgmentEdit !== true;
+  const budgetNow = typeof saved.budget === "object" ? formatPrivateModelUsd(saved.budget.limitMicroUsd) : undefined;
+  await io.write(limitsIntro(ceiling, true, budgetNow));
   // D-20261129-27, review R1 I3: a limit or stop written in words is proved only by the owner typing the value shown (Enter does not keep it).
   if (read?.readings.some((item) => (item.reading.kind === "limit" || (item.reading.kind === "code_exit" && item.reading.value.exit === "stop_loss"))
     && item.words)) await io.write(`${SETUP_READINGS_LIMIT_WORDS_TEXT}\n`);
+  const kernelOn = deps.kernelLimits ?? PRIVATE_KERNEL_LIMITS_ENABLED;
+  // The step's questions in this mode: the two caps, the stop-loss and the max coins unless the strategy states them, the two kernel limits.
+  const stopAsked = !review.stopLossStated;
+  const maxAsked = typeof privateCompilationMaxPositions(review.compilation) !== "number";
+  const count = 2 + (stopAsked ? 1 : 0) + (maxAsked ? 1 : 0) + (kernelOn ? 2 : 0);
+  let index = 2;
+  const next = (asked: boolean): QuestionPlace => (asked ? { index: ++index, count } : {});
   const limits = await limitsStep(io, ask, ceiling, directiveAmount !== undefined && directiveLamports !== undefined ? { sol: directiveAmount, lamports: directiveLamports } : undefined,
-    true, written?.perBuySol, fromReadings?.dailySol);
-  const stopPct = await judgmentStopStep(io, ask, review, fromReadings?.stop);
-  const maxPositions = await judgmentMaxPositionsStep(io, ask, review, written?.maxPositions);
+    true, written?.perBuySol, fromReadings?.dailySol, { count, intro: false });
+  const stopPct = await judgmentStopStep(io, ask, review, fromReadings?.stop, next(stopAsked));
+  const maxPositions = await judgmentMaxPositionsStep(io, ask, review, written?.maxPositions, next(maxAsked));
   // Stage K (TK2; plan 12.2 items 6-8): the most in open trades (prefilled from the owner's own strategy words, D-20261129-14), the daily
   // loss stop (asked only) and the AI daily cost. A percentage per-buy limit is fixed into SOL after funding and checked again there.
   const savedLimits = typeof saved.limits === "object" ? saved.limits : undefined;
   const perTradeAsked = parsePrivateCapArgument(limits.perTrade);
+  const openTotalPlace = next(kernelOn);
   const openTotalStep = (min: bigint | undefined, reason?: string) => kernelLimitStep(io, ask, { question: SETUP_JUDGMENT_OPEN_TOTAL_QUESTION,
     text: SETUP_JUDGMENT_OPEN_TOTAL_TEXT, stored: savedLimits?.openTotal, ...(written?.openTotalSol ? { prefill: written.openTotalSol } : {}),
-    ...(min !== undefined ? { min } : {}), ...(reason ? { reason } : {}) });
+    ...(min !== undefined ? { min } : {}), ...(reason ? { reason } : {}), block: guideBlock("limits.open_total", reason ? { noExample: true } : openTotalPlace) });
   // D-20261202-04: while the kernel limits cannot be set, neither is asked (the batch keeps whatever is stored), and a most in open trades
   // the owner wrote is named as not enforced (its reading is not kept below).
-  const kernelOn = deps.kernelLimits ?? PRIVATE_KERNEL_LIMITS_ENABLED;
   if (!kernelOn && written?.openTotalSol) await io.write(`${setupKernelUnenforcedText(written.openTotalSol.words, written.openTotalSol.value)}\n`);
   let openTotal = kernelOn ? await openTotalStep(perTradeAsked.kind === "lamports" ? BigInt(perTradeAsked.lamports) : undefined) : undefined;
   const dailyLoss = kernelOn ? await kernelLimitStep(io, ask, { question: SETUP_JUDGMENT_DAILY_LOSS_QUESTION, text: SETUP_JUDGMENT_DAILY_LOSS_TEXT,
-    stored: savedLimits?.dailyLoss }) : undefined;
-  const budget = await aiCostStep(io, ask, saved.budget);
+    stored: savedLimits?.dailyLoss, block: guideBlock("limits.daily_loss", next(true)) }) : undefined;
+  const budget = firstSetup ? undefined : await aiCostStep(io, ask, saved.budget);
   // L4: the readings START confirms, and the one compile that binds them (the batch digests below come from it). Review R1 N2 (second
   // round): every answer that decides which readings are kept is in, so that exact subset is compiled here, before the sources and the buy
   // size, and a refusal is named instead of the generic text at the end.
@@ -1718,15 +1934,14 @@ async function judgmentSetup(deps: SetupCardDeps, ask: (question: string) => Pro
   const finalReadings = shownReadings ? setupReadingsOverrides(shownReadings) : undefined;
   if (finalReadings && !finalReadings.length) throw new Leave(SETUP_READINGS_NONE);
   if (finalReadings && !reviewSetupRules(own, "judgment", finalReadings)?.understood) throw new Leave(SETUP_READINGS_KEPT_TEXT);
-  const sources = await sourcesStep(io, ask, deps);
+  const sources = await sourcesStep(io, ask, deps, directiveAmount === undefined ? { index: 1, count: 2 } : {});
   const perTradeCap = parsePrivateCapArgument(limits.perTrade);
   let each: { amountSol: string; lamports: bigint } | undefined;
   if (directiveAmount !== undefined) {
-    await io.write(`\nEach buy: ${directiveAmount} SOL, from your strategy. Price tolerance ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
+    await io.write(`\nBuy size: ${directiveAmount} SOL, from your strategy. Price tolerance ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
   } else {
     // Plan 2.1: required, no default, parsed by code from the owner's answer; the AI never picks a size.
-    await io.write(`\nStep: each buy. How much SOL one AI buy spends: ${setupJudgmentSizing("this amount")}. There is no default. `
-      + `Price tolerance is ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
+    await io.write(guideBlock("sources.buy_size", { index: 2, count: 2, facts: [`AI mode: one buy is ${setupJudgmentSizing("this amount")}.`] }));
     each = await buySizeStep(io, ask, agentId, slippageBps, perTradeCap.kind === "lamports" ? BigInt(perTradeCap.lamports) : undefined,
       perTradeCap.kind === "lamports" ? lamportsToSol(perTradeCap.lamports) : "", SETUP_JUDGMENT_EACH_BUY_QUESTION);
   }
@@ -1745,24 +1960,24 @@ async function judgmentSetup(deps: SetupCardDeps, ask: (question: string) => Pro
     const minimum = setupFundingMinimum(largest ?? 0n);
     balance = await fundingWait(io, deps, address, minimum, largest !== undefined
       ? `Send at least ${solText(minimum)}: one buy of at most ${solText(largest)} plus about ${solText(SETUP_FUNDING_MARGIN_LAMPORTS)} for fees. Fund it only with what the agent may use.`
-      : `Send what the agent may use: your per-buy limit is a share of the balance, plus about ${solText(SETUP_FUNDING_MARGIN_LAMPORTS)} for fees.`);
+      : `Send what the agent may use: your Max per buy is a share of the balance, plus about ${solText(SETUP_FUNDING_MARGIN_LAMPORTS)} for fees.`);
   }
   const fixed = await fixLimits(io, deps, limits.perTrade, limits.daily);
   if (fixed.perTrade.kind === "lamports" && directiveLamports !== undefined && directiveLamports > BigInt(fixed.perTrade.lamports)) {
-    throw new Leave(`Your strategy buys ${directiveAmount} SOL, above that per-buy limit. Nothing was saved; open the setup card again with a larger `
-      + "per-buy limit, or change the amount in your strategy.");
+    throw new Leave(`Your strategy buys ${directiveAmount} SOL, above that Max per buy. Nothing was saved; open the setup card again with a larger `
+      + "Max per buy, or change the amount in your strategy.");
   }
   if (each && fixed.perTrade.kind === "lamports" && each.lamports > BigInt(fixed.perTrade.lamports)) {
-    await io.write(`Each buy of ${each.amountSol} SOL is above that per-buy limit. Choose a smaller amount (a smaller buy needs no more funding).\n`);
+    await io.write(`Each buy of ${each.amountSol} SOL is above that Max per buy. Choose a smaller amount (a smaller buy needs no more funding).\n`);
     each = await buySizeStep(io, ask, agentId, slippageBps, BigInt(fixed.perTrade.lamports), lamportsToSol(fixed.perTrade.lamports), SETUP_JUDGMENT_EACH_BUY_QUESTION);
   }
   // Stage K: the most in open trades is never below the per-buy limit fixed now (the ledger refuses that pair); it is asked again.
   const keptOpen = kernelAfter(savedLimits?.openTotal, openTotal);
   if (kernelOn && fixed.perTrade.kind === "lamports" && keptOpen && BigInt(keptOpen.lamports) < BigInt(fixed.perTrade.lamports)) {
-    openTotal = await openTotalStep(BigInt(fixed.perTrade.lamports), `${PRIVATE_KERNEL_OPEN_TOTAL_BELOW_TEXT} Your per-buy limit is now ${lamportsToSol(fixed.perTrade.lamports)}.`);
+    openTotal = await openTotalStep(BigInt(fixed.perTrade.lamports), `${PRIVATE_KERNEL_OPEN_TOTAL_BELOW_TEXT} Your Max per buy is now ${lamportsToSol(fixed.perTrade.lamports)}.`);
     // A kept open-total reading was confirmed for the number now replaced: the readings START would save no longer match it.
     if (shownReadings?.some((item) => item.reading.kind === "limit" && item.reading.value.limit === "open_total")) {
-      throw new Leave("Your most in open trades changed after the AI's reading of your strategy was checked. Nothing was saved; open the setup card again.");
+      throw new Leave("Your Max in open trades changed after the AI's reading of your strategy was checked. Nothing was saved; open the setup card again.");
     }
   }
   const kernel: SetupKernelLimits = { ...(openTotal ? { openTotal } : {}), ...(dailyLoss ? { dailyLoss } : {}) };
@@ -1838,11 +2053,23 @@ export async function runSetupCard(deps: SetupCardDeps): Promise<SetupCardResult
     return answer.trim();
   };
   try {
+    // 0.13.0 U1: the setup card starts at step 6 of the shown list (each later step names its own).
+    io.step?.(6);
     const saved = await startState(deps, pending);
     const slippageBps = SETUP_DEFAULTS.slippageBps;
     const ceiling = await deps.ceiling();
     let batch: SetupBatch;
     let address: string | undefined; let balance: bigint | undefined;
+    // Delivery 3a-1: the AI-mode card (the mode choice only under the judgment entries seam, or the owner's switch to AI mode). 0.12.1: a
+    // strategy with nothing for the owner's model to judge may go on in rules only, with the same text (`rulesText`).
+    let judged: Awaited<ReturnType<typeof judgmentSetup>> | undefined;
+    // Asked only where the chain below reaches it (no kept batch, no saved strategy unless this is the switch).
+    const resumed = pending !== undefined || (typeof saved.rules === "object" && deps.judgmentSwitch === undefined);
+    if (!resumed && (deps.judgmentSwitch !== undefined || (deps.judgment === true
+      && await modeStep(io, ask, deps.judgmentExecution ?? PRIVATE_JUDGMENT_CAPABILITIES.execution) === "judgment"))) {
+      judged = await judgmentSetup(deps, ask, ceiling, slippageBps, saved);
+    }
+    const rulesText = judged && "rules" in judged ? judged.rules : undefined;
     if (pending) {
       // T8: the batch of an earlier run of this card whose save stopped: the same summary, what is saved and what is left.
       batch = pending;
@@ -1858,30 +2085,31 @@ export async function runSetupCard(deps: SetupCardDeps): Promise<SetupCardResult
       const judgmentHead = saved.rules.judgment !== undefined;
       batch = { mode: "legacy", ...(judgmentHead ? { judgment: true as const } : {}) };
       await io.write("\nSetup: your strategy is saved; a few settings are not. Only those are asked, then one confirmation.\n");
-      if (saved.sources === "unset") batch.sources = await sourcesStep(io, ask, deps);
       const strategyAmount = saved.rules.directiveAmountSol;
       const strategyLamports = strategyAmount === undefined ? undefined : sizingLamports(agentId, strategyAmount, slippageBps);
+      // 0.13.0 U2 (spec 2.1): the same order in both modes: Limits (step 7), then Sources and buy size (step 8). The save order is unchanged.
       if (saved.limits === "unset" || (judgmentHead && typeof saved.limits === "object" && (saved.limits.perTrade.kind !== "lamports" || saved.limits.daily.kind !== "lamports"))) {
-        if (judgmentHead) await io.write(`\nStep: unbreakable limits. ${SETUP_JUDGMENT_LIMITS_INTRO}\n`);
         const limits = await limitsStep(io, ask, ceiling, strategyAmount !== undefined && strategyLamports !== undefined ? { sol: strategyAmount, lamports: strategyLamports } : undefined,
-          judgmentHead);
+          judgmentHead, undefined, undefined, { count: 2, ...(typeof saved.budget === "object" ? { budget: formatPrivateModelUsd(saved.budget.limitMicroUsd) } : {}) });
         batch.limits = { ...limits, fixed: await fixLimits(io, deps, limits.perTrade, limits.daily) };
       }
+      if (saved.sources === "unset") batch.sources = await sourcesStep(io, ask, deps);
       if (saved.sizing === "missing") {
         const limit = batch.limits?.fixed.perTrade ?? (typeof saved.limits === "object" ? saved.limits.perTrade : undefined);
         if (strategyAmount !== undefined && strategyLamports !== undefined) {
           if (limit?.kind === "lamports" && strategyLamports > BigInt(limit.lamports)) {
-            throw new Leave(`Your strategy buys ${strategyAmount} SOL, above your per-buy limit. Nothing more was saved; change the amount with /strategy, or the limit in Settings.`);
+            throw new Leave(`Your strategy buys ${strategyAmount} SOL, above your Max per buy. Nothing more was saved; change the amount with /strategy, or the limit in Settings.`);
           }
           batch.sizing = { amountSol: strategyAmount, slippageBps, fromStrategy: true };
         } else if (judgmentHead) {
-          await io.write(`\nStep: each buy. How much SOL one AI buy spends: ${setupJudgmentSizing("this amount")}. There is no default. `
-            + `Price tolerance is ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
+          io.step?.(8);
+          await io.write(guideBlock("sources.buy_size", { facts: [`AI mode: one buy is ${setupJudgmentSizing("this amount")}.`] }));
           const size = await buySizeStep(io, ask, agentId, slippageBps, limit?.kind === "lamports" ? BigInt(limit.lamports) : undefined,
             limit?.kind === "lamports" ? lamportsToSol(limit.lamports) : "", SETUP_JUDGMENT_EACH_BUY_QUESTION);
           batch.sizing = { amountSol: size.amountSol, slippageBps, fromStrategy: false };
         } else {
-          await io.write(`\nStep: buy size. How much SOL the agent spends on one buy. Price tolerance is ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
+          io.step?.(8);
+          await io.write(guideBlock("sources.buy_size"));
           const size = await buySizeStep(io, ask, agentId, slippageBps, limit?.kind === "lamports" ? BigInt(limit.lamports) : undefined,
             limit?.kind === "lamports" ? lamportsToSol(limit.lamports) : "");
           batch.sizing = { amountSol: size.amountSol, slippageBps, fromStrategy: false };
@@ -1889,14 +2117,15 @@ export async function runSetupCard(deps: SetupCardDeps): Promise<SetupCardResult
       }
       address = await deps.walletAddress();
       balance = address ? await deps.balance() : undefined;
-    } else if (deps.judgmentSwitch !== undefined || (deps.judgment === true
-      && await modeStep(io, ask, deps.judgmentExecution ?? PRIVATE_JUDGMENT_CAPABILITIES.execution) === "judgment")) {
-      // Delivery 3a-1: the AI-mode card (the mode choice above only under the judgment entries seam, or the owner's switch to AI mode).
-      ({ batch, address, balance } = await judgmentSetup(deps, ask, ceiling, slippageBps, saved));
+    } else if (judged && !("rules" in judged)) {
+      ({ batch, address, balance } = judged);
     } else {
-      // 1. The owner's strategy (examples only as inspiration; the stop-loss question only when it names none).
-      await io.write("\nSetup: what the agent will do. Nothing is saved until the one confirmation at the end.\n\nStep: your strategy.\n");
-      const directive = await directiveStep(io, async (question) => (await io.ask(question))?.trim());
+      // 1. The owner's strategy (examples only as inspiration; the stop-loss question only when it names none). 0.12.1: from AI mode with
+      // nothing to judge, the owner's same text is checked again in rules only.
+      await io.write(rulesText !== undefined ? "\nRules only: the program runs your strategy as written. Nothing is saved until the one confirmation at the end.\n\nStep: your strategy.\n"
+        : "\nSetup: what the agent will do. Nothing is saved until the one confirmation at the end.\n\nStep: your strategy.\n");
+      const directive = await directiveStep(io, async (question) => (await io.ask(question))?.trim(), "ask",
+        rulesText !== undefined ? { initial: rulesText, rewritten: true } : {});
       if (directive.kind === "left") throw new Leave(LEFT_BEFORE_CONFIRM);
       if (directive.kind === "unfinished") throw new Leave(`${UNFINISHED} Open the setup card again.`);
       const { text, review } = directive;
@@ -1905,16 +2134,18 @@ export async function runSetupCard(deps: SetupCardDeps): Promise<SetupCardResult
       if (directiveAmount !== undefined && directiveLamports === undefined) {
         throw new Leave(`The buy amount in your strategy (${directiveAmount} SOL) cannot be used as a buy size. Nothing was saved; change the amount and open the setup card again.`);
       }
-      // 2. Signal sources (Telegram and Discord sources stay on the Hub page: there is no runner path for them).
-      const sources = await sourcesStep(io, ask, deps);
-      // 3. Spend limits (S3: typed by the owner) and 4. the buy size (the strategy's own amount when it states one).
-      const limits = await limitsStep(io, ask, ceiling, directiveAmount !== undefined && directiveLamports !== undefined ? { sol: directiveAmount, lamports: directiveLamports } : undefined);
+      // 0.13.0 U2 (spec 2.1): the same order as AI mode. 2. Spend limits (S3: typed by the owner; step 7), then 3. signal sources (Telegram
+      // and Discord sources stay on the Hub page: there is no runner path for them) and 4. the buy size (the strategy's own amount when it
+      // states one; step 8). The save order of the confirmation is unchanged.
+      const limits = await limitsStep(io, ask, ceiling, directiveAmount !== undefined && directiveLamports !== undefined ? { sol: directiveAmount, lamports: directiveLamports } : undefined,
+        false, undefined, undefined, { count: 2, ...(typeof saved.budget === "object" ? { budget: formatPrivateModelUsd(saved.budget.limitMicroUsd) } : {}) });
+      const sources = await sourcesStep(io, ask, deps, directiveAmount === undefined ? { index: 1, count: 2 } : {});
       const perTradeCap = parsePrivateCapArgument(limits.perTrade);
       let amountSol = directiveAmount ?? ""; let amountLamports = directiveLamports ?? 0n;
       if (directiveAmount !== undefined) {
         await io.write(`\nBuy size: ${directiveAmount} SOL per buy, from your strategy. Price tolerance ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
       } else {
-        await io.write(`\nStep: buy size. How much SOL the agent spends on one buy. Price tolerance is ${slippagePercent(slippageBps)} (change it later in Settings).\n`);
+        await io.write(guideBlock("sources.buy_size", { index: 2, count: 2 }));
         ({ amountSol, lamports: amountLamports } = await buySizeStep(io, ask, agentId, slippageBps, perTradeCap.kind === "lamports" ? BigInt(perTradeCap.lamports) : undefined,
           perTradeCap.kind === "lamports" ? lamportsToSol(perTradeCap.lamports) : ""));
       }
@@ -1925,10 +2156,10 @@ export async function runSetupCard(deps: SetupCardDeps): Promise<SetupCardResult
       const fixed = await fixLimits(io, deps, limits.perTrade, limits.daily);
       if (fixed.perTrade.kind === "lamports" && amountLamports > BigInt(fixed.perTrade.lamports)) {
         if (directiveAmount !== undefined) {
-          throw new Leave(`Your strategy buys ${directiveAmount} SOL, above that per-buy limit. Nothing was saved; open the setup card again with a larger `
-            + "per-buy limit, or change the amount in your strategy.");
+          throw new Leave(`Your strategy buys ${directiveAmount} SOL, above that Max per buy. Nothing was saved; open the setup card again with a larger `
+            + "Max per buy, or change the amount in your strategy.");
         }
-        await io.write(`A buy of ${amountSol} SOL is above that per-buy limit. Choose a smaller size (a smaller buy needs no more funding).\n`);
+        await io.write(`A buy of ${amountSol} SOL is above that Max per buy. Choose a smaller size (a smaller buy needs no more funding).\n`);
         ({ amountSol } = await buySizeStep(io, ask, agentId, slippageBps, BigInt(fixed.perTrade.lamports), lamportsToSol(fixed.perTrade.lamports)));
       }
       // Delivery 2 A.5: the exit arming will bind, from the same compilation the summary shows (one derivation, private-arming.ts).
@@ -2025,10 +2256,10 @@ export async function runGuardrailsSetupCard(deps: SetupCardDeps, guardrails: Se
         stopLossSource: review.coach.stopLoss.source, directiveBuyLine: false }, limits, planRows);
       const undescribed = [...setupUndescribedPaths(privateRuleDefaultContext().baseRules, review.compilation.rules).map((path) => `${COCKPIT_LIMITS_UNDESCRIBED}${path}`),
         ...guarded.blocked];
-      const lines = ["✓ runs as written   ! changed by a safety limit   × cannot run here", ...guarded.lines, ...undescribed, COCKPIT_LIMITS_OVERRIDE];
+      const lines = ["✓ runs as written   ! changed by a signed limit   × cannot run here", ...guarded.lines, ...undescribed, COCKPIT_LIMITS_OVERRIDE];
       if (undescribed.length) {
         // Plan section 2.9: a line the card cannot describe blocks the confirmation.
-        await io.write(["", `What ${agentId} would do under your signed safety limits`, ...lines.map((line) => `    ${line}`), ""].join("\n"));
+        await io.write(["", `What ${agentId} would do under your signed limits`, ...lines.map((line) => `    ${line}`), ""].join("\n"));
         const reason = "Not ready to save: the review has a line this version cannot describe (marked ×). Change the strategy and open the setup card again. Nothing was saved.";
         await io.write(`${reason}\n`); return { kind: "left", reason };
       }
@@ -2064,7 +2295,7 @@ export async function runGuardrailsSetupCard(deps: SetupCardDeps, guardrails: Se
  * After the bankroll the other four show a suggestion (decision 5) and Enter takes it. Undefined: the owner left (Esc); nothing is sent. */
 export async function runGuardrailsForm(io: CockpitIo, initial?: RunnerGuardrailsLimits): Promise<RunnerGuardrailsLimits | undefined> {
   // T3 (screen 3b): the cockpit's words; the values, their order and their checks are the runner's.
-  await io.write([COCKPIT_LIMITS_OVERRIDE, "Five safety limits that apply to everything this agent does. If a strategy ever asks for more than a limit, the limit wins.",
+  await io.write([COCKPIT_LIMITS_OVERRIDE, "Five signed limits that apply to everything this agent does. If a strategy ever asks for more than a limit, the limit wins.",
     "Example: a strategy that says \"stop loss 60%\" runs with your deepest stop loss instead. You sign these numbers with your own wallet in the next step.",
     "Type a number, or none for no limit.", ""].join("\n"));
   const fields = COCKPIT_LIMIT_FIELDS.filter((item) => item.field !== "daily");
@@ -2091,7 +2322,7 @@ export async function runGuardrailsForm(io: CockpitIo, initial?: RunnerGuardrail
     const runnerProblem = privateGuardrailsProblem(limits);
     const problem = runnerProblem === undefined ? undefined : cockpitLimitsWords(runnerProblem);
     if (!problem) {
-      await io.write(["Your safety limits:", ...cockpitLimitsLines(limits), ""].join("\n"));
+      await io.write(["Your signed limits:", ...cockpitLimitsLines(limits), ""].join("\n"));
       return limits;
     }
     await io.write(`${problem} Enter them again.\n`);

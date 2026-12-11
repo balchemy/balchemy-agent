@@ -69,7 +69,7 @@ const SECRET_STEPS: readonly ModelStep[] = ["key", "passphrase", "confirm-passph
 const MANUAL_MODEL = " manual";
 const AUTH_CHOICES: readonly Choice[] = Object.freeze([
   { value: "api_key", label: "API key", hint: "OpenAI, Anthropic or OpenRouter; the provider bills you per use" },
-  { value: "subscription", label: "ChatGPT subscription", hint: "not available in this version" },
+  // 0.13.0 U4 (spec 6.2, TUI contract hidden-options rule): the ChatGPT subscription is not offered until it works; its refusal stays below.
 ]);
 const PROVIDER_KEY_PAGES: Readonly<Record<PrivateBrainProvider, string>> = Object.freeze({
   openai: "platform.openai.com/api-keys", anthropic: "console.anthropic.com/settings/keys", openrouter: "openrouter.ai/keys",

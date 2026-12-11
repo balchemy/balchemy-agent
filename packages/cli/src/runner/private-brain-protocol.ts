@@ -1,5 +1,6 @@
 /** Private local IPC. Credentials never enter the job journal or public status. */
 import { exactKeys, isId, isRecord, isTimestamp, MAX_FRAME_BYTES } from "./protocol.js";
+import { PRIVATE_PROVIDER_FAILURE_LABELS, type PrivateProviderFailureLabel } from "./private-provider-failure.js";
 import type { PrivateModelVaultState } from "./private-model-vault.js";
 import { isPrivateBrainModelId, isPrivateBrainProvider, type PrivateBrainProvider } from "./private-brain-providers.js";
 import { BEHAVIOR_RULE_READING_REFUSALS, BEHAVIOR_RULE_READING_SCHEMA, parseBehaviorRuleReadings, type BehaviorRuleReading,
@@ -32,6 +33,8 @@ export type PrivateBrainChatCreateRequest = PrivateBrainBinding & { action: "cha
 export type PrivateBrainRequest = PrivateBrainChatCreateRequest
   | (PrivateBrainBinding & { action: "chat_read" | "chat_cancel"; jobId: string })
   | (PrivateBrainBinding & { action: "model_status" })
+  /** 0.13.0: the daemon's in-memory engine status for the cockpit (read-only; a runner before 0.13.0 refuses it as invalid_request). */
+  | (PrivateBrainBinding & { action: "engine_status" })
   | (PrivateBrainBinding & { action: "model_lock"; expectedRevision: number })
   /** A2a: `walletPassphrase` (optional, configure, save and reselect) is the TRADING-wallet socket proof of a model change; `passphrase`
    * stays the model vault's own. The daemon decides whether the proof is required. */
@@ -62,7 +65,22 @@ export type PrivateBrainRequest = PrivateBrainChatCreateRequest
    * nothing is stored. */
   | (PrivateBrainBinding & { action: "chat_exit_withdraw"; exitId: string; walletPassphrase?: string })
   /** Review I3: the owner's read-only list of standing chat exits (no proof; refused by the daemon while chat exits are off). */
-  | (PrivateBrainBinding & { action: "chat_exit_list" });
+  | (PrivateBrainBinding & { action: "chat_exit_list" })
+  /** 0.13.0 B3 (R3-6): the per-row outcome of one chat plan's approved one-off buy rows (read-only, no proof, local only; served by the daemon
+   * from the one-off buy store and its worker). A runner before 0.13.0 refuses the frame (unknown action); the client then reads nothing. */
+  | (PrivateBrainBinding & { action: "adhoc_outcomes"; planId: string });
+/** 0.13.0 B3: one approved one-off buy row's outcome for the owner's card (local readback only; never stored or sent to Balchemy): a stored
+ * buy record's state (private-adhoc-store.ts PRIVATE_ADHOC_BUY_STATES), or `waiting` (the yes is recorded and not yet bought: pending or
+ * taken) or `ended` (the yes ended in this daemon run before any record was written; `reason` says why). */
+export const PRIVATE_ADHOC_ROW_OUTCOME_STATES = Object.freeze(["running", "submitted", "opened", "not_landed", "refused", "held", "waiting",
+  "ended"] as const);
+export type PrivateAdhocRowOutcomeState = typeof PRIVATE_ADHOC_ROW_OUTCOME_STATES[number];
+export interface PrivateAdhocRowOutcome {
+  readonly stepId: string; readonly state: PrivateAdhocRowOutcomeState; readonly reason: string | null; readonly attemptKey: string | null;
+  readonly updatedAt: number | null;
+}
+/** 0.13.0 B3: the answer of `adhoc_outcomes` (never stored; a closed state per row, PRIVATE_ADHOC_ROW_OUTCOME_STATES). */
+export interface PrivateBrainAdhocOutcomes { readonly rows: readonly PrivateAdhocRowOutcome[] }
 /** Review R3-9: the closed refusals of a withdrawal (nothing was written). */
 export const PRIVATE_CHAT_EXIT_WITHDRAW_REFUSALS = Object.freeze(["exit_not_found", "already_withdrawn", "chat_exits_unverified",
   "wallet_locked", "exits_unavailable"] as const);
@@ -112,12 +130,22 @@ export type PrivateBrainInterpret =
 /** L5: one chat plan as the runner stores it (re-validated by the reader on both sides), or a closed plan refusal (nothing was done). */
 export type PrivateBrainPlan = { readonly state: "plan"; readonly record: PrivateChatPlanRecord }
   | { readonly state: "refused"; readonly code: PrivateChatPlanRefusal };
+/** 0.13.0: in-memory status only (never stored). `research`: while Balchemy's research budget blocks launchpad signals (`until`, epoch ms),
+ * how many were skipped since `since`. */
+export interface PrivateBrainEngineStatus {
+  readonly research: { readonly state: "ready" | "budget_blocked"; readonly until: number | null; readonly skipped: number; readonly since: number | null };
+  /** The last failed model call's local label and time (private-provider-failure.ts), cleared by the next answer. */
+  readonly model: { readonly lastFailure: PrivateProviderFailureLabel | null; readonly at: number | null };
+}
 export type PrivateBrainResponse = PrivateBrainBinding & (
   { ok: true; job: PrivateBrainJob; model?: never; vault?: never; interpret?: never; plan?: never }
   | { ok: true; model: PrivateBrainModelState; vault: PrivateBrainVaultState; job?: never; interpret?: never; plan?: never }
   | { ok: true; interpret: PrivateBrainInterpret; job?: never; model?: never; vault?: never; plan?: never }
   | { ok: true; plan: PrivateBrainPlan; job?: never; model?: never; vault?: never; interpret?: never }
   | { ok: true; chatExits: PrivateBrainChatExits; job?: never; model?: never; vault?: never; interpret?: never; plan?: never }
+  | { ok: true; engine: PrivateBrainEngineStatus; job?: never; model?: never; vault?: never; interpret?: never; plan?: never; chatExits?: never }
+  | { ok: true; adhocOutcomes: PrivateBrainAdhocOutcomes; job?: never; model?: never; vault?: never; interpret?: never; plan?: never; chatExits?: never;
+    engine?: never }
   | { ok: false; error: PrivateBrainErrorCode }
 );
 
@@ -165,10 +193,10 @@ export function parsePrivateBrainRequest(value: unknown): PrivateBrainRequest {
       break;
     case "chat_read": case "chat_cancel":
       keys.push("jobId"); if (!isId(value.jobId)) invalid(); break;
-    case "model_status": case "chat_exit_list": break;
+    case "model_status": case "chat_exit_list": case "engine_status": break;
     case "setup_interpret":
       keys.push("text"); if (!isPrivateBrainText(value.text)) invalid(); break;
-    case "plan_read":
+    case "plan_read": case "adhoc_outcomes":
       keys.push("planId"); if (!isPrivateChatPlanId(value.planId)) invalid(); break;
     case "plan_confirm":
       keys.push("planId", "planDigest"); if (!isPrivateChatPlanId(value.planId) || !isPrivateChatPlanDigest(value.planDigest)) invalid(); break;
@@ -336,6 +364,37 @@ export function parsePrivateBrainChatExits(value: unknown): PrivateBrainChatExit
     || value.ids.some((id) => typeof id !== "string" || !/^cx_[0-9a-f]{24}$/.test(id)) || new Set(value.ids).size !== value.ids.length) invalid();
   return Object.freeze({ state: "withdrawn", ids: Object.freeze([...(value.ids as string[])]) });
 }
+/** 0.13.0 B3: closed parse of the one-off buy row outcomes: at most 12 rows (one per step), distinct step ids, closed states. */
+export function parsePrivateBrainAdhocOutcomes(value: unknown): PrivateBrainAdhocOutcomes {
+  if (!isRecord(value) || !exactKeys(value, ["rows"]) || !Array.isArray(value.rows) || value.rows.length > 12) invalid();
+  const rows = (value.rows as unknown[]).map((item) => {
+    if (!isRecord(item) || !exactKeys(item, ["stepId", "state", "reason", "attemptKey", "updatedAt"]) || typeof item.stepId !== "string"
+      || !/^s(?:[1-9]|1[0-2])$/.test(item.stepId) || !(PRIVATE_ADHOC_ROW_OUTCOME_STATES as readonly unknown[]).includes(item.state)
+      || (item.reason !== null && (typeof item.reason !== "string" || !/^[a-z0-9_:]{1,96}$/.test(item.reason)))
+      || (item.attemptKey !== null && (typeof item.attemptKey !== "string" || !/^att:[0-9a-f]{32}$/.test(item.attemptKey)))
+      || (item.updatedAt !== null && !isTimestamp(item.updatedAt))) invalid();
+    return Object.freeze({ stepId: item.stepId, state: item.state as PrivateAdhocRowOutcomeState, reason: item.reason as string | null,
+      attemptKey: item.attemptKey as string | null, updatedAt: item.updatedAt as number | null });
+  });
+  if (new Set(rows.map((item) => item.stepId)).size !== rows.length) invalid();
+  return Object.freeze({ rows: Object.freeze(rows) });
+}
+/** Closed parse of the engine status: exact keys, closed states, bounded numbers; `ready` carries no times and no count. */
+export function parsePrivateBrainEngineStatus(value: unknown): PrivateBrainEngineStatus {
+  if (!isRecord(value) || !exactKeys(value, ["research", "model"])) invalid();
+  const model = value.model;
+  if (!isRecord(model) || !exactKeys(model, ["lastFailure", "at"])
+    || (model.lastFailure === null ? model.at !== null
+      : !(PRIVATE_PROVIDER_FAILURE_LABELS as readonly unknown[]).includes(model.lastFailure) || !isTimestamp(model.at))) invalid();
+  const research = value.research;
+  if (!isRecord(research) || !exactKeys(research, ["state", "until", "skipped", "since"]) || !revision(research.skipped)) invalid();
+  if (research.state === "ready") {
+    if (research.until !== null || research.since !== null || research.skipped !== 0) invalid();
+  } else if (research.state === "budget_blocked") {
+    if (!isTimestamp(research.until) || (research.since !== null && !isTimestamp(research.since))) invalid();
+  } else invalid();
+  return value as unknown as PrivateBrainEngineStatus;
+}
 export function parsePrivateBrainResponse(value: unknown): PrivateBrainResponse {
   binding(value);
   const keys = [...BINDING_KEYS, "ok"];
@@ -343,6 +402,8 @@ export function parsePrivateBrainResponse(value: unknown): PrivateBrainResponse 
     if (Object.hasOwn(value, "interpret")) { keys.push("interpret"); parsePrivateBrainInterpret(value.interpret); }
     else if (Object.hasOwn(value, "plan")) { keys.push("plan"); parsePrivateBrainPlan(value.plan); }
     else if (Object.hasOwn(value, "chatExits")) { keys.push("chatExits"); parsePrivateBrainChatExits(value.chatExits); }
+    else if (Object.hasOwn(value, "engine")) { keys.push("engine"); parsePrivateBrainEngineStatus(value.engine); }
+    else if (Object.hasOwn(value, "adhocOutcomes")) { keys.push("adhocOutcomes"); parsePrivateBrainAdhocOutcomes(value.adhocOutcomes); }
     else if (Object.hasOwn(value, "job")) {
       keys.push("job");
       const job = parsePrivateBrainJob(value.job);
@@ -361,7 +422,8 @@ function responseBinding(request: PrivateBrainRequest): PrivateBrainBinding {
     instanceId: request.instanceId, agentId: request.agentId };
 }
 export function privateBrainSuccess(request: PrivateBrainRequest, data: { job: PrivateBrainJob } | { model: PrivateBrainModelState; vault: PrivateBrainVaultState }
-  | { interpret: PrivateBrainInterpret } | { plan: PrivateBrainPlan } | { chatExits: PrivateBrainChatExits }): PrivateBrainResponse {
+  | { interpret: PrivateBrainInterpret } | { plan: PrivateBrainPlan } | { chatExits: PrivateBrainChatExits } | { engine: PrivateBrainEngineStatus }
+  | { adhocOutcomes: PrivateBrainAdhocOutcomes }): PrivateBrainResponse {
   return parsePrivateBrainResponse({ ...responseBinding(request), ok: true, ...data });
 }
 export function privateBrainFailure(request: PrivateBrainRequest, error: PrivateBrainErrorCode): PrivateBrainResponse {

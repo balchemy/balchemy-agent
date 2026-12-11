@@ -36,6 +36,7 @@ import { parsePrivateArmingRequest, privateArmingBinding, requestPrivateArming, 
   type PrivateArmingGuardrailCaps, type PrivateArmingTransport, type PrivateSpendLimitsView } from "./private-arming-protocol.js";
 import type { RunnerAgentState } from "./protocol.js";
 import { PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED } from "./private-balchemy-gateway.js";
+import { PRIVATE_ADHOC_APPROVAL_HEADS } from "./private-adhoc-arming.js";
 import { PRIVATE_RPC_GATEWAY_DISPLAY_HOST } from "./private-rpc-routing.js";
 import { exchangeWithSocketProof, socketProofFailure, socketProofUnlock, type SocketProofOutcome, type SocketProofSecret,
   type SocketProofSession } from "./private-socket-proof-client.js";
@@ -193,18 +194,30 @@ export function privateBalanceUnavailableText(gateway: boolean): string {
   return gateway ? "The trading wallet balance could not be read (with Balchemy's connection, Balchemy's RPC and the public Solana nodes must answer the same balance), so a percentage cannot be fixed. Use a SOL amount or try again."
     : "The trading wallet balance could not be read (with Balchemy's connection both providers must answer the same balance), so a percentage cannot be fixed. Use a SOL amount or try again.";
 }
+/** 0.13.0 U4 (D-20261204-03, option B): the refusal of an approval head. With option B on only a Rules-only approval head is refused (an
+ * AI-mode one arms for the one-off buys approved on their row, and their exits; its signals are held as approval before trade). */
+export function privateArmOwnerApprovalText(optionB: boolean): string {
+  const off = "turn approval off explicitly with balchemy runner rules <agent> solana approval off (it shows the change and asks you to type "
+    + "APPROVAL OFF <agent>), then run runner arm again.";
+  return optionB
+    ? "Your confirmed strategy requires your approval before trades and is in Rules only, which cannot trade that way. In AI mode an approval "
+      + "strategy arms for the one-off buys you approve on their row in the chat (and their exits); new tokens from its sources are held as "
+      + `approval before trade. To let it buy automatically within your Max per buy and Max per day, ${off}`
+    : "Your confirmed strategy still requires your approval before trades. In-app trade approval is not available yet, so an armed agent "
+      + `could not trade. To let it buy automatically within your Max per buy and Max per day, ${off}`;
+}
 export function privateArmRpcMissingText(gateway: boolean): string {
-  return gateway ? "Balchemy's Solana connection is not ready for this agent yet. It is set up automatically once the runner is linked and online; check balchemy runner rpc <agent> status. Your own RPC is optional (advanced: balchemy runner rpc <agent> set)."
+  return gateway ? "Balchemy's Solana connection is not ready for this agent yet. It is set up automatically once the runner is linked and online; check balchemy runner rpc <agent> status."
     : "Balchemy's Solana connection (two providers) is not ready for this agent yet. It is set up automatically once the runner is linked and online; check balchemy runner rpc <agent> status. Your own RPC is optional (advanced: balchemy runner rpc <agent> set).";
 }
 const CAP_ERROR_TEXT: Partial<Record<PrivateArmingChannelError, string>> = {
-  revision_conflict: "The spend limits changed during this review.",
-  proposal_missing: "That spend cap proposal is unknown or expired (proposals live in the running daemon for 24 hours). Ask again in chat or set the caps directly.",
+  revision_conflict: "Your limits changed during this review.",
+  proposal_missing: "That proposal for your limits is unknown or expired (proposals live in the running runner for 24 hours). Ask again in chat or set your limits directly.",
   basis_stale: "The wallet balance used to fix a percentage is too old. Review again: the percentage is fixed from a fresh balance.",
   balance_unavailable: privateBalanceUnavailableText(PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED),
-  cap_out_of_bounds: "The fixed amount is zero, above the 10 SOL limit for an amount cap, or the per-trade cap would exceed the daily cap.",
+  cap_out_of_bounds: "The fixed amount is zero, above 10 SOL for a limit written as an amount, or Max per buy would exceed Max per day.",
   rpc_missing: "A percentage is fixed from your wallet balance, and Balchemy's Solana connection is not ready yet. Check balchemy runner rpc <agent> status and try again, or use a SOL amount.",
-  rpc_public: "A percentage is fixed from your wallet balance, and Balchemy's Solana connection is unavailable (a public endpoint is shadow-only). Check balchemy runner rpc <agent> status, or use a SOL amount.",
+  rpc_public: "A percentage is fixed from your wallet balance, and Balchemy's Solana connection is unavailable (a public endpoint cannot be used for trading). Check balchemy runner rpc <agent> status, or use a SOL amount.",
   wallet_missing: "This agent has no trading wallet, so a percentage of it cannot be fixed.",
 };
 /** Owner text of a refused limits read, quote or save (the cockpit's setup card shows it). */
@@ -230,13 +243,13 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
   if (options.flags.yes || options.flags.force || options.flags.quiet) limitsInvalid();
   // D-20261202-04: while the switch is off, an amount for --open-total or --daily-loss is refused before any connection (none still clears).
   if (command.action === "set" && !(options.kernelLimits ?? PRIVATE_KERNEL_LIMITS_ENABLED) && privateKernelLimitsSetting(command)) {
-    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Spend limits not saved", cause: PRIVATE_KERNEL_LIMITS_OFF_TEXT,
+    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Limits not saved", cause: PRIVATE_KERNEL_LIMITS_OFF_TEXT,
       fix: "Leave out --open-total and --daily-loss (or give none to remove a saved one). Nothing was sent.", exitCode: 2 });
   }
   if (options.flags.dryRun) return { kind: "dry_run", command };
   if (command.action !== "status" && (!options.interactive || options.flags.json || options.flags.ci)) {
     throw new TerminalError({ code: "TERMINAL_UNSUPPORTED_TUI", title: "Interactive limits confirmation required",
-      cause: "Changing the spend limits of a trading wallet requires a real terminal and an exact typed confirmation.",
+      cause: "Changing the limits of a trading wallet requires a real terminal and an exact typed confirmation.",
       fix: "Run without --json or --ci in a terminal. Reading limits supports JSON and non-interactive use.", exitCode: 2 });
   }
   const pinned = target(options, command.agentId);
@@ -244,9 +257,9 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
   const transport = options.transport ?? requestPrivateArming;
   const read = parsePrivateArmingRequest({ ...privateArmingBinding(pinned), action: "limits_status" });
   let current: PrivateArmingResponse;
-  try { current = await exchange(transport, pinned.socketPath, read); } catch { return channelFailure("Spend limits unavailable", "unavailable"); }
-  if (!current.ok) return channelFailure("Spend limits unavailable", current.error);
-  if (current.data.kind !== "limits") return channelFailure("Spend limits unavailable", "unavailable");
+  try { current = await exchange(transport, pinned.socketPath, read); } catch { return channelFailure("Limits unavailable", "unavailable"); }
+  if (!current.ok) return channelFailure("Limits unavailable", current.error);
+  if (current.data.kind !== "limits") return channelFailure("Limits unavailable", "unavailable");
   const limits = current.data.limits;
   if (command.action === "status") return { kind: "status", limits };
   // A chat proposal is only a suggestion: it is read here and goes through exactly the same review and typed confirmation.
@@ -257,15 +270,15 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
   if (command.action === "review") {
     let proposal: PrivateArmingResponse;
     try { proposal = await exchange(transport, pinned.socketPath, parsePrivateArmingRequest({ ...privateArmingBinding(pinned), action: "limits_proposal",
-      proposalId: command.proposalId })); } catch { return channelFailure("Spend cap proposal unavailable", "unavailable"); }
-    if (!proposal.ok) return channelFailure("Spend cap proposal unavailable", proposal.error);
-    if (proposal.data.kind !== "limits_proposal") return channelFailure("Spend cap proposal unavailable", "unavailable");
+      proposalId: command.proposalId })); } catch { return channelFailure("Limits proposal unavailable", "unavailable"); }
+    if (!proposal.ok) return channelFailure("Limits proposal unavailable", proposal.error);
+    if (proposal.data.kind !== "limits_proposal") return channelFailure("Limits proposal unavailable", "unavailable");
     requested = { perTrade: proposal.data.proposal.perTrade, daily: proposal.data.proposal.daily };
-    source = `Proposed in chat (${command.proposalId}): per-trade ${formatPrivateCapRequest(proposal.data.proposal.perTrade)}, daily ${formatPrivateCapRequest(proposal.data.proposal.daily)}`;
+    source = `Proposed in chat (${command.proposalId}): Max per buy ${formatPrivateCapRequest(proposal.data.proposal.perTrade)}, Max per day ${formatPrivateCapRequest(proposal.data.proposal.daily)}`;
   }
   const perTradeRequest = requested.perTrade ?? currentRequest(limits.perTrade), dailyRequest = requested.daily ?? currentRequest(limits.daily);
   if (!perTradeRequest || !dailyRequest) {
-    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Both limits are required", cause: "This agent's spend limits were never answered.",
+    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Both limits are required", cause: "This agent's limits were never answered.",
       fix: `Answer both (an amount, a percentage or none): balchemy runner wallet ${command.agentId} limits --per-trade <SOL|N%|none> --daily <SOL|N%|none>`, exitCode: 2 });
   }
   // A percentage is fixed into lamports now, from the wallet balance on the owner's RPC, and shown before anything is saved.
@@ -273,9 +286,9 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
   try { quoteRequest = parsePrivateArmingRequest({ ...privateArmingBinding(pinned), action: "limits_quote", perTrade: perTradeRequest, daily: dailyRequest }); }
   catch { return limitsInvalid(); }
   let fixed: PrivateArmingResponse;
-  try { fixed = await exchange(transport, pinned.socketPath, quoteRequest); } catch { return channelFailure("Spend limits not saved", "unavailable"); }
-  if (!fixed.ok) return channelFailure("Spend limits not saved", fixed.error);
-  if (fixed.data.kind !== "limits_quote") return channelFailure("Spend limits not saved", "unavailable");
+  try { fixed = await exchange(transport, pinned.socketPath, quoteRequest); } catch { return channelFailure("Limits not saved", "unavailable"); }
+  if (!fixed.ok) return channelFailure("Limits not saved", fixed.error);
+  if (fixed.data.kind !== "limits_quote") return channelFailure("Limits not saved", "unavailable");
   // A cap kept from the current answer keeps its stored percentage basis (same amount, same reading); a new one uses the quote's.
   const keep = (asked: PrivateCapRequest | undefined, cap: PrivateCapSetting, basis: PrivateCapBasis | null, quoted: PrivateCapSetting): boolean =>
     asked === undefined && basis !== null && samePrivateCap(cap, quoted);
@@ -286,9 +299,9 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
   // Stage K (D-20261202-02): the kernel limits this save stores; an omitted one keeps the stored value, so it is never sent.
   const openTotal = kernelNext(limits.openTotal, requested.openTotal), dailyLoss = kernelNext(limits.dailyLoss, requested.dailyLoss);
   if (openTotal && quote.perTrade.kind === "lamports" && BigInt(openTotal.lamports) < BigInt(quote.perTrade.lamports)) {
-    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Spend limits not saved", cause: `${PRIVATE_KERNEL_OPEN_TOTAL_BELOW_TEXT} `
+    throw new TerminalError({ code: "RUNTIME_ERROR", title: "Limits not saved", cause: `${PRIVATE_KERNEL_OPEN_TOTAL_BELOW_TEXT} `
       + `(${privateLamportsToSol(openTotal.lamports)} in open trades, ${privateLamportsToSol(quote.perTrade.lamports)} per buy)`,
-    fix: "Set the most in open trades at or above the per-buy limit, or lower the per-buy limit. Nothing was sent.", exitCode: 2 });
+    fix: "Set Max in open trades at or above Max per buy, or lower Max per buy. Nothing was sent.", exitCode: 2 });
   }
   const kernelSame = openTotal?.lamports === limits.openTotal?.lamports && dailyLoss?.lamports === limits.dailyLoss?.lamports;
   if (samePrivateCap(quote.perTrade, limits.perTrade) && samePrivateCap(quote.daily, limits.daily) && kernelSame
@@ -296,7 +309,7 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
     return { kind: "cancelled", agentId: command.agentId, reason: "unchanged" };
   }
   // The kernel review lines only when this agent has or gets one (a save without them reads as before).
-  const kernelLines = [...(limits.openTotal || requested.openTotal ? [`  Most in open trades: ${kernelText(limits.openTotal)} -> ${kernelText(openTotal)}`] : []),
+  const kernelLines = [...(limits.openTotal || requested.openTotal ? [`  Max in open trades: ${kernelText(limits.openTotal)} -> ${kernelText(openTotal)}`] : []),
     ...(limits.dailyLoss || requested.dailyLoss ? [`  Daily loss stop (UTC day, ${PRIVATE_KERNEL_DAY_LOSS_WORDS}): ${kernelText(limits.dailyLoss)} -> ${kernelText(dailyLoss)}`] : [])];
   const prompt = (options.createPrompt ?? createWalletPrompt)();
   const releaseSignals = (options.guardSignals ?? guardTerminalSignals)(() => prompt.close());
@@ -304,13 +317,13 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
     const phrase = `SET LIMITS ${command.agentId}`;
     const unlimited = quote.perTrade.kind === "none" || quote.daily.kind === "none";
     options.onReview?.({ revision: limits.revision, perTrade: quote.perTrade, daily: quote.daily });
-    await options.write([`Review spend limits for ${command.agentId} (Solana trading wallet)`, ...(source ? [source] : []),
-      `  Per-trade cap: ${formatPrivateCap(limits.perTrade, limits.perTradeBasis)} -> ${capLine(quote.perTrade, quote.perTradeBasis)}`,
-      `  Daily cap (UTC day): ${formatPrivateCap(limits.daily, limits.dailyBasis)} -> ${capLine(quote.daily, quote.dailyBasis)}`, ...kernelLines,
-      `  Limits revision: ${limits.revision} -> ${limits.revision + 1}`,
+    // UX recheck S3 (glossary 6, A-21): the glossary names and no revision number (the save still sends expectedRevision).
+    await options.write([`Review your limits for ${command.agentId} (Solana trading wallet)`, ...(source ? [source] : []),
+      `  Max per buy: ${formatPrivateCap(limits.perTrade, limits.perTradeBasis)} -> ${capLine(quote.perTrade, quote.perTradeBasis)}`,
+      `  Max per day (UTC day): ${formatPrivateCap(limits.daily, limits.dailyBasis)} -> ${capLine(quote.daily, quote.dailyBasis)}`, ...kernelLines,
       `  Today (${limits.utcDay}): ${lamportsToSol(limits.spentLamports)} spent, ${lamportsToSol(limits.reservedLamports)} reserved`,
-      ...(unlimited ? ["No limit is your choice: Balchemy adds no hidden spend limit. One trade at a time per wallet still applies."] : []),
-      "Every build is checked against these caps locally. Lowering a cap below today's use only refuses new trades.",
+      ...(unlimited ? ["No limit is your choice: Balchemy adds no hidden limit. One trade at a time per wallet still applies."] : []),
+      "Every buy is checked against your limits on this computer. Lowering a limit below today's use only refuses new buys.",
       "Limits alone never arm the agent or grant trading.",
       `Type exactly ${phrase} to save; any other answer cancels.`, ...(options.ownerText ? [options.ownerText.line("type", phrase)] : []), ""].join("\n"));
     const answer = await prompt.line("limits> ");
@@ -329,15 +342,15 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
         secret: options.proofSecret === undefined ? (label) => prompt.secret(label) : options.proofSecret,
         unlock: socketProofUnlock(pinned, options.walletTransport) });
     } catch (error: unknown) {
-      if (error instanceof PrivateArmingTransportError && error.code === "connection_unavailable") return channelFailure("Spend limits not saved", "unavailable");
+      if (error instanceof PrivateArmingTransportError && error.code === "connection_unavailable") return channelFailure("Limits not saved", "unavailable");
       return { kind: "outcome_unknown", agentId: command.agentId };
     }
     if (outcome.kind === "cancelled") return { kind: "cancelled", agentId: command.agentId, reason: "input_closed" };
-    if (outcome.kind !== "response") return socketProofFailure(outcome, command.agentId, "Spend limits not saved");
+    if (outcome.kind !== "response") return socketProofFailure(outcome, command.agentId, "Limits not saved");
     const response = outcome.response;
     if (!response.ok) {
       if (response.error === "state_unavailable") return { kind: "outcome_unknown", agentId: command.agentId };
-      return channelFailure("Spend limits not saved", response.error, PRIVATE_CHANGE_UNSAVED_TEXT);
+      return channelFailure("Limits not saved", response.error, PRIVATE_CHANGE_UNSAVED_TEXT);
     }
     if (response.data.kind !== "limits_set") return { kind: "outcome_unknown", agentId: command.agentId };
     return { kind: "updated", limits: response.data.limits, ...(response.data.entries ? { entries: response.data.entries } : {}),
@@ -346,25 +359,26 @@ export async function runPrivateSpendLimitsCommand(options: PrivateArmingCommand
 }
 function limitLines(limits: PrivateSpendLimitsView): string[] {
   // Never reads like "no limit": an unanswered agent can spend nothing.
-  if (limits.revision === 0) return ["Spend limits: not set. Arming and every build are refused until you answer both caps "
+  // UX recheck S3 (glossary 6, A-21): the glossary names and no revision number.
+  if (limits.revision === 0) return ["Your limits: not set. Arming and every trade are refused until you answer both Max per buy and Max per day "
     + "(an amount, a percentage of the wallet fixed when you confirm, or the word none)."];
-  return [`Per-trade cap: ${formatPrivateCap(limits.perTrade, limits.perTradeBasis)}`, `Daily cap (UTC day): ${formatPrivateCap(limits.daily, limits.dailyBasis)}`,
+  return [`Max per buy: ${formatPrivateCap(limits.perTrade, limits.perTradeBasis)}`, `Max per day (UTC day): ${formatPrivateCap(limits.daily, limits.dailyBasis)}`,
     // Stage K: only when set (an agent without them reads as before).
-    ...(limits.openTotal ? [`Most in open trades: ${kernelText(limits.openTotal)}`] : []),
+    ...(limits.openTotal ? [`Max in open trades: ${kernelText(limits.openTotal)}`] : []),
     ...(limits.dailyLoss ? [`Daily loss stop (UTC day, ${PRIVATE_KERNEL_DAY_LOSS_WORDS}): ${kernelText(limits.dailyLoss)}`] : []),
-    `Limits revision: ${limits.revision}`, `Today (${limits.utcDay}): ${lamportsToSol(limits.spentLamports)} spent, ${lamportsToSol(limits.reservedLamports)} reserved, `
+    `Today (${limits.utcDay}): ${lamportsToSol(limits.spentLamports)} spent, ${lamportsToSol(limits.reservedLamports)} reserved, `
     + `${formatPrivateSpendRemaining(limits.remaining)} remaining`];
 }
 export function formatPrivateSpendLimitsResult(result: PrivateSpendLimitsResult): string {
-  if (result.kind === "dry_run") return "Spend limits preview; no connection, prompt or change made.\n";
+  if (result.kind === "dry_run") return "Limits preview; no connection, prompt or change made.\n";
   if (result.kind === "cancelled" && result.reason === "quote_changed") {
-    return "Spend limits not saved: a percentage now fixes a different SOL amount than the one you confirmed (the wallet balance changed). Nothing was sent.\n";
+    return "Your limits were not saved: a percentage now fixes a different SOL amount than the one you confirmed (the wallet balance changed). Nothing was sent.\n";
   }
-  if (result.kind === "cancelled") return result.reason === "unchanged" ? "Spend limits unchanged. Nothing was sent.\n"
-    : `Spend limits change cancelled (${result.reason.replace(/_/g, " ")}). Nothing was sent.\n`;
-  if (result.kind === "outcome_unknown") return [`Spend limits update outcome unknown for ${result.agentId}. Nothing was retried.`,
+  if (result.kind === "cancelled") return result.reason === "unchanged" ? "Your limits are unchanged. Nothing was sent.\n"
+    : `Limits change cancelled (${result.reason.replace(/_/g, " ")}). Nothing was sent.\n`;
+  if (result.kind === "outcome_unknown") return [`The outcome of the limits change for ${result.agentId} is unknown. Nothing was retried.`,
     `Read the current limits: balchemy runner wallet ${result.agentId} limits`, PRIVATE_CHANGE_UNSAVED_TEXT, ""].join("\n");
-  return [`Spend limits for ${result.limits.agentId}${result.kind === "updated" ? " saved." : ""}`, ...limitLines(result.limits),
+  return [`Your limits for ${result.limits.agentId}${result.kind === "updated" ? " saved." : ""}`, ...limitLines(result.limits),
     // Review K-2b-R2: with the seal held, new buys stay refused until the owner seals again, so "are on again" would contradict the held
     // text below (the runtime's entries are on, the buy builds refuse authority_unsealed): the held text alone is the owner's outcome.
     ...(result.kind === "updated" && !(result.kernelSealHeld && result.entries?.state === "resumed")
@@ -466,14 +480,12 @@ export const PRIVATE_ARMING_REFUSAL_TEXT: Readonly<Record<PrivateArmingChannelEr
   wallet_unbound: "The trading wallet is not bound in Hub. Bind it with balchemy runner wallet <agent> bind.",
   wallet_binding_inactive: "The trading wallet's Hub binding is not active for this wallet and pairing. Check runner wallet <agent> status.",
   rpc_missing: privateArmRpcMissingText(PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED),
-  rpc_public: "Balchemy's Solana connection is unavailable and the configured RPC is a public endpoint, which is shadow-only. Check balchemy runner rpc <agent> status; your own RPC is optional (advanced: balchemy runner rpc <agent> set).",
+  rpc_public: "Balchemy's Solana connection is unavailable for this agent right now, so nothing was armed. Check balchemy runner rpc <agent> status, then arm again.",
   rules_missing: "No confirmed Solana rules exist. Write and confirm them with balchemy runner rules <agent> solana edit.",
   rules_not_executable: "The confirmed Solana rules are not executable (held for review, unsupported or with emergency rules). Review them with balchemy runner rules <agent> solana show.",
   rules_shadow_mode: "The confirmed rules set shadow mode. Remove shadow mode from the rules and confirm them before arming.",
   stop_loss_missing: "The confirmed rules have no stop-loss. A stop-loss is mandatory for live trading; add one and confirm the rules.",
-  owner_approval_required: "Your confirmed rules still require your approval before trades. In-app trade approval is not available yet, so an armed agent "
-    + "could not trade. To let it buy automatically within your per-trade and daily caps, turn approval off explicitly with "
-    + "balchemy runner rules <agent> solana approval off (it shows the change and asks you to type APPROVAL OFF <agent>), then run runner arm again.",
+  owner_approval_required: privateArmOwnerApprovalText(PRIVATE_ADHOC_APPROVAL_HEADS),
   exits_unavailable: "Arming is not available in this version: it has no automatic stop-loss exits. Arm checks this first, so your "
     + "other setup was not checked; nothing trades.",
   limits_missing: "Your spend limits are not set yet. Answer both with balchemy runner wallet <agent> limits --per-trade <SOL|N%|none> --daily <SOL|N%|none> "
@@ -494,11 +506,11 @@ export const PRIVATE_ARMING_REFUSAL_TEXT: Readonly<Record<PrivateArmingChannelEr
   sizing_slippage_above_bound: "The buy size's slippage is above 5000 bps, so no buy could execute. Lower it with balchemy runner sizing <agent> --amount-sol <SOL> --slippage-bps <bps>.",
   submission_unresolved: "A previous trade is still unresolved (see balchemy runner trades <agent>). A trade in flight, or one Balchemy disputes "
     + "(last: engine:...), settles on its own; arm again once it shows settled. A trade this runner disputes (last: runner:..., also one shown as "
-    + "Can no longer land) never settles on its own: close it out with balchemy runner trades <agent> close <attempt> (it proves on your RPC that "
-    + "the trade can no longer land first). Arming is refused only while a buy from before could still be sent; otherwise it offers to arm for "
+    + "Can no longer land) never settles on its own: close it out with balchemy runner trades <agent> close <attempt> (it first proves on Balchemy's Solana connection, "
+    + "checked against public Solana nodes, that the trade can no longer land). Arming is refused only while a buy from before could still be sent; otherwise it offers to arm for "
     + "exits only.",
   submission_unrelayed: "A trade signed before a restart or an outage was never sent: Balchemy holds no signed copy of it. The bot ends it by "
-    + "itself once your own Solana RPC proves it can no longer land and did not land (a buy's spend is released; a sell's coins stay in the "
+    + "itself once Balchemy's Solana connection, checked against public Solana nodes, proves it can no longer land and did not land (a buy's spend is released; a sell's coins stay in the "
     + "position and its exit is planned again); that check runs while the bot is not armed. See balchemy runner trades <agent> for what the "
     + "check is waiting for, then arm again.",
   copy_unacknowledged: "A transaction with this wallet's key was signed outside Balchemy. Review balchemy runner trades <agent>, then runner wallet <agent> acknowledge-copy.",
@@ -511,7 +523,8 @@ export const PRIVATE_ARMING_REFUSAL_TEXT: Readonly<Record<PrivateArmingChannelEr
   busy: "Another arming check is in progress for this agent.", cancelled: "The arming check was cancelled.",
   proposal_missing: "That spend cap proposal is unknown or expired.", basis_stale: "A percentage basis is too old; review the caps again.",
   balance_unavailable: "The trading wallet balance could not be read.", cap_out_of_bounds: "A cap is out of bounds.",
-  state_unavailable: "Local state could not be confirmed. Nothing was armed.", closing: "The daemon is closing.",
+  state_unavailable: "Local state could not be confirmed. Nothing was armed. If balchemy runner rpc <agent> status says an RPC file saved by an "
+    + "older version cannot be read, remove it first: balchemy runner rpc <agent> remove.", closing: "The daemon is closing.",
   // Owner resume of new entries (cockpit /resume of an armed agent whose new buys are paused).
   not_armed: "The agent is not armed, so there are no paused new buys to turn back on. Nothing was changed.",
   entries_not_paused: "New buys of this agent are not paused. Nothing was changed.",
@@ -533,12 +546,12 @@ export const PRIVATE_ARMING_REFUSAL_TEXT: Readonly<Record<PrivateArmingChannelEr
   // A2 security F7: the seal card first (it also re-seals a lost Hub wallet seal, without which raise cannot open a request), then raise.
   guardrails_unsealed: "Your signed guardrails are missing, damaged or not sealed on this computer, so new buys stay paused. Run the seal card first "
     + "(balchemy runner owner-pin <agent>; it also seals your Hub wallet again if that seal was lost). If the guardrails still do not verify, "
-    + "sign them again (/limit in the cockpit, or balchemy runner guardrails <agent> raise: the runner opens the request and you sign it in Hub). "
+    + "sign them again (/limits in the cockpit, or balchemy runner guardrails <agent> raise: the runner opens the request and you sign it in Hub). "
     + "Stop-loss and take-profit exits keep running.",
   guardrails_check_unavailable: "Balchemy could not be asked for your signed guardrails right now, so new buys wait until it answers. "
     + "Stop-loss and take-profit exits keep running.",
   guardrails_active: "This agent runs under your signed guardrails: the old spend limits and their approval are not used any more. "
-    + "Change a limit through the guardrails instead (/limit in the cockpit, or balchemy runner guardrails <agent> tighten | raise).",
+    + "Change a limit through the guardrails instead (/limits in the cockpit, or balchemy runner guardrails <agent> tighten | raise).",
   // A2 T6: in guardrails mode a plan with no stop-loss of its own takes the guardrail's, so these replace stop_loss_missing there (A2 security
   // F1: no longer at arming itself, which arms for exits only; an entries resume and the approval request keep them). F7: the seal card first.
   guardrails_missing: "Your plan has no stop-loss of its own and no signed guardrails are sealed on this computer to give it one, so new buys "
@@ -785,7 +798,7 @@ async function runPrivateStart(options: PrivateArmingCommandOptions, start: NonN
 /** Phase 1 review lines of an exits-only arm (shown before the typed ARM <agent>). */
 function exitsOnlyReviewLines(agentId: string): string[] {
   return [`  EXITS ONLY: a trade from before is still unresolved (see balchemy runner trades ${agentId}). Stop-loss and take-profit are armed for your`,
-    "  open positions; while that trade still holds the wallet, they run once the runner's own proof on your RPC frees it (retried with back-off;",
+    "  open positions; while that trade still holds the wallet, they run once the runner's own proof on the Solana connection frees it (retried with back-off;",
     "  runner trades shows why it waits). A position whose sell is disputed stays held for your review.",
     "  New entries stay paused until no unresolved trade remains, then turn on by themselves (same checks as after a settings change).",
     `  A trade this runner disputes ends only with balchemy runner trades ${agentId} close <attempt>.`];

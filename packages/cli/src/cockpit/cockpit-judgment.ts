@@ -82,10 +82,10 @@ export function setupJudgmentShares(): string {
  * buy is the per-buy amount, or one of the code-offered sizes of it only where the owner's own words set one; above the most per buy it is
  * skipped, never lowered. */
 export function setupJudgmentSizing(each: string): string {
-  return `${each}; ${setupJudgmentShares()} it only where your strategy says so; a buy above your most per buy is skipped`;
+  return `${each}; ${setupJudgmentShares()} it only where your strategy says so; a buy above your Max per buy is skipped`;
 }
 /** The AI JUDGES block's line when no statement is judged (owner correction of 28 Nov 2026: it never says the AI picks the size). */
-export const SETUP_JUDGMENT_ONLY_WHETHER = `Only whether to buy. ${setupJudgmentSizing("Each buy is your per-buy amount")}.`;
+export const SETUP_JUDGMENT_ONLY_WHETHER = `Only whether to buy. ${setupJudgmentSizing("Each buy is your buy size")}.`;
 /** Plan 2.2 T6: for each recognised multiple in the owner's words, the buy it asks for when that is above the most per buy (it is skipped,
  * never lowered; owner answer of section 10). `perBuy` and `max` in lamports; `max` undefined: not known yet (a percentage), no note. */
 export function judgmentSizeNotes(view: Pick<SetupJudgmentView, "statements">, perBuy: bigint, max: bigint | undefined): string[] {
@@ -95,7 +95,7 @@ export function judgmentSizeNotes(view: Pick<SetupJudgmentView, "statements">, p
     const size = behaviorRuleJudgmentBuySize(sanitizePrivateDecisionReason(statement));
     if (!size || size.bps <= 10000) return [];
     const amount = perBuy * BigInt(size.bps) / 10_000n;
-    return amount > max ? [`"${statement}" buys ${privateJudgmentLamportsSol(amount.toString())} SOL; above your most per buy `
+    return amount > max ? [`"${statement}" buys ${privateJudgmentLamportsSol(amount.toString())} SOL; above your Max per buy `
       + `${privateJudgmentLamportsSol(max.toString())} SOL, so those buys are skipped.`] : [];
   });
 }
@@ -140,7 +140,7 @@ export function judgmentStartBlocks(input: { text: string | undefined; view: Set
     ...(input.executing ? ["REAL BUYS", `    ${SETUP_JUDGMENT_REAL_BUYS}`] : ["WATCH ONLY", `    ${SETUP_JUDGMENT_WATCH_ONLY}`])];
 }
 /** Plan 12.2 (D-20261128-06): the title of the START card's block of the limits only the owner sets. */
-export const SETUP_JUDGMENT_UNBREAKABLE_TITLE = "UNBREAKABLE LIMITS (only you set these; the AI cannot change them)";
+export const SETUP_JUDGMENT_UNBREAKABLE_TITLE = "YOUR LIMITS (only you set these; your AI model cannot change them)";
 /** The label of the sentences the program appended to the owner's words from the owner's answers. */
 export const SETUP_JUDGMENT_ADDED_LABEL = "Added by the program from your answers:";
 /** A saved strategy shown as it was saved: it may end in sentences the program added from the owner's answers (the stop, max positions, filters). */
@@ -154,7 +154,7 @@ export function judgmentHoldNotes(rules: BehaviorRules, compiled: DeterministicC
   const amount = compiled.amountInstruction;
   if (amount?.state === "unsupported") {
     notes.push(`Skipped: no buy at all, because the buy amount in this strategy is unclear or not supported. Say the amount in SOL, or leave the amount `
-      + `out and each buy is your per-buy amount. ${SETUP_JUDGMENT_MONEY_HINT}`);
+      + `out and each buy is your buy size. ${SETUP_JUDGMENT_MONEY_HINT}`);
   } else if (amount?.state === "exact" && amount.unit !== "SOL") {
     notes.push(`Skipped: no buy at all, because this strategy buys in ${amount.unit}; only SOL amounts can buy.`);
   }
@@ -480,7 +480,7 @@ export const SETUP_READING_NOTES = Object.freeze(["size_always", "size_condition
 export type SetupReadingNote = (typeof SETUP_READING_NOTES)[number];
 export const SETUP_READING_NOTE_TEXT: Readonly<Record<SetupReadingNote, string>> = Object.freeze({
   size_always: "the program applies this size to every buy",
-  size_condition: "the AI decides when the condition holds; the program applies only this size",
+  size_condition: "your AI model judges when the condition holds, inside the hard limits the program enforces; the program applies only this size",
   limit: "the program enforces the limit you typed in the limits step",
   filter: "enforced in code: it is the filter you said yes to, listed under CODE ENFORCES",
   stop_loss: "the program enforces the worst-case stop you typed in the limits step",
@@ -563,7 +563,7 @@ export function setupJudgmentSellLine(quote: string, sellBps: (typeof BEHAVIOR_R
 }
 /** O2 (plan 3.1): how many open AI positions the review keep can check; 0 says every new AI buy waits. */
 export function setupJudgmentCapacityLine(capacity: number): string {
-  return capacity <= 0 ? "Your AI budget is too small to check any open AI position, so no AI buy happens; raise the AI daily cost."
+  return capacity <= 0 ? "Your AI budget is too small to check any open AI position, so no AI buy happens; raise the AI budget."
     : `Your AI budget can check about ${capacity} open AI position${capacity === 1 ? "" : "s"}; while that many are open, a new AI buy waits.`;
 }
 /** What acts between two checks: the stop-loss (its percentage when known) and any take-profit number the owner wrote. */
@@ -603,7 +603,7 @@ export function setupReadingLines(item: SetupReading, money?: { perBuy: bigint; 
   if (reading.kind === "size" && money) {
     const amount = money.perBuy * BigInt(reading.value.bps) / 10_000n;
     line = `${line.replace(/\.$/, "")} = ${privateJudgmentLamportsSol(amount.toString())} SOL.`;
-    if (money.max !== undefined && amount > money.max) notes.push(`above your most per buy ${privateJudgmentLamportsSol(money.max.toString())} SOL, so those buys are skipped (never lowered)`);
+    if (money.max !== undefined && amount > money.max) notes.push(`above your Max per buy ${privateJudgmentLamportsSol(money.max.toString())} SOL, so those buys are skipped (never lowered)`);
   }
   const note = readingNote(reading, sells.has(item.statementIndex), stage,
     sellsOn === undefined ? undefined : sellsOn.blocked.has(item.statementIndex) ? "blocked" : "on");
@@ -613,7 +613,7 @@ export function setupReadingLines(item: SetupReading, money?: { perBuy: bigint; 
 /** The early readings list of the setup card (right after the strategy; the amounts follow on the START card). */
 export const SETUP_READINGS_TITLE = "How the program reads your strategy (the AI read it; the program checked your words and numbers; you confirm with START):";
 /** The absence lines before the amounts are known (the early list): the START card fills in the per-buy amount and the stop. */
-export const SETUP_READINGS_NO_SIZE = "No sizing rule found: every buy is your per-buy amount.";
+export const SETUP_READINGS_NO_SIZE = "No sizing rule found: every buy is your buy size.";
 export const SETUP_READINGS_NO_SELL = "No AI sell rule found: only your stop-loss and take-profit numbers sell.";
 /** Design 2.6: the START card's readings block: each reading beside the owner's words, then the absence lines (always printed when nothing
  * of that kind was read) and the line that says these are the owner's check. `perBuySol` the per-buy amount; `stopPct` the worst-case stop. */
@@ -640,6 +640,13 @@ export function setupTripwireQuestionLines(question: PrivateTripwireQuestion, st
 }
 /** The owner's choice on a tripwire question: the AI's reading stays (the owner confirms it), or the owner rewrites (a word reader's value
  * never becomes a reading, D-20261129-24). */
-export const SETUP_TRIPWIRE_CHOICE = "1 = the AI's reading is right, 2 = rewrite the sentence";
+/** 0.13.0 U2 (spec 1.3, 2.8): numbered with effects, no default; the meaning and the order of the answers (1, 2) are unchanged. */
+export const SETUP_TRIPWIRE_CHOICE = "Is the reading right? [1-2]";
+export const SETUP_TRIPWIRE_CHOICES = Object.freeze([
+  { label: "The reading is right", effect: "The agent uses it for this sentence." },
+  { label: "Rewrite the sentence", effect: "Back to your strategy with your text in the input." }]);
 /** The owner's choice on a needs-data reading (D-20261129-03): remove it (rewrite) or keep it and wait. */
-export const SETUP_READINGS_NEEDS_DATA_CHOICE = "1 = remove it (rewrite), 2 = keep it and wait";
+export const SETUP_READINGS_NEEDS_DATA_CHOICE = "Remove it or keep it? [1-2]";
+export const SETUP_READINGS_NEEDS_DATA_CHOICES = Object.freeze([
+  { label: "Remove it", effect: "Back to your strategy with your text in the input." },
+  { label: "Keep it and wait", effect: "The sentence stays. It decides nothing until the program can see that data." }]);

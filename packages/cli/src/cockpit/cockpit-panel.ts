@@ -11,6 +11,8 @@
 import type { PrivatePositionView } from "../runner/private-position-protocol.js";
 import { privateLamportsToSol } from "../runner/private-spend-cap.js";
 import { formatPrivateModelUsd } from "../runner/private-model-prices.js";
+import type { PrivateBrainModelState } from "../runner/private-brain-protocol.js";
+import { PRIVATE_BRAIN_PROVIDER_LABELS } from "../runner/private-brain-providers.js";
 import { formatPrivateDcaStatus } from "../runner/private-dca.js";
 import { formatPrivateAdhocStatus } from "../runner/private-adhoc-worker.js";
 import type { RunnerExecutionStatus } from "../runner/protocol.js";
@@ -86,6 +88,9 @@ export function factFreshness(state: CockpitFactState<unknown>, clock: (ms: numb
 export interface CockpitPanelFacts {
   /** Cockpit UX S4: the first setup is open (no rules confirmed): an agent that is not armed reads SETUP instead of NOT ARMED. */
   setupOpen?: boolean;
+  /** Conformance review 7 (D-20261204-03, option B): the confirmed strategy asks before each trade (the next card is the one that turns that
+   * off, cockpit-cards.ts nextStepCard). Armed, such an agent holds every signal and trades only the one-off buys the owner approves. */
+  approvalHead?: boolean;
   walletAddress?: string;
   /** Already formatted with its unit, such as "0.5 SOL". */
   balanceSol?: string;
@@ -94,8 +99,13 @@ export interface CockpitPanelFacts {
   positions?: readonly PrivatePositionView[];
   budget?: { spentMicroUsd: number; limitMicroUsd: number };
   counters?: CockpitCounters;
+  /** U4 (spec 7.2): per source, the last 10 minutes. */
+  sources?: readonly CockpitSourceCount[];
   keepAwake?: string;
+  /** Conformance review 13 (spec 7.1, 7.2): "<model> · <Provider>" of a ready AI model (cockpitModelFacts), never a revision. */
   model?: string;
+  /** Conformance review 13: the AI model's lock state as read (chat.model.state); absent: not read, so no row claims it. */
+  modelLock?: "locked" | "unlocked";
   /** Why buys or DCA adds wait (cockpitExecutionNotes), one short line each. */
   notes?: readonly string[];
   /** The trading wallet is locked (its unlock card is the next card). */
@@ -108,6 +118,12 @@ export interface CockpitPanelFacts {
   offline?: { lastAnswer?: string };
   /** The setup checklist (setup-steps.ts, the owner's step list), only while the first setup is not over; absent: the Money block shows. */
   setup?: readonly { title: string; state: "done" | "todo" | "unknown" }[];
+  /** U5 (spec 7.1): the paused setup card's draft answers that are numbers or lists (cockpit-setup-draft.ts setupTypedRows; never a secret). */
+  typed?: readonly { label: string; value: string }[];
+  /** U5 (spec 7.1): Balchemy's Solana connection is ready (true) or not (false); absent: not read or the read failed, so the row is left out. */
+  connection?: boolean;
+  /** Conformance review 17 (spec 7.1): why the connection is not ready (privateBalchemyConnectionReason), shown under its row. */
+  connectionReason?: string;
   /** A2 T7 (KOKPIT-SPEC section 5 item 4): the effective guardrails and the usage block, only in guardrails mode. `usage` null: not readable
    * (never drawn as 0). */
   guardrails?: { limits: RunnerGuardrailsLimits; usage: PrivateGuardrailsUsageFacts | null };
@@ -146,7 +162,7 @@ export interface CockpitModeView {
 export function cockpitModeKey(view: Pick<CockpitModeView, "word" | "consequence">): string { return `${view.word} · ${view.consequence}`; }
 /** Owner decision of 26 Nov 2026 (cockpit UX S4 A): an agent that cannot trade because it is not armed reads NOT ARMED (shadow and live but
  * not armed alike: for the owner the result is the same), and SETUP while its first setup is open. `setupOpen`: setup-steps.ts firstSetupOpen. */
-export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletLocked" | "offline" | "setupOpen">): CockpitModeView {
+export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletLocked" | "offline" | "setupOpen" | "approvalHead">): CockpitModeView {
   if (facts.offline) return { word: "OFFLINE", consequence: "runner not answering", role: "failure", trading: false,
     record: { mark: "failed", text: "The runner is not answering. Stop-loss and take-profit may not be running." } };
   switch (facts.mode) {
@@ -158,8 +174,12 @@ export function cockpitModeView(facts: Pick<CockpitPanelFacts, "mode" | "walletL
   if (facts.walletLocked) return { word: "LOCKED", consequence: "wallet locked", role: "caution", trading: false,
     record: { mark: "held", text: "Trading wallet locked: nothing can be signed until you unlock it." } };
   switch (facts.mode) {
-    case "armed": return { word: "ARMED", consequence: "live", role: "control", trading: true,
-      record: { mark: "done", text: "Armed: the agent buys and sells by itself inside your rules and limits." } };
+    // Conformance review 7: an armed head that asks before each trade buys nothing by itself (its signals are held).
+    case "armed": return facts.approvalHead
+      ? { word: "ARMED", consequence: "approved buys only", role: "control", trading: true,
+        record: { mark: "done", text: "Armed: your strategy asks before each trade, so new tokens from your sources are held; it buys only the one-off buys you approve in the chat, and sells by itself inside your limits." } }
+      : { word: "ARMED", consequence: "live", role: "control", trading: true,
+        record: { mark: "done", text: "Armed: the agent buys and sells by itself inside your strategy and limits." } };
     case "armed, new buys paused": return { word: "PAUSED", consequence: "exits still run", role: "caution", trading: true,
       record: { mark: "held", text: "New buys paused. Stop-loss and take-profit keep running." } };
     // Exits run only while armed (private-execution-gate.ts exit_build), so an unarmed pause trades nothing at all.
@@ -176,18 +196,21 @@ export function cockpitModeRecord(previousKey: string | undefined, previousTradi
   { mark: CockpitRecordMark; text: string } | undefined {
   if (!next.record || previousKey === undefined || previousKey === cockpitModeKey(next)) return undefined;
   if (previousTrading && !next.trading && (next.word === "SETUP" || next.word === "NOT ARMED" || next.word === "PAUSED")) {
-    return { mark: "held", text: "Disarmed: nothing trades. Stop-loss and take-profit are off." };
+    return { mark: "held", text: "Not armed: nothing trades. Stop-loss and take-profit are off." };
   }
   return next.record;
 }
 
+/** 0.13.0 U4 (spec 7.2): one source's counts over the last 10 minutes, from the feed's watch counter (so the pane and the watch line agree);
+ * `readable` false: the feed has not read the runner lately (shown as such, never as 0). */
+export interface CockpitSourceCount { name: string; checked: number; bought: number; readable: boolean }
 /** One panel row. `role` colours the leading word or mark only (the mode word, a notice's `!`); headings are flush left. */
 export interface CockpitPanelRow { text: string; role?: CockpitRole; lead?: string; heading?: boolean }
 const VALUE = 13;
 function value(label: string, text: string): string { return `  ${label.padEnd(VALUE)} ${text}`; }
-function heading(title: string, freshness: CockpitFreshness | undefined, width: number): CockpitPanelRow {
-  if (!freshness || freshness.kind === "unreadable") return { text: title, heading: true };
-  const note = `as of ${freshness.asOf}`;
+function heading(title: string, freshness: CockpitFreshness | undefined, width: number, right?: string): CockpitPanelRow {
+  if (right === undefined && (!freshness || freshness.kind === "unreadable")) return { text: title, heading: true };
+  const note = right ?? (freshness?.kind === "stale" ? `as of ${freshness.asOf}` : "");
   const pad = Math.max(2, width - displayWidth(title) - displayWidth(note));
   return { text: `${title}${" ".repeat(pad)}${note}`, heading: true };
 }
@@ -205,8 +228,22 @@ function positionRow(view: PrivatePositionView, width: number): string {
   return sliceToWidth(`  ${token}  ${cost}  ${state}`, width);
 }
 
+/** U5 (spec 7.1): the short value of a finished setup step, from facts the pane reads anyway; undefined when it has none. */
+function setupStepValue(title: string, facts: CockpitPanelFacts): string | undefined {
+  if (title === "AI model" && facts.model) return safeText(facts.model).split(" · ")[0];
+  if (title === "AI budget" && facts.budget) return `${formatPrivateModelUsd(facts.budget.limitMicroUsd)} a day`;
+  if (title === "Trading wallet" && facts.walletAddress) return shortAddress(facts.walletAddress);
+  if (title === "Hub link" || title === "Link to your Hub account") return "linked";
+  return undefined;
+}
 function balanceText(facts: CockpitPanelFacts): string {
   return facts.freshness?.balance?.kind === "unreadable" ? "not readable" : facts.balanceSol !== undefined ? safeText(facts.balanceSol) : "not readable yet";
+}
+/** Conformance review 13: the pane's model facts from the chat's model state: "<model> · <Provider>" while it is ready, and the lock state
+ * (no revision number and no internal source words, UX spec 0.2). Undefined state: nothing is claimed. */
+export function cockpitModelFacts(model: PrivateBrainModelState | undefined): Pick<CockpitPanelFacts, "model" | "modelLock"> {
+  if (!model) return {};
+  return model.state === "locked" ? { modelLock: "locked" } : { model: `${model.model} · ${PRIVATE_BRAIN_PROVIDER_LABELS[model.provider]}`, modelLock: "unlocked" };
 }
 /** The panel rows for a text width (33 at 36 columns, 43 at 46). The mode block is first, so a short terminal cuts from the bottom. */
 export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitPanelRow[] {
@@ -226,19 +263,25 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
     rows.push(...wrapped(`  ${runner}${wallet}`, width));
     if (facts.keepAwake) rows.push(...wrapped(`  ${safeText(facts.keepAwake)}`, width, 2));
   }
-  // 2. The setup checklist while setup is unfinished (it replaces Positions).
-  const setup = facts.setup;
-  if (setup?.length) {
-    const done = setup.filter((step) => step.state === "done").length;
-    const current = setup.findIndex((step) => step.state !== "done");
-    rows.push({ text: "" }, { text: `Setup · ${done} of ${setup.length} done`, heading: true });
-    setup.forEach((step, index) => rows.push(...wrapped(`  ${index === current ? "›" : step.state === "done" ? "✓" : step.state === "unknown" ? "?" : "·"} ${step.title}`, width, 2)));
-  }
-  // 3. Notices, only when present.
+  // 2. Notices, only when present. Conformance review 18 (spec 7.1): above the setup checklist, so a short pane (cut from the bottom) keeps
+  // them.
   const notes = (facts.notes ?? []).map(safeText).filter(Boolean);
   if (notes.length) {
     rows.push({ text: "" }, { text: "Notices", heading: true });
     for (const note of notes) rows.push(...wrapped(`! ${note}`, width, 2, { role: "caution", lead: "!" }));
+  }
+  // 3. The setup checklist while setup is unfinished (it replaces Positions). U5 (spec 7.1): "step x of n" and one short value per finished
+  // step, only from facts the pane already reads (a value it cannot read is left out, never guessed).
+  const setup = facts.setup;
+  if (setup?.length) {
+    const current = setup.findIndex((step) => step.state !== "done");
+    rows.push({ text: "" }, { text: `Setup · step ${current < 0 ? setup.length : current + 1} of ${setup.length}`, heading: true });
+    setup.forEach((step, index) => {
+      const mark = index === current ? "›" : step.state === "done" ? "✓" : step.state === "unknown" ? "?" : "·";
+      const known = step.state === "done" ? setupStepValue(step.title, facts) : undefined;
+      if (known && displayWidth(step.title) <= 16) rows.push({ text: sliceToWidth(`  ${mark} ${step.title.padEnd(16)} ${known}`, width) });
+      else rows.push(...wrapped(`  ${mark} ${step.title}`, width, 2));
+    });
   }
   // T12: the Money block once setup is over (it takes the checklist's place): the wallet, the result so far and the open result. An unread
   // value says so; it is never drawn as 0.
@@ -252,7 +295,8 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
   }
   // 4. Guardrails with usage (guardrails mode only, not during setup). A line at its limit gets `!` and "new buys wait".
   if (!setup?.length && facts.guardrails) {
-    rows.push({ text: "" }, { text: "Safety limits", heading: true });
+    // U5 (spec 7.2): the glossary heading; "used today" only when the usage can be read (otherwise the column is left out).
+    rows.push({ text: "" }, facts.guardrails.usage ? heading("Limits", undefined, width, "used today") : { text: "Limits", heading: true });
     // Column-aligned values (never re-wrapped, which would collapse the alignment); a full line gets its own "new buys wait" row.
     for (const line of cockpitLimitsUsageLines(facts.guardrails.limits, facts.guardrails.usage)) {
       if (line.full) rows.push({ text: sliceToWidth(`! ${line.text}`, width), role: "caution", lead: "!" }, { text: "    new buys wait" });
@@ -272,6 +316,26 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
       if (open.length > limit) rows.push({ text: `  +${open.length - limit} more: /positions` });
     }
   }
+  // U4 (spec 7.2): the sources' last 10 minutes, from the same counter as their watch lines (not during setup).
+  if (!setup?.length && facts.sources?.length) {
+    rows.push({ text: "" }, { text: "Sources · last 10 min", heading: true });
+    for (const source of facts.sources) {
+      rows.push({ text: sliceToWidth(value(safeText(source.name), source.readable ? `${source.checked} checked · ${source.bought} bought` : "not readable right now"), width) });
+    }
+  }
+  // U5 (spec 7.1): the draft answers of the paused card (they disappear once confirmed), then what is running.
+  if (setup?.length && facts.typed?.length) {
+    rows.push({ text: "" }, { text: "Typed, not saved yet", heading: true });
+    for (const item of facts.typed) rows.push({ text: sliceToWidth(value(safeText(item.label), safeText(item.value)), width) });
+  }
+  if (setup?.length && !facts.offline) {
+    rows.push({ text: "" }, { text: "Running", heading: true });
+    rows.push({ text: sliceToWidth(value("Runner", facts.mode === undefined ? "reading" : "on"), width) });
+    if (facts.modelLock) rows.push({ text: sliceToWidth(value("AI model", facts.modelLock), width) });
+    if (facts.walletLocked || facts.walletUnlocked) rows.push({ text: sliceToWidth(value("Wallet", facts.walletLocked ? "locked" : "unlocked"), width) });
+    if (facts.connection !== undefined) rows.push({ text: sliceToWidth(value("Connection", facts.connection ? "Balchemy · ok" : "not ready"), width) });
+    if (facts.connection === false && facts.connectionReason) rows.push(...wrapped(`    ${safeText(facts.connectionReason)}`, width));
+  }
   // 5. Wallet, during setup (funding needs the balance); afterwards it is part of the Money block.
   if (setup?.length) {
     rows.push({ text: "" }, heading("Wallet", fresh.balance, width));
@@ -284,12 +348,13 @@ export function cockpitPanelRows(facts: CockpitPanelFacts, width = 33): CockpitP
   else if (!facts.counters) rows.push({ text: "  not readable yet" });
   else rows.push({ text: sliceToWidth(value("Checked", String(facts.counters.signals)), width) },
     { text: sliceToWidth(value("Trades", String(facts.counters.trades)), width) });
-  // 7. The AI model.
-  rows.push({ text: "" }, heading("AI model", fresh.budget, width));
+  // 7. The AI budget (U5, spec 7.2 heading), with the model under it.
+  rows.push({ text: "" }, heading("AI budget", fresh.budget, width));
   rows.push({ text: fresh.budget?.kind === "unreadable" ? "  not readable" : facts.budget
     ? sliceToWidth(`  ${formatPrivateModelUsd(facts.budget.spentMicroUsd)} of ${formatPrivateModelUsd(facts.budget.limitMicroUsd)} today`, width)
     : "  not readable yet" });
   if (facts.model) rows.push(...wrapped(`  ${safeText(facts.model)}`, width, 2));
+  else if (facts.modelLock === "locked") rows.push({ text: "  AI model locked" });
   return rows;
 }
 /** The panel cut to `height` rows: the mode block always shows; a cut panel says that a taller window shows the rest. */

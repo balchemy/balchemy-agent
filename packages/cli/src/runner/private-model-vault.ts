@@ -12,6 +12,7 @@ import { exactKeys, isId, isRecord } from "./protocol.js";
 import type { PrivateBrainModelConfig } from "./private-brain-models.js";
 import { isPrivateModelPassphrase } from "./private-brain-protocol.js";
 import { isPrivateBrainModelId, isPrivateBrainProvider, type PrivateBrainProvider } from "./private-brain-providers.js";
+import { privateModelListed } from "./private-model-prices.js";
 import { addRunnerAgent } from "./agent-roster.js";
 
 export const PRIVATE_MODEL_VAULT_FILE = "private-model-vault.json";
@@ -167,8 +168,11 @@ export class PrivateModelVault {
     try {
       if (!previous) fail("vault_missing");
       const opened = await this.open(agentId, expectedRevision, previous, passphrase, signal, guard);
-      const selected = config({ provider: opened.selected.provider, model, apiKey: opened.selected.apiKey });
       key = opened.key;
+      // 0.13.0 M4 (D-20261205-01 (4)): a same-key model change for OpenAI or Anthropic accepts only an id of the price table (an Anthropic dated
+      // snapshot counts as its alias), as the cockpit already does; refused before anything is sealed. OpenRouter ids stay free-form.
+      if (opened.selected.provider !== "openrouter" && !privateModelListed(opened.selected.provider, model)) fail("invalid_request");
+      const selected = config({ provider: opened.selected.provider, model, apiKey: opened.selected.apiKey });
       if (!opened.normalized) { key.fill(0); key = await derive(passphrase.normalize("NFC"), previous.salt); this.checkOperation(agentId, expectedRevision, signal); guard(); }
       this.seal(agentId, expectedRevision, selected, previous.salt, key, signal, guard);
       return selected;

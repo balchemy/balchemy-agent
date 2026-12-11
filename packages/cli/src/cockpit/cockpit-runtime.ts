@@ -42,7 +42,7 @@ import { createCockpitTerminal, type CockpitTerminal } from "../tui/cockpit/cock
 import { startLocalRunnerChat } from "../tui/LocalRunnerChat.js";
 import { formatRunnerShutdownWarning, inspectLocalRunner, readRunnerShutdownExposure, readRunnerVersion, registerLocalAgent,
   runnerShutdownExposed, shutdownLocalRunner, startLocalRunner, type RunnerStatus } from "../runner/lifecycle.js";
-import { probeCockpitRepair, runCockpitRepair } from "./cockpit-repair.js";
+import { closeCockpitRunner, listCockpitSetAside, probeCockpitRepair, runCockpitBringBack, runCockpitRepair, runCockpitSetAside } from "./cockpit-repair.js";
 import { cockpitKeepAwakeLine, readRunnerKeepAwake } from "../runner/private-keep-awake.js";
 import { runPrivatePositionCommand } from "../runner/private-position-ui.js";
 import { PACKAGE_VERSION } from "../package-version.js";
@@ -54,18 +54,19 @@ import { formatPrivateArmResult, formatPrivateSpendLimitsResult, lamportsToSol, 
 import { parsePrivateArmingRequest, privateArmingBinding, PrivateArmingTransportError, requestPrivateArming,
   type PrivateSpendLimitsView } from "../runner/private-arming-protocol.js";
 import { samePrivateCap } from "../runner/private-spend-cap.js";
-import { readPrivateBrainTarget, requestPrivateBrain, type PrivateBrainTarget } from "../runner/private-brain-client.js";
+import { privateModelFailureLine } from "../runner/private-brain-ui.js";
+import { approvePrivateChatPlanRow, readPrivateAdhocOutcomes, readPrivateBrainTarget, readPrivateEngineStatus, requestPrivateBrain,
+  type PrivateBrainTarget } from "../runner/private-brain-client.js";
 import { parsePrivateBrainRequest, type PrivateBrainInterpret, type PrivateBrainResponse } from "../runner/private-brain-protocol.js";
 import { operationConfirmationText, privateRuleApproval, runPrivateRuleCommand, type RuleCommandResult, type RulePrompt } from "../runner/private-rule-commands.js";
 import { formatPrivateSizingResult, parsePrivateSizingArguments, runPrivateSizingCommand, type PrivateSizingReviewFacts } from "../runner/private-sizing-ui.js";
 import type { PrivateLimitsReviewFacts } from "../runner/private-arming-ui.js";
-import { formatPrivateSolanaRpcResult, privateRpcCardIntro, runPrivateSolanaRpcCommand } from "../runner/private-solana-rpc-ui.js";
-import { PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED } from "../runner/private-balchemy-gateway.js";
+import { privateBalchemyConnectionReason, runPrivateSolanaRpcCommand } from "../runner/private-solana-rpc-ui.js";
 import { formatPrivateTradingWalletResult, runPrivateTradingWalletCommand, tradingBindingRefusalText, type PrivateTradingWalletCommandResult,
   type WalletPrompt } from "../runner/private-trading-keystore-ui.js";
 import { confirmPrivateChatPlan, privateBrainBinding, readPrivateChatPlan, readPrivateSavedModel, readPrivateModelStatus, runPrivateModelOperation,
   type PrivateBrainTransport, type PrivateModelOperation } from "../runner/private-brain-ui.js";
-import { PRIVATE_CHAT_PLANS_ENABLED } from "../runner/private-chat-plans.js";
+import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_PLANS_ENABLED, type PrivateChatPlanRecord } from "../runner/private-chat-plans.js";
 import { PRIVATE_KERNEL_LIMITS_ENABLED, PRIVATE_KERNEL_LIMITS_OFF_TEXT, PRIVATE_KERNEL_SEAL_HELD_TEXT, privateKernelLimitsRemoveText } from "../runner/private-kernel-limits.js";
 import { fetchProviderModels, fetchPublicOpenRouterModels, ModelCatalogError } from "../runner/private-model-catalog.js";
 import { formatPrivateModelBudgetResult, privateModelBudgetConfirmation, runPrivateModelBudgetCommand, savePrivateModelPrice,
@@ -81,7 +82,8 @@ import { privateReviewSetupCapacity } from "../runner/private-position-review.js
 import { setupJudgmentView, setupReadingsBind, setupReadingsFilterProposals, setupReadingsKey, setupSavedReadings, SETUP_JUDGMENT_UNBREAKABLE_TITLE } from "./cockpit-judgment.js";
 import { privateSetupRpcDone } from "../runner/private-setup-context.js";
 import { isPrivateRuleJudgmentContext, type RuleCommitReceipt, type RuleProposal } from "../runner/private-rule-store.js";
-import { COCKPIT_ARM_JUDGMENT_WATCH_ONLY, cockpitArmReview, cockpitArmRow } from "./cockpit-arm.js";
+import { COCKPIT_ARM_JUDGMENT_WATCH_ONLY, COCKPIT_STARTED_TEXT, cockpitApprovalOffCardText, cockpitArmReview, cockpitArmRow } from "./cockpit-arm.js";
+import { PRIVATE_ADHOC_APPROVAL_HEADS } from "../runner/private-adhoc-arming.js";
 import { runDirectiveCoach, runSetupCard, setupJudgmentRuleLines, setupProofCache, setupProofReason, type SetupApplyResult, type SetupBatch, type SetupCardDeps,
   type SetupProofCache, type SetupSavedState } from "./cockpit-setup.js";
 import { privateSetupRequest, requestPrivateSetup, type PrivateCeilingRefusal, type PrivateSetupCeilingView, type PrivateSetupLinkView,
@@ -90,9 +92,15 @@ import { readSetupChecklist, SETUP_CHAT_STEP, SETUP_DEFAULTS, type SetupStateRea
 import { createSetupStateReaders } from "../runner/setup-state-readers.js";
 import { cardMeta, nextSetupStepLine, nextStepCard, readFirstSetupOpen, readFirstSetupState, readSetupProgress, setupProgressDone, type CockpitCard, type SetupProgress } from "./cockpit-cards.js";
 import { createCockpitFeed } from "./cockpit-feed.js";
+import { cockpitBuyTrading } from "./cockpit-plan-approval.js";
 import { runPrivateSignalCommand } from "../runner/private-signal-ui.js";
 import { runPrivateSubmissionCommand } from "../runner/private-submission-ui.js";
-import type { CockpitDeps, CockpitModelResult } from "./cockpit-flow.js";
+import type { CockpitDeps, CockpitIo, CockpitModelResult } from "./cockpit-flow.js";
+import { emptySetupDraft, SETUP_FAILURE_CHOICES, SETUP_FAILURE_KEPT, SETUP_PAUSED_ROW, setupDraftAfter, setupDraftChange, setupDraftRetry, setupDraftRun, setupPausedView,
+  type SetupDraft, type SetupDraftRun } from "./cockpit-setup-draft.js";
+import { setupDraftMode } from "./cockpit-chat.js";
+import { choose } from "./cockpit-choose.js";
+import { CLEAR_SCREEN } from "../runner/private-trading-keystore-ui.js";
 import { runSetupKernelQuestions, setupKernelArgs, SETUP_JUDGMENT_LIMIT_QUESTIONS, SETUP_LIMIT_QUESTIONS } from "./cockpit-setup.js";
 export { cockpitLimitDefault } from "./cockpit-setup.js";
 import { formatPrivateGuardrailsResult, formatPrivateGuardrailsStatus, privateGuardrailsStatusPlan, readPrivateGuardrailsPlan, readPrivateGuardrailsReviewContext,
@@ -108,10 +116,6 @@ const FLAGS: Flags = Object.freeze({ json: false, ci: false, yes: false, force: 
 const silent = (): void => {};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const OPENING = "I finished the first setup steps here. Please guide me through the rest, one step at a time.";
-/** Cockpit UX T15: the code-built voice request when the setup card opens by itself (never typed by the owner, never drawn as a You row).
- * The card does not wait for the reply; a late or failed reply shows nothing in the card. */
-export const STEP_VOICE_STRATEGY = "The setup card is open on my screen now at the Strategy step: I type what to buy and when to sell, then my sources, "
-  + "limits and buy size, and confirm everything once. In one sentence, in my language, tell me what this step is for. Do not suggest any numbers.";
 /** K2 waits: the automatic link (each pass 2 s, up to 2 minutes, then the flow asks to retry) and the ceiling page (3 s, 30 minutes). */
 const LINK_POLL_MS = 2_000;
 const LINK_WAIT_MS = 2 * 60_000;
@@ -165,9 +169,9 @@ export function cockpitLinkText(view: PrivateSetupLinkView): string | undefined 
 const CEILING_REFUSAL_TEXT: Record<PrivateCeilingRefusal, string> = {
   stale: "The trading wallet link changed since this request (re-pair this agent, then approve the ceiling again).",
   unverifiable: "This runner cannot check a wallet approval for this pairing (only a Solana pairing can approve a ceiling). Nothing trades until you arm; arming explains what is needed.",
-  unsupported: "This Balchemy site does not offer the spend ceiling step yet. Arming asks for your wallet approval instead.",
+  unsupported: "This Balchemy site does not offer the signed ceiling step yet. Arming asks for your wallet approval instead.",
   mismatch: "Balchemy's answer did not match what this runner asked for, so nothing was opened or stored. Arming asks for your wallet approval instead.",
-  timed_out: "No spend ceiling arrived from the page in 30 minutes. You can approve it later when you arm.",
+  timed_out: "No signed ceiling arrived from the page in 30 minutes. You can approve it later when you arm.",
   too_many_open: "Balchemy refused a new request: too many requests are still open (or it is busy). Wait for older requests to expire (10 minutes), then choose Ask for a new request on the page.",
   request_failed: "Balchemy did not open the request. Choose Ask for a new request on the page to try again.",
   state_unavailable: "The local approval state could not be read. Nothing was changed; check balchemy runner status.",
@@ -179,7 +183,7 @@ export function cockpitCeilingText(view: PrivateSetupCeilingView): string {
     case "waiting": return "Go back to the browser page. It asks for two amounts: the most this agent may ever spend on one buy, and in one day (SOL). "
       + "Then sign them with your Hub wallet. Waiting for the page...\n";
     case "retrying": return `Balchemy is ${view.reason === "rate_limited" ? "busy" : "not reachable right now"}; trying again...\n`;
-    case "requesting": return `Opening the request for up to ${sol(view.perTradeLamports)} SOL per trade, ${sol(view.dailyLamports)} SOL per day...\n`;
+    case "requesting": return `Opening the request for up to ${sol(view.perTradeLamports)} SOL per buy, ${sol(view.dailyLamports)} SOL per day...\n`;
     // T9 state E: what the page shows, the check code the page must show too, and what Esc means (said by the card's own hint).
     case "challenge": return [`Go back to the browser page. It shows up to ${sol(view.perTradeLamports)} SOL per buy and ${sol(view.dailyLamports)} SOL per day; `
       + "change them there if you want, then sign with your Hub wallet.",
@@ -187,7 +191,7 @@ export function cockpitCeilingText(view: PrivateSetupCeilingView): string {
       "→ Waiting for your signature… (Esc: do this later; the agent cannot be armed without it)", ""].join("\n");
     case "expired": return "The request expired before it was signed. Choose Ask for a new request on the page; waiting...\n";
     case "approved": return view.perTradeLamports && view.dailyLamports
-      ? `Ceiling signed: up to ${sol(view.perTradeLamports)} SOL per trade, ${sol(view.dailyLamports)} SOL per day. Nothing trades until you arm.\n`
+      ? `Ceiling signed: up to ${sol(view.perTradeLamports)} SOL per buy, ${sol(view.dailyLamports)} SOL per day. Nothing trades until you arm.\n`
       : "A wallet approval is already stored for this trading wallet. Nothing trades until you arm.\n";
     case "refused": return `${CEILING_REFUSAL_TEXT[view.reason]}\n`;
   }
@@ -285,7 +289,7 @@ export function autoPairingProgressText(event: AutoPairingEvent, again = false):
     case "challenge_expired": return "That request ran out of time. Nothing was linked. Start again on the page; the same browser tab keeps working.\n";
     // T9 state C.
     // Finding 31: the code to type on the page stands alone on its own line (the `type` role); the accepted code is a confirmed result.
-    case "response_sent": return `${ownerTextLine("ok", "✓ Code accepted.")}\nGo back to the browser page and type this Terminal code under "Terminal code":\n`
+    case "response_sent": return `${ownerTextLine("ok", "Code accepted.")}\nGo back to the browser page and type this Terminal code under "Terminal code":\n`
       + `${ownerTextLine("type", event.responseCode)}\nThen approve the signature in your wallet there.\n→ Waiting for the page…\n`;
     case "waiting_for_wallet": return "→ Waiting for your wallet signature on the page…\n";
     case "retrying": return event.reason === "unclear" ? "Balchemy did not answer clearly; still waiting...\n"
@@ -295,7 +299,7 @@ export function autoPairingProgressText(event: AutoPairingEvent, again = false):
       + `${ownerTextLine("type", event.code)}\nThe code works for 10 minutes; a new one appears here if it runs out. Then press "Start pairing".\n`
       + "→ Waiting for the page… (Esc stops)\n";
     case "code_expired": return "That code ran out of time. A new code follows; nothing was linked.\n";
-    case "approved_by_code": return `${ownerTextLine("ok", "✓ The page used the code from this terminal.")}\nIt asks to link this agent to:\n`
+    case "approved_by_code": return `${ownerTextLine("ok", "The page used the code from this terminal.")}\nIt asks to link this agent to:\n`
       + `  Your Hub wallet   ${event.card.walletAddress}\n  Site              ${event.card.site}\n`
       + "If that is not your wallet or not this site, do not sign on the page and press Esc.\n"
       // Review F1: the signature already went to the page, so Esc withdraws nothing there; this device asks before it links anything.
@@ -450,12 +454,15 @@ export function pairingLinkKeys(link: () => string | undefined, open: (url: stri
  * judgment execution switch the AI-mode texts and the setup card's START ending follow; production
  * PRIVATE_JUDGMENT_EXECUTION_ENABLED. `seams.judgmentReadings` (agent language layer L4, a spec seam only): the readings switch the setup card's interpret call and
  * its readings follow, only together with the entries switch; production PRIVATE_JUDGMENT_READINGS_ENABLED. `seams.chatPlans` (agent
- * language layer L5, a spec seam only): the chat plan card reads and runs plans; production PRIVATE_CHAT_PLANS_ENABLED (false).
+ * language layer L5, a spec seam only): the chat plan card reads and runs plans; production PRIVATE_CHAT_PLANS_ENABLED. `seams.adhocBuys`
+ * (0.13.0 card stage R3-6, a spec seam only): with chat plans, the plan card asks the typed YES and passphrase of a one-off buy row and reads
+ * its outcome; production PRIVATE_ADHOC_BUYS_ENABLED.
  * `seams.kernelLimits` (D-20261202-04, a spec seam only): the most in open trades and the daily loss stop may be set; production
  * PRIVATE_KERNEL_LIMITS_ENABLED. `seams.modelExits` (Delivery 3b T11, a spec seam only): with the execution switch, the setup card
  * shows the AI SELLS blocks; production PRIVATE_MODEL_EXITS_ENABLED. Never read from a file, env or IPC. */
 export function createCockpitDeps(directory: string, frontendOrigin: string, terminal: CockpitTerminal = createCockpitTerminal(),
   seams: { judgmentEntries?: boolean; judgmentExecution?: boolean; judgmentReadings?: boolean; chatPlans?: boolean; kernelLimits?: boolean; modelExits?: boolean;
+    adhocBuys?: boolean;
     /** L4 spec seam: the brain transport of the interpret call (production requestPrivateBrain). */
     brainTransport?: PrivateBrainTransport } = {}): CockpitDeps {
   const judgmentEntries = seams.judgmentEntries ?? PRIVATE_JUDGMENT_ENTRIES_ENABLED;
@@ -463,12 +470,13 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
   const judgmentReadings = judgmentEntries && (seams.judgmentReadings ?? PRIVATE_JUDGMENT_READINGS_ENABLED);
   const brainTransport = seams.brainTransport ?? requestPrivateBrain;
   const chatPlans = seams.chatPlans ?? PRIVATE_CHAT_PLANS_ENABLED;
+  const adhocBuys = chatPlans && (seams.adhocBuys ?? PRIVATE_ADHOC_BUYS_ENABLED);
   const kernelLimits = seams.kernelLimits ?? PRIVATE_KERNEL_LIMITS_ENABLED;
   const modelExits = seams.modelExits ?? PRIVATE_MODEL_EXITS_ENABLED;
   const readers: SetupStateReaders = createSetupStateReaders(directory);
   const target = (agentId: string): PrivateBrainTarget => {
     try { return readPrivateBrainTarget(directory, agentId); }
-    catch { throw runnerNotRunningError(agentId, knownRunnerAgents(directory), "Local assistant unavailable"); }
+    catch { throw runnerNotRunningError(agentId, knownRunnerAgents(directory), "Agent unavailable"); }
   };
   // A1: one screen. Text goes into the open card (or becomes a Balchemy row); prompts are the open card's input line; a command's
   // signal cleanup runs on the card's Esc (Ink holds raw mode, so Ctrl+C never arrives as SIGINT here).
@@ -500,6 +508,14 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
   /** T8: per agent, the setup batch whose save stopped part way (memory only, never written): the setup card reopens its summary with it
    * (what is saved, what is left, a new typed CONFIRM), and while it holds an unsaved item the setup card stays the next card. */
   const pendingSetup = new Map<string, SetupBatch>();
+  /** 0.13.0 U1 (spec 1.6, 1.7): per agent, the setup card's draft (memory only, never a secret, never written): the answers typed before the
+   * confirmation, kept while the card is paused (Ctrl+E), left with Esc, or stopped by a recoverable failure; dropped once the summary is
+   * answered or the process ends. */
+  const setupDrafts = new Map<string, SetupDraft>();
+  /** 0.13.0 U3: the setup card's draft run while it is open, so the chat's setup line can name the mode the owner chose (memory only). */
+  const liveSetupRuns = new Map<string, SetupDraftRun>();
+  /** L4, U1 (spec 1.7, A-13): per agent, the setup interpret answers by exact strategy text; only an answer is kept, a failure is asked again. */
+  const interpretAnswers = new Map<string, Map<string, Promise<PrivateBrainInterpret | undefined>>>();
   const pairingLinks = pairingLinkOpener(openBrowser);
   // The conversation survives leaving the screen for a card and coming back.
   const memories = new Map<string, CockpitMemory>();
@@ -523,6 +539,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           return result.kind === "status" ? new Map(result.view.launchpads.map((item) => [item.id, item.name])) : undefined;
         },
         tradeTotal: () => total,
+        research: async () => (await readPrivateEngineStatus(directory, agentId))?.research,
       });
       feeds.set(agentId, read);
     }
@@ -574,7 +591,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
    * within the signed values with the passphrase; above them a new wallet signature and the typed SET LIMITS). */
   const guardrailsCard = async (agentId: string): Promise<string> => {
     const status = await guardrailsOf(agentId);
-    if (!status) return "The safety limits could not be read right now. Nothing was changed.";
+    if (!status) return "The signed limits could not be read right now. Nothing was changed.";
     // What the confirmed plan does under the effective guardrails (the effective buy size and stop-loss, both numbers on each row).
     await write(formatPrivateGuardrailsStatus(status, agentId, await privateGuardrailsStatusPlan(status, agentId, (id) => readPrivateGuardrailsPlan(directory, id, target))));
     if (!status.enabled) return "Nothing was changed.";
@@ -582,7 +599,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     const next = await runGuardrailsForm(io, current);
     if (!next) return notConfirmed();
     const changed = PRIVATE_GUARDRAIL_FIELDS.filter(({ field }) => !current || privateGuardrailDirection(current, next, field) !== "same");
-    if (!changed.length) return "Those are your current safety limits. Nothing was changed.";
+    if (!changed.length) return "Those are your current signed limits. Nothing was changed.";
     const action = !current || PRIVATE_GUARDRAIL_FIELDS.some(({ field }) => privateGuardrailDirection(current, next, field) === "raises") ? "raise" : "tighten";
     const args = [agentId, action, ...changed.flatMap(({ field, flag }) => [flag, privateGuardrailInput(next, field)])];
     try {
@@ -590,7 +607,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         proofSecret: sessionSecret(), openUrl: openBrowser, sleep: (ms) => pause(ms, new AbortController().signal),
         plan: (id) => readPrivateGuardrailsPlan(directory, id, target), seal: (id) => sealWith(id) });
       return formatPrivateGuardrailsResult(result, agentId).trim();
-    } catch (error: unknown) { return error instanceof TerminalError ? `${error.title}: ${error.cause}` : "The safety limits were not changed."; }
+    } catch (error: unknown) { return error instanceof TerminalError ? `${error.title}: ${error.cause}` : "The signed limits were not changed."; }
   };
   const agentState = async (agentId: string): Promise<RunnerStatus["agents"][number] | undefined> => {
     try { return (await inspectLocalRunner(directory, agentId)).agents.find((agent) => agent.agentId === agentId); } catch { return undefined; }
@@ -601,8 +618,11 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       runPrivateTradingWalletCommand({ ...command, interactive: false, write: silent, args: [agentId, "status"] }).catch(() => undefined),
       readRunnerKeepAwake(directory).catch(() => null), positionsOf(agentId), budgetOf(agentId), guardrailsOf(agentId), revisionsOf(agentId)]);
     const armed = state?.armed === true;
-    const notes = cockpitExecutionNotes(state?.executionStatus);
+    // U5 (spec 7.2): a setup hold that lasts stays under Notices while it lasts, beside the execution notes.
+    const notes = [...feed(agentId).holds(), ...cockpitExecutionNotes(state?.executionStatus)];
     const counters = feed(agentId).counters();
+    // U4 (spec 7.2): the sources' last 10 minutes, the same counter as their watch lines.
+    const sources = feed(agentId).sources();
     const address = wallet?.kind === "status" && (wallet.wallet.state === "locked" || wallet.wallet.state === "unlocked") ? wallet.wallet.address : undefined;
     // Review F2: a kept setup batch counts only while the agent is not armed (an armed agent's first setup is not open).
     const pending = pendingSetup.has(agentId) && !armed;
@@ -611,7 +631,11 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     const setupOpen = pending ? true : readOpen;
     // Balance: one read-only read, only once Balchemy's connection (or the owner's own) is ready (a public endpoint is refused).
     let balanceSol: string | undefined;
-    const connected = address ? await readers.rpc(agentId).then(privateSetupRpcDone, () => false) : false;
+    // U5: a read that failed is unknown (the pane leaves its Connection row out), never "not ready".
+    const connection = address ? await readers.rpc(agentId).then(privateSetupRpcDone, () => undefined) : undefined;
+    const connected = connection === true;
+    // Conformance review 17 (spec 7.1): why the connection is not ready, read only then (closed status text).
+    const connectionReason = connection === false ? await connectionReasonOf(agentId) : undefined;
     if (address && connected) {
       try {
         const request = parsePrivateArmingRequest({ ...privateArmingBinding(target(agentId)), action: "wallet_balance" });
@@ -621,9 +645,18 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     }
     return { checklist, armed, ...(card ? { nextCard: card } : {}), ...(address ? { walletAddress: address } : {}), ...(balanceSol !== undefined ? { balanceSol } : {}),
       keepAwake: cockpitKeepAwakeLine(keepAwake), ...(state ? { mode: cockpitMode(state) } : {}), ...(positions ? { positions } : {}),
-      ...(budget ? { budget } : {}), ...(counters ? { counters } : {}), ...(notes.length ? { notes } : {}),
+      ...(budget ? { budget } : {}), ...(counters ? { counters } : {}), ...(sources.length ? { sources } : {}), ...(notes.length ? { notes } : {}),
       ...(guardrails?.mode === "guardrails" && guardrails.effective ? { guardrails: { limits: guardrails.effective, usage: guardrails.usage } } : {}),
-      revisions, ...(setupOpen !== undefined ? { setupOpen } : {}) };
+      revisions, ...(setupOpen !== undefined ? { setupOpen } : {}), ...(connection !== undefined ? { connection } : {}),
+      ...(connectionReason ? { connectionReason } : {}) };
+  };
+  /** Conformance review 17 (spec 2.11, 7.1): the one reason line of a Balchemy connection that is not ready, from the runner's read-only RPC
+   * status (undefined when it is ready or cannot be read). */
+  const connectionReasonOf = async (agentId: string): Promise<string | undefined> => {
+    try {
+      const result = await runPrivateSolanaRpcCommand({ ...command, write: silent, interactive: false, args: [agentId, "status"] });
+      return result.kind === "status" ? privateBalchemyConnectionReason(result) : undefined;
+    } catch { return undefined; }
   };
   /** F18/F21: the saved rules head, limits and sizing revisions, read-only (a field is absent when it cannot be read now). */
   const revisionsOf = async (agentId: string): Promise<CockpitRevisions> => {
@@ -731,7 +764,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         `Setup: ${checklist.filter((item) => item === "done").length} of ${checklist.length || "?"} steps done.`,
         `Open positions: ${open ? open.filter((item) => item.state !== "closed").length : "not readable"}.`,
         ...cockpitExecutionNotes(state?.executionStatus).map((line) => `${line}.`),
-        ...(budget ? [`AI spend today: ${formatPrivateModelUsd(budget.spentMicroUsd)} of ${formatPrivateModelUsd(budget.limitMicroUsd)}.`] : [])];
+        ...(budget ? [`AI budget used today: ${formatPrivateModelUsd(budget.spentMicroUsd)} of ${formatPrivateModelUsd(budget.limitMicroUsd)}.`] : [])];
     },
     async runtime() {
       const state = await agentState(agentId);
@@ -782,8 +815,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       let scope: CardScope | undefined;
       // K5: the passphrase this run verified answers first (the owner's Enter in the settings chose this value); the card opens only to ask.
       const secret = proof(async (label) => {
-        scope ??= host.open({ kind: "CONFIRM", title: "Change the slippage", secret: true });
-        await write("Stop-loss and take-profit sells use this slippage too, so changing it needs your trading wallet passphrase (it is not stored).\n");
+        scope ??= host.open({ kind: "CONFIRM", title: "Change the price tolerance", secret: true });
+        await write("Stop-loss and take-profit sells use this price tolerance too, so changing it needs your trading wallet passphrase (it is not stored).\n");
         const prompt = host.prompt();
         try { return await prompt.secret(label); } finally { prompt.close(); }
       });
@@ -819,12 +852,12 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         const result = await runPrivateRuleCommand({ ...quiet, interactive: false, args: [agentId, "solana", "show"] });
         const revision = result.kind === "show" ? result.revision as { source?: { kind?: string; exactSource?: unknown }; rules?: BehaviorRules;
           compiled?: SetupCompiledView } | null : undefined;
-        if (!revision) return ["No confirmed strategy yet. The setup card or /directive change sets one."];
+        if (!revision) return ["No confirmed strategy yet. The setup card or /strategy change sets one."];
         const source = revision.source?.kind === "natural_language" && typeof revision.source.exactSource === "string" ? revision.source.exactSource : undefined;
         // The owner's stated max positions of the validated revision (unknown: no line about it).
         const maxPositions = privateStatedMaxPositions(revision as BehaviorRuleRevision);
         // A1: the plain warning when the confirmed directive holds every buy in this version (it names new pairs or a launchpad).
-        return [...(source ? [`Directive: ${source}`] : ["Confirmed rules (structured):"]),
+        return [...(source ? [`Strategy: ${source}`] : ["Confirmed rules (structured):"]),
           ...(revision.rules ? setupRulesSummary(revision.rules, maxPositions, revision.compiled ?? {}).map((line) => `  ${line}`) : [])];
       } catch { return ["The strategy could not be read right now."]; }
     },
@@ -838,14 +871,14 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       let scope: CardScope | undefined;
       // K5: the passphrase this run verified answers first (the owner's own selection in the sources overlay); the card opens only to ask.
       const secret = proof(async (label) => {
-        scope ??= host.open({ kind: "CONFIRM", title: "Add signal sources", secret: true });
-        await write("Adding a signal source needs your trading wallet passphrase (it is not stored).\n");
+        scope ??= host.open({ kind: "CONFIRM", title: "Add sources", secret: true });
+        await write("Adding a source needs your trading wallet passphrase (it is not stored).\n");
         const prompt = host.prompt();
         try { return await prompt.secret(label); } finally { prompt.close(); }
       });
       try {
         const result = await runPrivateLaunchpadCommand({ args: [agentId, "--launchpads", ids.length ? ids.join(",") : "none"], directory, flags: FLAGS, proofSecret: secret });
-        return result.kind === "set" ? `Signal sources saved: ${result.view.subscribedIds.length ? result.view.subscribedIds.join(", ") : "no launchpad"}.`
+        return result.kind === "set" ? `Sources saved: ${result.view.subscribedIds.length ? result.view.subscribedIds.join(", ") : "no launchpad"}.`
           : "The launchpad sources were not saved.";
       } catch (error: unknown) { return error instanceof TerminalError ? `${error.title}: ${error.cause}` : "The launchpad sources were not saved."; }
       finally { scope?.close(""); }
@@ -1020,9 +1053,11 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
    * `setup_interpret` action, one metered call per text: a card asks for the same text once) and T6's filter seam fed from the same result,
    * bound to the owner's text by code. A refusal is a result; no answer (a transport failure or an error reply) is undefined. */
   const setupReadingsDeps = (agentId: string): Pick<SetupCardDeps, "interpretSetup" | "proposeFilters"> => {
-    const asked = new Map<string, Promise<PrivateBrainInterpret | undefined>>();
+    let asked = interpretAnswers.get(agentId);
+    if (!asked) { asked = new Map(); interpretAnswers.set(agentId, asked); }
+    const answers = asked;
     const interpretSetup = (text: string): Promise<PrivateBrainInterpret | undefined> => {
-      const known = asked.get(text);
+      const known = answers.get(text);
       if (known) return known;
       const work = (async () => {
         try {
@@ -1030,8 +1065,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           const response = await brainTransport(pinned.socketPath, parsePrivateBrainRequest({ ...privateBrainBinding(pinned), action: "setup_interpret", text }));
           return response.ok && response.interpret ? response.interpret : undefined;
         } catch { return undefined; }
-      })();
-      asked.set(text, work);
+      })().then((answer) => { if (!answer) answers.delete(text); return answer; });
+      answers.set(text, work);
       return work;
     };
     return { interpretSetup, async proposeFilters(directive) {
@@ -1043,10 +1078,57 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
   /** `batch` (decision 1): the setup card's ONE hidden prompt for its batch of saves after the typed CONFIRM <agent>, asked only when the
    * runner first answers proof_required and reused for the rest of that batch; dropped when a save does not succeed (review F1), before
    * arming and when the card ends. */
-  const setupCard = (agentId: string, track?: { confirmed?: boolean; row?: string }, batch?: SetupProofCache, pending?: SetupBatch): SetupCardDeps => {
+  /** 0.13.0 U1 (spec 1.6, 1.7): the setup card with its draft. Esc on a question asks the question before it again (its earlier answer in
+   * the input); Esc at the first question and Ctrl+E pause the card (the chat takes the input; Ctrl+E resumes at the same question). A
+   * recoverable failure before the summary keeps the card open with numbered choices; it is never offered once the summary was answered
+   * (a save may have started: the card's own read-back and the kept batch handle that, unchanged). */
+  const draftedSetupCard = async (agentId: string, saved: { confirmed?: boolean; row?: string }, batch: SetupProofCache, pending: SetupBatch | undefined):
+    Promise<Awaited<ReturnType<typeof runSetupCard>> | { kind: "paused" }> => {
+    let draft = setupDrafts.get(agentId) ?? emptySetupDraft();
+    setupDrafts.delete(agentId);
+    for (;;) {
+      const run = setupDraftRun(io, draft);
+      liveSetupRuns.set(agentId, run);
+      let outcome: Awaited<ReturnType<typeof runSetupCard>>;
+      try { outcome = await runSetupCard(setupCard(agentId, saved, batch, pending, run.io)); }
+      finally { if (liveSetupRuns.get(agentId) === run) liveSetupRuns.delete(agentId); }
+      await run.flush();
+      const next = setupDraftAfter(draft, run);
+      const signal = run.signal();
+      if (next && signal) {
+        if (signal.kind === "back" && signal.index > 0) { draft = next; await io.write(CLEAR_SCREEN); continue; }
+        setupDrafts.set(agentId, next);
+        return { kind: "paused" };
+      }
+      const kept = run.entries();
+      // A summary answered with anything but its phrase saved nothing (no batch): the answers before it are kept for the next opening (the
+      // summary itself is never answered by the draft).
+      if (outcome.kind === "left" && !outcome.batch && run.confirmReached() && kept.length) {
+        setupDrafts.set(agentId, { ...setupDraftRetry(run), question: kept[kept.length - 1]!.label });
+      }
+      if (outcome.kind !== "left" || outcome.batch || run.confirmReached()) return outcome;
+      // A card left before the summary (Esc on a command's prompt, the card closed) keeps its answers for the next opening.
+      if (run.closed() || !io.question) {
+        if (kept.length) setupDrafts.set(agentId, { ...setupDraftRetry(run), question: kept[kept.length - 1]!.label });
+        return outcome;
+      }
+      // Spec 1.7: a recoverable failure before the summary. Every step it repeats only reads or asks (nothing was saved or sent).
+      // U5 (spec 1.7, 1.9): the retry block opens with the error mark (the step's own failure text is above it).
+      await io.write(`${ownerTextLine("err", "This step did not finish.")}\n${SETUP_FAILURE_KEPT}\n`);
+      const picked = await choose(io, "What now?", SETUP_FAILURE_CHOICES);
+      if (picked?.kind === "chosen" && picked.index === 0) { draft = setupDraftRetry(run); await io.write(CLEAR_SCREEN); continue; }
+      if (picked?.kind === "back" || (picked?.kind === "chosen" && picked.index === 1)) { draft = setupDraftChange(run); await io.write(CLEAR_SCREEN); continue; }
+      if (kept.length || picked?.kind === "pause" || picked?.kind === "chosen") {
+        setupDrafts.set(agentId, { ...setupDraftRetry(run), question: kept.length ? kept[kept.length - 1]!.label : "Try again" });
+      }
+      return picked?.kind === "pause" || picked?.kind === "chosen" ? { kind: "paused" } : outcome;
+    }
+  };
+  const setupCard = (agentId: string, track?: { confirmed?: boolean; row?: string }, batch?: SetupProofCache, pending?: SetupBatch,
+    cardIo: CockpitIo = io): SetupCardDeps => {
     const proofSecret: SocketProofSecret | null = batch ? batch.secret : null;
     return {
-    io, agentId, ...(pending ? { pending } : {}), ...(batch ? { forgetProof: () => batch.forget() } : {}),
+    io: cardIo, agentId, ...(pending ? { pending } : {}), ...(batch ? { forgetProof: () => batch.forget() } : {}),
     // Delivery 3a-1: the mode choice only while the judgment entries switch (or its seam) is on. Delivery 3a-2: the execution value, always
     // passed, so a seam set off is off whatever the production switch.
     ...(judgmentEntries ? { judgment: true } : {}), judgmentExecution,
@@ -1104,7 +1186,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       } catch { return unread; }
     },
     // The funding wait stops on the card's Esc (in the one screen; not SIGINT); the setup card then continues to its summary.
-    interrupt() { return host.interruptible(); },
+    interrupt(keys) { return host.interruptible(keys); },
     // Finding 29: the funding wait's balance goes to the card's title, so the QR code stays the last body block.
     progress: (text) => host.progress(text),
     sleep: (ms, signal) => pause(ms, signal),
@@ -1157,12 +1239,12 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           acceptQuote: (quote) => samePrivateCap(quote.perTrade, fixed.perTrade) && samePrivateCap(quote.daily, fixed.daily),
           createPrompt: () => answeringPrompt((label) => (label === "limits> " ? `SET LIMITS ${agentId}` : null)) });
         // Review K-2b: saved, but the seal still holds a kernel limit this save did not set (the arm step then opens the seal card).
-        if (result.kind === "updated" && result.kernelSealHeld) return { ok: true, text: `Spend limits saved. ${PRIVATE_KERNEL_SEAL_HELD_TEXT.replace(/<agent>/g, agentId)}` };
-        if (result.kind === "updated" || (result.kind === "cancelled" && result.reason === "unchanged")) return { ok: true, text: "Spend limits saved." };
+        if (result.kind === "updated" && result.kernelSealHeld) return { ok: true, text: `Limits saved. ${PRIVATE_KERNEL_SEAL_HELD_TEXT.replace(/<agent>/g, agentId)}` };
+        if (result.kind === "updated" || (result.kind === "cancelled" && result.reason === "unchanged")) return { ok: true, text: "Limits saved." };
         if (result.kind === "outcome_unknown") return unknownSave;
         return failure(result.kind === "cancelled" && result.reason === "quote_changed"
           ? "a percentage now fixes a different SOL amount than the summary showed (the wallet balance changed)."
-          : result.kind === "cancelled" ? "it was not confirmed." : "the runner did not save the spend limits.");
+          : result.kind === "cancelled" ? "it was not confirmed." : "the runner did not save the limits.");
       }),
       sizing: (amountSol, slippageBps) => saving(agentId, async () => {
         const result = await runPrivateSizingCommand({ ...quiet, args: [agentId, "--amount-sol", amountSol, "--slippage-bps", slippageBps], proofSecret,
@@ -1175,8 +1257,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       budget: (usd) => saving(agentId, async () => {
         const result = await runPrivateModelBudgetCommand({ ...quiet, args: [agentId, "--daily-usd", usd], proofSecret, guardSignals: () => () => {},
           createPrompt: () => answeringPrompt((label) => (label === "approval> " ? privateModelBudgetConfirmation(agentId) : null)) });
-        if (result.kind === "update") return { ok: true, text: "AI daily cost saved." };
-        return result.kind === "outcome_unknown" ? unknownSave : failure(result.kind === "cancelled" ? "it was not confirmed." : "the runner did not save the AI daily cost.");
+        if (result.kind === "update") return { ok: true, text: "AI budget saved." };
+        return result.kind === "outcome_unknown" ? unknownSave : failure(result.kind === "cancelled" ? "it was not confirmed." : "the runner did not save the AI budget.");
       }),
       sources: (launchpadIds) => saving(agentId, async () => {
         const result = await runPrivateLaunchpadCommand({ args: [agentId, "--launchpads", launchpadIds.length ? launchpadIds.join(",") : "none"], directory, flags: FLAGS,
@@ -1185,14 +1267,17 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       }),
     },
     async armed() { return (await agentState(agentId))?.armed; },
-    /** Delivery 2 A.2: the connection the START card shows, in privateStartRpcKey's words: the owner's own endpoint's host (it wins, as in
-     * the daemon's routing), else `balchemy` while a Balchemy grant is held (state ready), else undefined ("not ready yet"). Read-only. */
+    /** Conformance review 17 (UX spec 2.11): why Balchemy's connection is not ready, for the funding wait (read-only). */
+    connectionReason: () => connectionReasonOf(agentId),
+    /** Delivery 2 A.2: the connection the START card shows, in privateStartRpcKey's words: `balchemy` while a Balchemy grant is held
+     * (state ready), else undefined ("not ready yet"). Read-only. D-20261129-20: a stored endpoint is named only from an older (version 1)
+     * runner's reply, which still uses it; a version 2 reply (`gateway`) never reads it, so neither does this. */
     async rpcHost() {
       try {
         const result = await runPrivateSolanaRpcCommand({ ...quiet, interactive: false, args: [agentId, "status"] });
         if (result.kind !== "status") return undefined;
         const endpoint = result.status.endpoint;
-        if (endpoint?.class === "owner_configured") return endpoint.host;
+        if (!result.gateway && endpoint?.class === "owner_configured") return endpoint.host;
         return result.gateway?.state === "ready" || result.provided?.state === "ready" ? "balchemy" : undefined;
       } catch { return undefined; }
     },
@@ -1213,7 +1298,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         start: { shown, ...(cached !== undefined ? { passphrase: cached } : {}), forget: () => batch?.forget() } });
       if (result.kind !== "start_held") {
         const row = armRow(result);
-        if (track) track.row = row;
+        // Conformance review 19 (UX spec 2.12): an agent armed to buy gets the code-built "What you will see now" block in the conversation.
+        if (track) track.row = result.kind === "armed" && !result.exitsOnly ? `${row}\n${COCKPIT_STARTED_TEXT}` : row;
         await write(row);
       }
       return result;
@@ -1257,7 +1343,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     if (result.kind === "cancelled") return notConfirmed();
     if (result.kind === "approval_unchanged") return result.setting === "off" ? "Trade approval is already off for the confirmed rules. Nothing was proposed."
       : "Trade approval already applies to the confirmed rules. Nothing was proposed.";
-    if (result.kind === "outcome_unknown") return "The confirmation outcome is unknown. It was not resent; check /directive before another change.";
+    if (result.kind === "outcome_unknown") return "The confirmation outcome is unknown. It was not resent; check /strategy before another change.";
     return typeof result.reason === "string" ? result.reason : "The rules were not confirmed. Nothing was changed.";
   };
   /** A display-only card stays open until the owner closes it (Enter or Esc). */
@@ -1308,12 +1394,6 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
   const cardBody = async (agentId: string, card: CockpitCard): Promise<string | undefined> => {
     switch (card.kind) {
       case "wallet_unlock": return walletRow(await runPrivateTradingWalletCommand({ ...command, args: [agentId, "unlock"] }));
-      case "rpc_set": {
-        // A4a: version 2 names Balchemy's RPC and its independent check, never a host (PLAN-A4A §4.5).
-        await write(privateRpcCardIntro(PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED));
-        const result = await runPrivateSolanaRpcCommand({ ...command, args: [agentId, "set"], ...ownerProof });
-        return result.kind === "cancelled" ? notConfirmed() : formatPrivateSolanaRpcResult(result, agentId).trim();
-      }
       case "guardrails": return guardrailsCard(agentId);
       case "limits_set": {
         // A2 T7 (M10): in guardrails mode the legacy limits are not used (their frame refuses guardrails_active): the guardrails card instead.
@@ -1336,7 +1416,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           if (!each) return false;
           try { const parsed = parsePrivateCapArgument(value); return parsed.kind === "lamports" && BigInt(parsed.lamports) < each.lamports; } catch { return false; }
         };
-        const belowEachText = each ? `Most per buy cannot be below each buy (${each.sol} SOL).` : "";
+        const belowEachText = each ? `Max per buy cannot be below your buy size (${each.sol} SOL).` : "";
         const help = judgmentHead ? "Use a SOL amount up to 10 with at most 9 decimals (0.1) or a percentage from 1% to 100% (5%). AI mode needs both limits, so none is not offered."
           : "Use a SOL amount up to 10 with at most 9 decimals (0.1), a percentage from 1% to 100% (5%), or none.";
         // K2: defaults at or below the signed spend ceiling, so arming needs no second browser visit.
@@ -1348,12 +1428,12 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           if (belowEach(card.perTrade)) return `${belowEachText} Nothing was changed.`;
           const over = signed?.perTradeLamports && signed.dailyLamports
             ? aboveCeiling({ perTradeLamports: signed.perTradeLamports, dailyLamports: signed.dailyLamports }, card.perTrade, card.daily) : [];
-          if (over.length) await write(`Above your signed spend ceiling (${over.join(", ")}): arming then needs a new wallet signature in the browser. `
+          if (over.length) await write(`Above your signed ceiling (${over.join(", ")}): arming then needs a new wallet signature in the browser. `
             + "Until you arm again, the agent keeps trading only within the ceiling you signed.\n");
           return limitsRow(await runPrivateSpendLimitsCommand({ ...command, args: [agentId, "limits", "--per-trade", card.perTrade, "--daily", card.daily], ...ownerProof }));
         }
         if (signed?.perTradeLamports && signed.dailyLamports) {
-          await write(`Your signed spend ceiling: up to ${sol(signed.perTradeLamports)} SOL per trade, ${sol(signed.dailyLamports)} SOL per day. `
+          await write(`Your signed ceiling: up to ${sol(signed.perTradeLamports)} SOL per buy, ${sol(signed.dailyLamports)} SOL per day. `
             + `Limits at or below it need no new browser signature. A higher limit${judgmentHead ? "" : " (or none)"} needs a new wallet signature in the browser when you arm.\n`);
         }
         // The per-trade and per-day questions stay (owner decision for A1); S3: no pre-filled value.
@@ -1380,20 +1460,20 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         let current: PrivateSpendLimitsView | undefined;
         try { const result = await runPrivateSpendLimitsCommand({ ...quiet, interactive: false, args: [agentId, "limits"] }); current = result.kind === "status" ? result.limits : undefined; }
         catch { current = undefined; }
-        if (!current) return "The spend limits could not be read right now. Nothing was changed.";
-        if (current.revision === 0) return "Set the most per buy and per day first (the setup card, or /limit <per-buy> <daily>). Nothing was changed.";
+        if (!current) return "The limits could not be read right now. Nothing was changed.";
+        if (current.revision === 0) return "Set Max per buy and Max per day first (the setup card, or /limits <per-buy> <per-day>). Nothing was changed.";
         const budget = await budgetOf(agentId);
         await write([`${SETUP_JUDGMENT_UNBREAKABLE_TITLE}:`, `  ${cockpitUnbreakableSummary(current)}`,
-          `  AI daily cost: ${budget ? formatPrivateModelUsd(budget.limitMicroUsd) : "not readable right now"} per day (change it with /budget)`,
-          "  The worst-case loss per coin and the most coins held at once are part of your strategy (/directive).",
-          `  The most per buy and per day: /limit.${kernelLimits ? " Below: the most in open trades and the daily loss stop." : ""}`, ""].join("\n"));
+          `  AI budget: ${budget ? formatPrivateModelUsd(budget.limitMicroUsd) : "not readable right now"} per day (change it with /budget)`,
+          "  Your stop-loss and Max coins at once are part of your strategy (/strategy).",
+          `  Max per buy and Max per day: /limits.${kernelLimits ? " Below: the Max in open trades and the daily loss stop." : ""}`, ""].join("\n"));
         // Handoff block 8h: a limit still stored with the switch off (a rollback) is removed with the CLI flags the text names.
         if (!kernelLimits) return [PRIVATE_KERNEL_LIMITS_OFF_TEXT, privateKernelLimitsRemoveText(agentId, current)].filter((line) => line !== null).join(" ");
         const kernel = await runSetupKernelQuestions(io, { ...(current.openTotal ? { openTotal: current.openTotal } : {}),
           ...(current.dailyLoss ? { dailyLoss: current.dailyLoss } : {}), ...(current.perTrade.kind === "lamports" ? { perTradeLamports: current.perTrade.lamports } : {}) });
         if (kernel === undefined) return notConfirmed();
         const args = setupKernelArgs(kernel);
-        if (!args.length) return "Your unbreakable limits are unchanged. Nothing was changed.";
+        if (!args.length) return "Your limits are unchanged. Nothing was changed.";
         return limitsRow(await runPrivateSpendLimitsCommand({ ...command, args: [agentId, "limits", ...args], ...ownerProof }));
       }
       case "rules_edit": {
@@ -1457,7 +1537,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         // K5: the batch's one prompt offers the passphrase this run verified first (only after the typed CONFIRM <agent>).
         const batch = setupProofCache(sessionSecret());
         const pending = pendingSetup.get(agentId);
-        let outcome: Awaited<ReturnType<typeof runSetupCard>>;
+        let outcome: Awaited<ReturnType<typeof runSetupCard>> | { kind: "paused" };
         try {
           // A2 T7 (plan section 2.8): switched on, a new agent signs its five guardrails first (if the flow's signature did not finish), and
           // its setup card then has no spend-limit or stop-loss question. Otherwise today's setup card, unchanged.
@@ -1465,16 +1545,18 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           if (mode === "setup") {
             const limits = await runGuardrailsForm(io);
             if (!limits) return notConfirmed();
-            if (!await signGuardrails(agentId, limits, undefined, true)) return "The safety limits are not signed yet. Nothing else was changed; open the setup card again after signing.";
+            if (!await signGuardrails(agentId, limits, undefined, true)) return "The limits are not signed yet. Nothing else was changed; open the setup card again after signing.";
             mode = await guardrailsMode(agentId);
           }
           const status = mode === "signed" ? await guardrailsOf(agentId) : undefined;
           if (mode === "signed" && !status?.effective) {
-            return "Your signed safety limits cannot be read on this computer, so setup cannot continue. Sign them again: /limit. Nothing was changed.";
+            return "Your signed limits cannot be read on this computer, so setup cannot continue. Sign them again: /limits. Nothing was changed.";
           }
           outcome = status?.effective ? await runGuardrailsSetupCard(setupCard(agentId, saved, batch, pending), { limits: status.effective, approvedAt: status.signed?.approvedAt ?? null })
-            : await runSetupCard(setupCard(agentId, saved, batch, pending));
+            : await draftedSetupCard(agentId, saved, batch, pending);
         } finally { batch.forget(); }
+        // U1: a paused card keeps its draft and the batch it was given; Ctrl+E opens it again at the same question.
+        if (outcome.kind === "paused") return SETUP_PAUSED_ROW;
         // T8: a batch with something left is kept (memory only) so the next setup card reopens the same summary; otherwise it is dropped.
         if ((outcome.kind === "left" || outcome.kind === "partial") && outcome.batch) pendingSetup.set(agentId, outcome.batch); else pendingSetup.delete(agentId);
         // Delivery 3a-1: no re-bind offer after an AI-mode save (a judgment head is never re-bound). Delivery 3a-2: under the execution seam
@@ -1489,7 +1571,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
             : saved.row ?? "Setup saved.";
       }
       case "approval_off": {
-        await write("Your rules still ask for your approval before each trade. In-app trade approval is not available yet, so arming refuses while it applies.\n");
+        // Conformance review 5 and 7 (D-20261204-03, option B): what approval means now, in the words of the feed notice.
+        await write(cockpitApprovalOffCardText(PRIVATE_ADHOC_APPROVAL_HEADS));
         const baseline = await exitBaseline(agentId);
         const result = await runPrivateRuleCommand({ ...command, args: [agentId, "solana", "approval", "off"], review: setupProposalReview, ...ownerProof });
         const row = ruleRow(result);
@@ -1500,8 +1583,10 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         // S3, review F-03: while the first setup is open a number from the chat is never shown or used as the Enter answer; the owner's
         // own value (Settings) still is. After setup a chat proposal is the value under review, as before.
         const proposed = card.amountSol && (card.owner || !await readFirstSetupOpen(agentId, readers)) ? card.amountSol : undefined;
-        if (proposed) await write(card.owner ? `Your new value: ${proposed} SOL per buy, ${card.slippageBps ?? 100} bps (a higher slippage). Press Enter to keep each, then type the confirmation.\n`
-          : `Suggested by your agent in the chat: ${proposed} SOL per buy, ${card.slippageBps ?? 100} bps. Check it before you confirm.\n`);
+        // Conformance review 15 (glossary 10): Price tolerance in percent on screen; the value typed below stays in hundredths of a percent.
+        const tolerance = `${(card.slippageBps ?? 100) / 100}%`;
+        if (proposed) await write(card.owner ? `Your new value: ${proposed} SOL per buy, price tolerance ${tolerance} (higher). Press Enter to keep each, then type the confirmation.\n`
+          : `Suggested by your agent in the chat: ${proposed} SOL per buy, price tolerance ${tolerance}. Check it before you confirm.\n`);
         // S3: the value under review (a chat proposal after setup, or the owner's own) is the Enter answer; without one nothing is pre-filled.
         const amount = proposed ? await answerWithDefault("SOL per buy", proposed, (value) => sizing(value, "100"),
           "Use a SOL amount with at most 9 decimals, such as 0.05.")
@@ -1510,16 +1595,16 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         // A1 (owner decision): slippage defaults to 1% and is asked only when a value was proposed (Settings keeps the change).
         let bps: string | null = SETUP_DEFAULTS.slippageBps;
         if (card.owner || (proposed && card.slippageBps !== undefined)) {
-          bps = await answerWithDefault("Slippage in bps (100 = 1%)", String(card.slippageBps ?? SETUP_DEFAULTS.slippageBps), (value) => sizing(amount, value),
-            "Use a whole number of bps within the allowed range, such as 100.");
-        } else await write("Slippage: 1% (change it later in Settings).\n");
+          bps = await answerWithDefault("Price tolerance (100 = 1%)", String(card.slippageBps ?? SETUP_DEFAULTS.slippageBps), (value) => sizing(amount, value),
+            "Use a whole number within the allowed range, such as 100 for 1%.");
+        } else await write("Price tolerance: 1% (change it later in Settings).\n");
         if (bps === null) return notConfirmed();
         const result = await runPrivateSizingCommand({ ...command, args: [agentId, "--amount-sol", amount, "--slippage-bps", bps], ...(card.owner || !proposed ? ownerProof : {}) });
         return result.kind === "cancelled" ? notConfirmed() : formatPrivateSizingResult(result, agentId).trim();
       }
       case "arm": return armRowOf(agentId, await runPrivateArmCommand({ ...command, args: [agentId], sealAuthority: armSeal(agentId), armReview: cockpitArmReview, proofSession: session }));
       case "budget": {
-        await write("Raising the daily AI budget lets the agent spend more of your AI provider credit per UTC day. It grants no trading permission.\n");
+        await write("Raising the AI budget lets the agent spend more of your AI provider credit per UTC day. It grants no trading permission.\n");
         const result = await runPrivateModelBudgetCommand({ ...command, args: [agentId, "--daily-usd", card.usd], ...ownerProof });
         return result.kind === "cancelled" ? notConfirmed() : formatPrivateModelBudgetResult(result, agentId).trim();
       }
@@ -1573,6 +1658,20 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
         try { return await confirmPrivateChatPlan(target(agentId), planId, planDigest, brainTransport); }
         catch { return { kind: "failed" as const, text: "The local runner could not be reached. Nothing was done." }; }
       },
+      // R3-6: the one-off buy row's yes and its outcome, only while one-off buys are on (absent: the card asks no yes and sends nothing).
+      // The passphrase is the owner's fresh hidden answer on the card, sent once in the plan_approve frame and never kept.
+      ...(adhocBuys ? { approval: {
+        approve: (agentId: string, record: PrivateChatPlanRecord, rowIndex: number, typed: string, walletPassphrase: string) =>
+          approvePrivateChatPlanRow(directory, agentId, { record, rowIndex, typed, walletPassphrase }),
+        outcomes: (agentId: string, planId: string) => readPrivateAdhocOutcomes(directory, agentId, planId),
+        // Conformance review 8: the confirmed strategy's mode and the agent's state, read before the YES (read-only).
+        readiness: async (agentId: string) => {
+          const [head, state] = await Promise.all([ruleHeadMode(agentId), agentState(agentId)]);
+          return { headAi: head?.judgment, trading: cockpitBuyTrading(state) };
+        },
+        // Security review finding 4: Esc while the yes is sent or its outcome is read stops only the card's wait.
+        interrupt: () => host.interruptible(),
+      } } : {}),
     } } : {}),
     async start(agentId) {
       try {
@@ -1597,6 +1696,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
     // screen, so the cockpit screen is unmounted for it and comes back afterwards.
     async runModel(agentId, mode) { await terminal.suspend(async () => { try { await startLocalRunnerChat(target(agentId), mode); } finally { restoreStdin(); } }); },
     models: {
+      lastFailure: async (agentId) => privateModelFailureLine((await readPrivateEngineStatus(directory, agentId))?.model),
       async check(provider, apiKey) {
         try { return { kind: "ok", models: await fetchProviderModels(provider, apiKey) }; }
         catch (error: unknown) { return error instanceof ModelCatalogError && error.code === "unauthorized" ? { kind: "rejected" } : { kind: "unavailable" }; }
@@ -1753,8 +1853,8 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       if (initial.state === "approved") { if (fresh) await io.write(cockpitCeilingText(initial)); return; }
       if (!fresh && initial.state !== "challenge" && initial.state !== "requesting" && initial.state !== "waiting" && initial.state !== "expired") return;
       // A WAITING card while the page is open; its result row says what was signed or skipped.
-      const card = host.open({ kind: "WAITING", title: "Spend ceiling" });
-      await io.write("\nStep: your spend ceiling. On the same Hub page, enter the most one trade and one day may spend (SOL), then sign it with your "
+      const card = host.open({ kind: "WAITING", title: "Signed ceiling" });
+      await io.write("\nStep: your signed ceiling. On the same Hub page, enter the most one trade and one day may spend (SOL), then sign it with your "
         + "wallet. It is a maximum: limits you set later at or below it need no second signature. Esc skips this step (arming asks for it then).\n");
       const stop = host.interruptible();
       try {
@@ -1768,7 +1868,7 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
           if (view.state === "refused" && view.reason !== "too_many_open" && view.reason !== "request_failed") return;
           await pause(CEILING_POLL_MS, stop.signal);
         }
-        await io.write(stop.signal.aborted ? "Spend ceiling skipped. Nothing was signed; arming asks for your wallet approval.\n"
+        await io.write(stop.signal.aborted ? "Signed ceiling skipped. Nothing was signed; arming asks for your wallet approval.\n"
           : `${CEILING_REFUSAL_TEXT.timed_out}\n`);
       } finally { stop.release(); card.close(); }
     },
@@ -1780,20 +1880,30 @@ export function createCockpitDeps(directory: string, frontendOrigin: string, ter
       const unfinished = checklist.slice(SETUP_CHAT_STEP).some((state) => state !== "done") && !await readFirstSetupOpen(agentId, readers);
       // Cockpit UX T4: while the first setup is open the code runs the one guided path: the setup card opens by itself (once per agent in
       // this run; after Esc it waits as the chip), the model gets no "guide me" opening (it would propose numbers and open cards ahead of
-      // the setup card), only the one-sentence voice of the step (T15), which never gates the card.
+      // the setup card). 0.13.0 U3 (spec 2.8): the screen asks the agent once to explain each of steps 6 to 10 as it opens (never gating the card).
       const first = opened.has(agentId) ? undefined
         : await nextStepCard(agentId, readers, false, pendingSetup.has(agentId) && (await agentState(agentId))?.armed !== true);
       const autoCard = first?.kind === "setup" ? first : undefined;
-      const opening = opened.has(agentId) ? undefined : autoCard ? STEP_VOICE_STRATEGY : unfinished ? OPENING : undefined;
+      const opening = opened.has(agentId) || autoCard ? undefined : unfinished ? OPENING : undefined;
       opened.add(agentId);
       return terminal.chat({ target: target(agentId), initial, readSide: () => side(agentId), readFeed: feed(agentId), memory: memory(agentId),
-        commands: commands(agentId), ...(opening ? { opening } : {}), ...(autoCard ? { autoCard } : {}) });
+        commands: commands(agentId), ...(opening ? { opening } : {}), ...(autoCard ? { autoCard } : {}),
+        setupPaused: () => setupPausedView(setupDrafts.get(agentId)),
+        setupMode: () => setupDraftMode(liveSetupRuns.get(agentId)?.entries() ?? setupDrafts.get(agentId)?.entries ?? []) });
     },
     runCard,
     // T13 R1: a read-only probe first (review F-02), then the existing recovery, unchanged (it keeps every data file and refuses while a
     // runner still answers or holds the folder).
     repairProbe: () => probeCockpitRepair(directory),
     recover: () => runCockpitRepair(directory),
+    // Owner report of 4 Dec 2026: the way out of a forgotten passphrase. The flow asks every confirmation first (the typed SET ASIDE, and
+    // the typed SHUTDOWN when anything is exposed); the folder is moved by one rename under the runner's own locks and never deleted.
+    wayOut: {
+      close: () => closeCockpitRunner(() => shutdownLocalRunner(directory)),
+      setAside: () => runCockpitSetAside(directory),
+      setAsideFolders: () => listCockpitSetAside(directory),
+      bringBack: (name) => runCockpitBringBack(directory, name),
+    },
     close: (message) => terminal.close(message),
     // Phase 1: the shutdown warning and the one-step resume (read-only reads; the arm command keeps its own review and confirmation).
     async shutdownWarning() {

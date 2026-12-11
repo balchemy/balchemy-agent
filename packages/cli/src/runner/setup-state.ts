@@ -3,7 +3,7 @@
  * Nothing here changes anything. "Done" for every step is not "ready to arm": the arming precheck stays the final word
  * (stop-loss, executable rules, the owner's wallet approval, open trades). */
 import type { PrivateSetupRpc } from "./private-setup-context.js";
-import { setupFlowRows, type SetupFlowFacts, type SetupFlowMode, type SetupFlowRow } from "./setup-steps.js";
+import { SETUP_DISPLAY_STEPS, setupFlowRows, type SetupFlowFacts, type SetupFlowMode, type SetupFlowRow, type SetupFlowState } from "./setup-steps.js";
 
 export type SetupWalletState = "absent" | "held" | "locked" | "unlocked" | "unavailable";
 export type SetupBindingState = "bound" | "unbound" | "revoked" | "held" | "unavailable";
@@ -33,7 +33,7 @@ export interface SetupStateReaders {
  * Hub page never waits for it), then what the agent does. The Solana connection is Balchemy's and is no setup step (an own RPC is an
  * advanced setting only). Rules come before the buy size (sizing records the rule revision it was set against). */
 const SETUP_READ_STEPS = [
-  { id: "runner", title: "Start the runner" }, { id: "model", title: "Connect an AI model" }, { id: "budget", title: "Daily AI budget" },
+  { id: "runner", title: "Start the runner" }, { id: "model", title: "Connect an AI model" }, { id: "budget", title: "AI budget" },
   { id: "wallet", title: "Trading wallet" }, { id: "link", title: "Link it to your Hub account" }, { id: "rules", title: "Trading rules" },
   { id: "limits", title: "Spend limits" }, { id: "sizing", title: "Buy size" },
 ] as const;
@@ -102,4 +102,22 @@ export function setupFlowFacts(checklist: readonly SetupStepState[], extra: { fu
 /** T2: the owner's step list with states, from the eight read facts (see setupFlowFacts). */
 export function setupFlowChecklist(mode: SetupFlowMode, checklist: readonly SetupStepState[], extra: Parameters<typeof setupFlowFacts>[1] = {}): SetupFlowRow[] {
   return setupFlowRows(mode, setupFlowFacts(checklist, extra));
+}
+/** One of the ten shown steps with its state (setupDisplayChecklist). */
+export interface SetupDisplayRow { step: number; title: string; state: SetupFlowState }
+/** 0.13.0 conformance review 6 (UX spec 2.1, 7.1): the ten shown steps (setup-steps.ts SETUP_DISPLAY_STEPS) with their states, for the
+ * status pane and the welcome-back line, so both count the same steps as the card's "Step x of 10". `cardStep`: the step the setup card
+ * showed last (its io.step); every step before it is done, as the card's own "Done:" row says (its answers may be typed, not saved yet).
+ * Without it, and for the steps from it on, each state comes from the read facts: step 2 from the model read and step 3 from the AI budget
+ * read (the model read when there is no budget reader), steps 6 to 8 from the one stored strategy step (the setup card's saved batch), the
+ * rest from their stored step. An unknown fact stays unknown, never done. Legacy (not guardrails) mode only. */
+export function setupDisplayChecklist(checklist: readonly SetupStepState[], extra: Parameters<typeof setupFlowFacts>[1] = {},
+  cardStep?: number): SetupDisplayRow[] {
+  const stored = setupFlowChecklist("legacy", checklist, extra);
+  const at = (id: SetupReadId): SetupStepState => checklist[setupReadIndex(id)] ?? "unknown";
+  return SETUP_DISPLAY_STEPS.map((item) => {
+    const read: SetupFlowState = item.step === 2 ? at("model") : item.step === 3 ? (at("budget") === "unknown" ? at("model") : at("budget"))
+      : stored.find((row) => row.id === item.stored)?.state ?? "unknown";
+    return { step: item.step, title: item.title, state: cardStep !== undefined && item.step < cardStep ? "done" : read };
+  });
 }

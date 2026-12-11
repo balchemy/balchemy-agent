@@ -12,3 +12,17 @@ export const SETUP_EXAMPLE_DIRECTIVES = Object.freeze([
   { id: "volume", title: "Active tokens, a fixed small buy",
     text: "volume in the last hour at least 50k; buy 0.05 SOL; take profit 100% of position at 2x; stop loss at 30%; max 3 positions at a time" },
 ] as const);
+/** 0.13.0 U2 (UX spec 2.8, A-24): the AI-mode examples. Each is built only from clauses of the three proven examples above plus the one
+ * judged phrase the setup card already names ("buy only when buyers keep coming in"), so each has exactly one part the owner's AI model
+ * judges and every other part is measured by the program. None names "new pairs" or a launchpad, and none carries a SOL amount (the owner
+ * types the buy size). cockpit-setup-guide.spec.ts proves each compiles clean in the judgment tier with exactly that one judged part.
+ * `measures`: what the program measures, as the card shows it. Placeholders, not advice. */
+export const SETUP_EXAMPLE_JUDGED_PHRASE = "buy only when buyers keep coming in";
+export const SETUP_EXAMPLE_DIRECTIVES_AI = Object.freeze([
+  { id: "steady", title: "Liquid tokens with steady buying", measures: "liquidity, stop-loss, take-profit, positions",
+    text: "liquidity at least 10k; buy only when buyers keep coming in; stop loss at 15%; take profit 50% of position at 2x; max 3 positions at a time" },
+  { id: "ride", title: "Ride a move while buying holds", measures: "liquidity, stop-loss, trailing stop, positions",
+    text: "liquidity at least 50k; buy only when buyers keep coming in; stop loss at 10%; trailing stop 15% after +30%; max 2 positions at a time" },
+  { id: "active", title: "Active tokens with steady buying", measures: "volume, take-profit, stop-loss, positions",
+    text: "volume in the last hour at least 50k; buy only when buyers keep coming in; take profit 100% of position at 2x; stop loss at 30%; max 3 positions at a time" },
+] as const);

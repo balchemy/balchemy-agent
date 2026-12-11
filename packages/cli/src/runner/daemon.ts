@@ -29,9 +29,10 @@ import { RunnerSignalsBridge } from "./signals-bridge.js";
 import { PrivateDecisionOutbox, RunnerDecisionReportBridge } from "./private-decision-outbox.js";
 import { PrivateBrainService } from "./private-brain-service.js";
 import { PRIVATE_ADHOC_BUYS_ENABLED, PRIVATE_CHAT_EXITS_ENABLED, PRIVATE_CHAT_PLANS_ENABLED, type PrivateChatPlanApprovalGrant } from "./private-chat-plans.js";
-import { parsePrivateBrainRequest, privateBrainFailure, type PrivateBrainResponse } from "./private-brain-protocol.js";
+import { parsePrivateBrainRequest, privateBrainFailure, privateBrainSuccess, type PrivateBrainResponse } from "./private-brain-protocol.js";
 import { queryPrivateResearchReceipt } from "./private-research.js";
 import { PrivateAssessmentPacer, queryPrivateAssessmentReceipt } from "./private-assessment.js";
+import { PrivateResearchPacer } from "./private-research-pacer.js";
 import { checkConversationRuleDraft, PrivateRuleService } from "./private-rule-service.js";
 import { privateRuleStopLossStated } from "./private-rule-store.js";
 import { parsePrivateRuleRequest, privateRuleFailure, privateRuleSuccess, type PrivateRuleResponse } from "./private-rule-protocol.js";
@@ -61,7 +62,7 @@ import { PrivateBalchemyGatewayAccess, PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED, PRI
   type PrivateBalchemyGatewayAccessOptions } from "./private-balchemy-gateway.js";
 import { PrivateSolanaWitnessRpc, type PrivateSolanaWitnessRpcOptions } from "./private-solana-rpc-witness.js";
 import { PrivateVerifiedAccounts } from "./private-solana-verified-accounts.js";
-import { privateRpcRouting, privateRpcSealCovers, privateRpcSealProbe } from "./private-rpc-routing.js";
+import { privateRpcRouting } from "./private-rpc-routing.js";
 import { PrivateSpendLedger, privateSpendKernelNext, type PrivateSpendGuardrailsState, type PrivateSpendUsageHoldings } from "./private-spend-ledger.js";
 import { PRIVATE_KERNEL_LIMIT_KEYS, PRIVATE_KERNEL_LIMITS_ENABLED, PrivateKernelDayLossStore, privateKernelEntryRefusal, privateKernelHold,
   privateKernelLimitsSetting, privateKernelReadersOf, type PrivateKernelLimitKey, type PrivateKernelReaders, type PrivateKernelSources } from "./private-kernel-limits.js";
@@ -90,7 +91,7 @@ import { parsePrivateArmingRequest, privateArmingFailure, privateArmingSuccess, 
 import { PrivateChangeHolds, privateRpcSetRefusal, type PrivateChangeEntries, type PrivateChangeHold } from "./private-change-entries.js";
 import type { RunnerKernelLock } from "./kernel-lock.js";
 import { buildPrivateExecutionCandidate, type PrivateExecutionBuildOutcome } from "./private-execution-build.js";
-import { PRIVATE_EXECUTION_CAPABILITIES, privateDaemonCapabilitySeam, privateExecutionLiveFacts, type PrivateExecutionCapabilities,
+import { PRIVATE_EXECUTION_CAPABILITIES, privateApprovalRequired, privateDaemonCapabilitySeam, privateExecutionLiveFacts, type PrivateExecutionCapabilities,
   type PrivateExecutionLiveFacts } from "./private-execution-gate.js";
 import { PrivateExecutionIntents, PrivateExecutionWorker } from "./private-execution-intents.js";
 import { buildPrivateExitCandidate, type PrivateExitBuildOutcome } from "./private-exit-build.js";
@@ -204,10 +205,10 @@ export async function startRunnerDaemon(options: {
    * Hub fixture's rpc-access route, and agents without their own RPC have none. */
   balchemyRpc?: { enabled: true } | (Pick<PrivateBalchemyRpcAccessOptions, "fetchGrant" | "hosts" | "now">
     & Partial<Pick<PrivateBalchemyRpcAccessOptions, "readGenesisHash">>)
-    /** A4a test-only seam: grant version 2 (the gateway with the witness, PLAN-A4A §4.1) even while PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED is
-     * off, with the test's own grant fetch (and loopback gateway endpoint, witness hosts and clock). It can only switch version 2 on;
-     * host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
-    | { gateway: Pick<PrivateBalchemyGatewayAccessOptions, "fetchGrant"> & Partial<Pick<PrivateBalchemyGatewayAccessOptions, "readGenesisHash" | "now" | "endpoint">>
+    /** A4a test-only seam: grant version 2 (the gateway with the witness, PLAN-A4A §4.1; the shipped mode since 0.13.0) with the test's
+     * own grant fetch, or the real SDK client when `fetchGrant` is absent (and a loopback gateway endpoint, witness hosts and clock). It
+     * can only select version 2; host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
+    | { gateway: Partial<Pick<PrivateBalchemyGatewayAccessOptions, "fetchGrant" | "readGenesisHash" | "now" | "endpoint">>
       & { witness?: PrivateSolanaWitnessRpcOptions } };
   /** K2 one-visit setup (owner decisions of 19 Nov 2026): the automatic trading-wallet link after pairing and the spend-ceiling
    * worker. The host enables them (host.ts); a test passes its own proposal-read transport (and clocks) or nothing. Absent, neither
@@ -234,11 +235,11 @@ export async function startRunnerDaemon(options: {
   /** D-20261202-04 test-only seam: PRIVATE_KERNEL_LIMITS_ENABLED for this daemon (true: a `limits_set` may set a kernel limit amount; false:
    * refused, whatever the switch). host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   kernelLimits?: boolean;
-  /** Agent language layer test-only seams (PRIVATE_CHAT_PLANS_ENABLED, PRIVATE_ADHOC_BUYS_ENABLED, both off): passed to the brain service only
-   * when a test set them, so the owner-socket gate of plan_approve can be exercised. host.ts never passes them, and nothing at runtime (no
+  /** Agent language layer test-only seams (PRIVATE_CHAT_PLANS_ENABLED, PRIVATE_ADHOC_BUYS_ENABLED): when a test sets one (true or false) it
+   * replaces the constant, here and in the brain service, so the owner-socket gate of plan_approve can be exercised in either switch state. host.ts never passes them, and nothing at runtime (no
    * env var, file or IPC) can set them. */
-  chatPlans?: true;
-  adhocBuys?: true;
+  chatPlans?: boolean;
+  adhocBuys?: boolean;
   /** L8 test-only seam (PRIVATE_CHAT_EXITS_ENABLED, off): with `chatPlans` and the model-exits seam, the owner's yes on a standing chat exit
    * is taken. host.ts never passes it, and nothing at runtime (no env var, file or IPC) can set it. */
   chatExits?: true;
@@ -288,6 +289,8 @@ export async function startRunnerDaemon(options: {
   // M3.6: every assessment of an agent (arming fee probe, signal decision, build re-assessment) goes through one pacer, so a
   // signal is never refused by Balchemy's one-assessment-per-agent-per-5-s window because the arm probe just used it.
   const assessmentPacer = new PrivateAssessmentPacer();
+  // 0.13.0 (D-20261205-01 (2)): one research pacer per daemon: per-agent spacing and retry times, and the user's research budget block.
+  const researchPacer = new PrivateResearchPacer();
   // S5c exits: wired only when the exits capability is available (the production capabilities since S5). On the exits-off
   // rollback build (false) no position ledger or exit worker is ever constructed and the submission service is built without
   // positions/retain.
@@ -345,9 +348,9 @@ export async function startRunnerDaemon(options: {
   };
   // Owner decision of 17 Nov 2026: users are never asked for an RPC. Balchemy provides two providers; each agent's grant is fetched
   // once its live lease exists, held in memory only and pinned to the runner's own host table (private-balchemy-rpc.ts).
-  // A4a (PLAN-A4A §4.1): with PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED (shipped off) or the daemon's own test seam, grant version 2 instead:
+  // A4a (PLAN-A4A §4.1): with PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED (on since 0.13.0) or the daemon's own test seam, grant version 2 instead:
   // one gateway token per agent (private-balchemy-gateway.ts), the witness (public Solana nodes asked from this computer, one per daemon)
-  // and the verified lookup-table and mint cache (memory only, D3). Off, none of these exists: no v2 grant and no witness egress.
+  // and the verified lookup-table and mint cache (memory only, D3). Off, none of these would exist: no v2 grant and no witness egress.
   const gatewaySeam = options.balchemyRpc && "gateway" in options.balchemyRpc ? options.balchemyRpc.gateway : undefined;
   const gatewayMode = PRIVATE_BALCHEMY_RPC_GATEWAY_ENABLED || gatewaySeam !== undefined;
   const balchemyRpcSeam = options.balchemyRpc && "fetchGrant" in options.balchemyRpc ? options.balchemyRpc : undefined;
@@ -385,7 +388,7 @@ export async function startRunnerDaemon(options: {
         return openRunnerRpcGatewayRequestSigner({ directory: store.directory, localProfileId: options.ownerId, agentId },
           { instanceId: lease.instanceId, epoch: lease.epoch, token: grant.token });
       },
-      fetchGrant: gatewaySeam ? gatewaySeam.fetchGrant : (agentId, lease, signal) => new RunnerRpcGatewayAccessClient({ frontendOrigin: lease.frontendOrigin,
+      fetchGrant: gatewaySeam?.fetchGrant ?? ((agentId, lease, signal) => new RunnerRpcGatewayAccessClient({ frontendOrigin: lease.frontendOrigin,
         agentId: lease.agentId, bindingDigest: lease.bindingDigest, runnerPublicKey: lease.runnerPublicKey, instanceId: lease.instanceId,
         apiBaseUrl: `${lease.frontendOrigin}/api`, gatewayOrigin: PRIVATE_BALCHEMY_RPC_GATEWAY_ORIGIN,
         signer: (nonce, expected) => {
@@ -395,19 +398,15 @@ export async function startRunnerDaemon(options: {
           }
           return signRunnerRpcGatewayProof({ directory: store.directory, localProfileId: options.ownerId, agentId },
             { instanceId: lease.instanceId, epoch: expected.epoch, nonce });
-        } }).grant(lease.epoch, signal) });
+        } }).grant(lease.epoch, signal)) });
     return { access, witness, verifiedAccounts: new PrivateVerifiedAccounts() };
   };
-  /** A4a F8 (version 2 only): whether the agent's owner-configured endpoint is exactly the one its authority watermark seals. Only the
-   * watermark's `rpc` verdict is read, and it depends on the URL alone, so a probe with neutral values elsewhere answers it at once
-   * without reading any other store. A missing or invalid seal, a locked wallet or any failure is not sealed (an exit then reads the
-   * gateway with the witness instead of that endpoint). */
-  const ownRpcSealed = (agentId: string, url: string): boolean => privateRpcSealCovers(seals().verify(agentId, privateRpcSealProbe(url)));
   /** The single RPC factory (private-rpc-routing.ts): every read of every reader goes through it, so the class policy applies everywhere.
    * `effectiveRpc` is the RPC an agent executes on (the one place that decides its class); `rpcReader` the reader of a call site's class
    * (private-solana-rpc-sources.ts): `entry` both sources must agree; `exit` one source may prove a positive result when the other is
-   * unavailable (version 2: the witness, D5); `display` the first answer (version 2: the witness only). Owner endpoint: one source. */
-  const routingAccess = gatewayMode ? { mode: "v2" as const, ...gatewayRpc(), ownEndpointSealed: ownRpcSealed } : { mode: "v1" as const, access: providerAccess() };
+   * unavailable (version 2: the witness, D5); `display` the first answer (version 2: the witness only). Version 1 only: an owner endpoint
+   * is one source; version 2 never reads it (D-20261129-20). */
+  const routingAccess = gatewayMode ? { mode: "v2" as const, ...gatewayRpc() } : { mode: "v1" as const, access: providerAccess() };
   /** The grant holder of this daemon: version 1 (two providers) or version 2 (the gateway); never both. */
   const balchemyRpc = routingAccess.access;
   const { effectiveRpc, rpcReader, resendRpc, settlementRpc: routedSettlementRpc, holderShareReader, releaseRpc, entryFactsReader } = privateRpcRouting({ settings: solanaRpc, balchemy: routingAccess });
@@ -887,6 +886,9 @@ export async function startRunnerDaemon(options: {
   const arming = (): PrivateArming => {
     armingService ??= new PrivateArming({ localProfileId: options.ownerId, instanceId, agentIds: store.agentIds() ?? [], ...capabilitySeam,
       liveExecutionOptions: liveOptions,
+      // D-20261204-03 (option B): the daemon's chat plan and one-off buy seams, when a test sets them (production: the constants).
+      ...(options.chatPlans !== undefined || options.adhocBuys !== undefined ? { adhocApprovalHeads: (options.chatPlans ?? PRIVATE_CHAT_PLANS_ENABLED)
+        && (options.adhocBuys ?? PRIVATE_ADHOC_BUYS_ENABLED) } : {}),
       readState: readRuntimeState,
       readPaired: (agentId) => readPairingAdoption({ directory: store.directory, localProfileId: options.ownerId, agentId }) !== undefined,
       readLease: (agentId) => runtimeBridge.activeLease(agentId),
@@ -967,7 +969,10 @@ export async function startRunnerDaemon(options: {
     return privateExecutionLiveFacts(() => { if (closing || !store.isAvailable()) throw new Error("private writer unavailable"); }, () => {
       const { head, revision } = rules().readConfirmedRevision(agentId, "solana");
       const policy = head.state === "compiled" && revision && revision.revisionId === head.revisionId ? deriveBehaviorRuleExecutionPolicy(revision, liveOptions) : null;
-      return { ruleRevisionId: head.revisionId, rulesShadowMode: policy ? policy.shadowMode : null };
+      // Security review finding 2 (memory only): the head trades without asking by the predicate arming uses (private-arming.ts), so an
+      // approval head armed under option B never reads as automatic at the entry gate.
+      return { ruleRevisionId: head.revisionId, rulesShadowMode: policy ? policy.shadowMode : null,
+        approvalAutomatic: policy && revision ? !privateApprovalRequired(policy.approval) && isBehaviorRuleApprovalAutomatic(revision, liveOptions) : null };
     }, () => effectiveRpc(agentId).endpoint?.class ?? null);
   };
   // K1b DCA: the durable add records and the add worker (run inside the execution drain). Undefined, and never constructed, unless
@@ -1050,7 +1055,7 @@ export async function startRunnerDaemon(options: {
   // Agent language layer L7 (design 2.4; D-20261202-16, D-20261203-02): one-off buys from a confirmed chat plan. The records, their recovery,
   // the exit worker's opening branch, the sell hold, the start gate and the re-bind read them whatever the switches (D-20261202-06); a yes
   // is taken only while PRIVATE_ADHOC_BUYS_ENABLED and PRIVATE_CHAT_PLANS_ENABLED are on (or their test seams). Never on the exits-off build.
-  const adhocBuysOn = (options.chatPlans === true || PRIVATE_CHAT_PLANS_ENABLED) && (options.adhocBuys === true || PRIVATE_ADHOC_BUYS_ENABLED);
+  const adhocBuysOn = (options.chatPlans ?? PRIVATE_CHAT_PLANS_ENABLED) && (options.adhocBuys ?? PRIVATE_ADHOC_BUYS_ENABLED);
   const adhocRecords = (): PrivateAdhocStore | undefined => {
     if (!exitsAvailable) return undefined;
     adhocStore ??= new PrivateAdhocStore({ directory: store.directory, localProfileId: options.ownerId, agentIds: store.agentIds() ?? [],
@@ -1433,8 +1438,8 @@ export async function startRunnerDaemon(options: {
         reviewKeep: (agentId: string) => { const service = reviewer(); return service ? service.keepNeeded(agentId) : true; },
       } : {}),
       judgment,
-      // The chat plan and one-off buy test seams, only when a test set them (absent: the production switches, both off).
-      ...(options.chatPlans === true ? { chatPlans: true } : {}), ...(options.adhocBuys === true ? { adhocBuys: true } : {}),
+      // The chat plan and one-off buy test seams, only when a test set them (absent: the production switches).
+      ...(options.chatPlans !== undefined ? { chatPlans: options.chatPlans } : {}), ...(options.adhocBuys !== undefined ? { adhocBuys: options.adhocBuys } : {}),
       ...(options.chatExits === true ? { chatExits: true } : {}),
       // Agent language layer L8 (D-20261202-16): the ledger and the one-off buy records a standing chat exit binds through (read-only, whatever
       // the switches, D-20261202-06). Never on the exits-off build (no exit can sell there).
@@ -1460,8 +1465,10 @@ export async function startRunnerDaemon(options: {
       // K4: launchpad signals are decided only for a subscribed, live launchpad.
       launchpads: { prepare: (agentId, bindingDigest, signal) => launchpads().prepare(agentId, bindingDigest, signal),
         admitted: (agentId, receipt) => launchpadAdmitted(agentId, receipt) },
-      researchReceipt: (agentId, input, signal) => queryPrivateResearchReceipt({ directory: store.directory,
-        localProfileId: options.ownerId, instanceId, readLease: (id) => runtimeBridge.activeLease(id) }, agentId, input, signal),
+      // Signal, DCA, chat and position-review research all share the pacer (signals pass their own wait bound and budget block).
+      researchReceipt: (agentId, input, signal, pacing) => queryPrivateResearchReceipt({ directory: store.directory,
+        localProfileId: options.ownerId, instanceId, readLease: (id) => runtimeBridge.activeLease(id), researchPacer }, agentId, input, signal, pacing),
+      researchStatus: () => researchPacer.status(),
       assessmentReceipt: (agentId, input, signal, timeoutMs) => queryPrivateAssessmentReceipt({ directory: store.directory,
         localProfileId: options.ownerId, instanceId, readLease: (id) => runtimeBridge.activeLease(id), pacer: assessmentPacer },
         agentId, input, signal, timeoutMs),
@@ -1500,7 +1507,8 @@ export async function startRunnerDaemon(options: {
         wallet: () => tradingWallets().status(agentId),
         walletLinked: () => bindings().record(agentId)?.state === "active",
         // A4a: version 2 reads the gateway status (a held grant's `state` stays ready while its token is expired; privateSetupRpcGateway).
-        rpc: () => privateSetupRpcFromStatus(solanaRpc().status(agentId).endpoint?.class ?? null, routingAccess.mode === "v1"
+        // E5 M1: in gateway mode the stored file only shows as a class (unused there); an unreadable one never fails this read.
+        rpc: () => privateSetupRpcFromStatus((routingAccess.mode === "v1" ? solanaRpc().status(agentId) : solanaRpc().legacyStatus(agentId)).endpoint?.class ?? null, routingAccess.mode === "v1"
           ? { provided: routingAccess.access.status(agentId) } : { gateway: routingAccess.access.status(agentId) }),
         rpcSourcesDisagree: () => balchemyRpc.status(agentId).reason === "rpc_sources_disagree",
         limits: () => { const spend = ledger().status(agentId, Date.now()); return spend.configured && spend.limits.perTrade.kind !== "unset" && spend.limits.daily.kind !== "unset"; },
@@ -1610,6 +1618,13 @@ export async function startRunnerDaemon(options: {
         approvalMode: revision ? (isBehaviorRuleApprovalAutomatic(revision, liveOptions) ? "automatic_within_limits" : "approval_required") : null },
       // A4a: only the owner endpoint is sealed. The version 2 gateway origin and path, the witness hosts and the enforcement constant are
       // compiled constants with no runtime override, and the gateway token is ephemeral and pinned to that origin: nothing to seal.
+      // 0.13.0 seal decision (D-20261129-20, gateway mode): the STORED endpoint (a file an older version wrote) is still read and sealed
+      // here, unchanged, although version 2 never reads it for RPC. This loosens nothing: comparePrivateAuthority is untouched, so a
+      // file that is planted, changed or removed after the seal still reads as `rpc` looser (new buys held, exits-only arming) until the
+      // owner re-seals with the passphrase, and a mismatch is never treated as covered. A kept file still matches its seal, so no
+      // owner is asked to re-seal for a file that changed nothing, and a rollback to 0.12.0 (which reads the file again) computes the
+      // same value. Feeding null here would also be non-loosening but would force every owner with an old file to re-seal now and
+      // again after a rollback; skipping the comparison in gateway mode would loosen it and is not done.
       rpc: endpoint ? { url: endpoint.url } : null, model,
       budget: { dailyLimitMicroUsd: budget.policy.dailyLimitMicroUsd },
       modelPrice: price ? { provider: price.provider, model: price.model, inputMicroUsdPerMillion: price.inputMicroUsdPerMillion,
@@ -2052,7 +2067,10 @@ export async function startRunnerDaemon(options: {
     const attempts = submissionJournal?.list(agentId);
     if (!attempts) throw new Error("journal unavailable");
     const open = summary ? summary.open + summary.pending + summary.held + summary.unopened : 0;
-    return open + privateSubmissionArmingCounts(attempts).unfinished + ledger().status(agentId, Date.now()).open.length;
+    // 0.13.0 B4: a one-off buy that is running (written before its reservation and attempt) counts too; a submitted one is counted through the
+    // journal and the ledger above. An unreadable record store throws (the caller refuses).
+    const adhocRunning = adhocRecords()?.read(agentId).filter((item) => item.state === "running").length ?? 0;
+    return open + privateSubmissionArmingCounts(attempts).unfinished + ledger().status(agentId, Date.now()).open.length + adhocRunning;
   };
   /** Delivery 3a-1 (M9, blocking fix): a judgment head cannot be armed in 3a-1, not even for exits only, and a restart disarms. So the first
    * AI-mode revision after a legacy (or empty) head is refused while the agent is armed, has a position that is not closed, an unfinished
@@ -2476,13 +2494,19 @@ export async function startRunnerDaemon(options: {
           if (request.localProfileId !== options.ownerId) { reply(privateSolanaRpcFailure(request, "profile_conflict")); return; }
           if (request.instanceId !== instanceId) { reply(privateSolanaRpcFailure(request, "instance_conflict")); return; }
           if (!store.agentIds()?.includes(request.agentId)) { reply(privateSolanaRpcFailure(request, "unknown_agent")); return; }
+          // 0.13.0 E5 I1 (D-20261129-20): in gateway mode there is no own RPC, so `set` is refused here, before the socket gate (and so before
+          // its pre-wallet bootstrap exemption), the config guard or a disarm: nothing is read, proved or written. `remove` exists only in
+          // gateway mode (in version 1 the stored file is the live route). Existing codes only: an older CLI parses the refusal.
+          if (routingAccess.mode === "v2" ? request.action === "set" : request.action === "remove") {
+            reply(privateSolanaRpcFailure(request, "invalid_request")); return;
+          }
           // A2a gate: every set is raising (no order exists between two endpoints). It runs before the config guard and the disarm, so an
-          // unproven set changes nothing (it no longer disarms first).
-          const proof = request.action === "set" ? request.passphrase : undefined;
+          // unproven set changes nothing (it no longer disarms first). E5 I1: remove is raising one-shot (never exempt without a wallet).
+          const proof = request.action === "status" ? undefined : request.passphrase;
           gated({ channel: "private_solana_rpc", action: request.action, agentId: request.agentId, passphrase: proof },
           (code) => reply(privateSolanaRpcFailure(request, code)), (gate) => {
             const active = proof === undefined ? request : parsePrivateSolanaRpcRequest(withoutProof(request, "passphrase"));
-            const end = active.action === "set" ? beginConfig(active.agentId) : () => undefined;
+            const end = active.action !== "status" ? beginConfig(active.agentId) : () => undefined;
             if (active.action === "set") {
               // Owner decision of 17 Nov 2026: an armed agent with an open or unsettled trade keeps its endpoint (positions_open);
               // otherwise an armed agent is disarmed first, as before. Synchronous from the check to the disarm.
@@ -2495,10 +2519,18 @@ export async function startRunnerDaemon(options: {
               const settings = solanaRpc();
               // The status also carries the Balchemy-provided connection (closed state, provider names only; never a URL or token). A4a:
               // a version 2 daemon sends its gateway status (private-balchemy-gateway.ts: closed states only, never a host, origin or
-              // token) under the protocol's own `gateway` key instead; a reply never carries both keys.
-              if (active.action === "status") response = privateSolanaRpcSuccess(active, { kind: "status", status: settings.status(active.agentId),
+              // token) under the protocol's own `gateway` key instead; a reply never carries both keys. E5 M1: in gateway mode an unreadable
+              // stored file is the distinct `unreadable` state (never a refusal), so the owner sees it and its remedy, `runner rpc remove`.
+              if (active.action === "status") response = privateSolanaRpcSuccess(active, { kind: "status",
+                status: routingAccess.mode === "v1" ? settings.status(active.agentId) : settings.legacyStatus(active.agentId),
                 ...(routingAccess.mode === "v1" ? { provided: routingAccess.access.status(active.agentId) } : { gateway: routingAccess.access.status(active.agentId) }) });
-              else {
+              else if (active.action === "remove") {
+                // E5 I1/M1: only the passphrase-proven owner reaches this (one-shot). No disarm (exits keep running) and no re-seal: a sealed
+                // endpoint now reads as `rpc` looser, so new buys wait for the owner's seal step, exactly as for any other change of it.
+                if (!gate.proven) throw new PrivateSolanaRpcSettingsError("state_unavailable");
+                const { removed, status } = settings.remove(active.agentId);
+                response = privateSolanaRpcSuccess(active, { kind: "remove", removed, status });
+              } else {
                 const { status } = settings.set(active.agentId, { operationId: active.operationId, expectedRevision: active.expectedRevision, url: active.url });
                 response = privateSolanaRpcSuccess(active, { kind: "set", operationId: active.operationId, expectedRevision: active.expectedRevision, status });
               }
@@ -2696,14 +2728,17 @@ export async function startRunnerDaemon(options: {
           // Review AA-8: with chat plans or one-off buys off (production), plan_approve is refused here, before the socket gate reads the
           // wallet or runs any passphrase proof (the switches as the service reads them; the brain is not opened for it).
           // L8: or chat exits on (with AI sells, never on the exits-off build).
-          if (request.action === "plan_approve" && !((options.chatPlans === true || PRIVATE_CHAT_PLANS_ENABLED)
-            && ((options.adhocBuys === true || PRIVATE_ADHOC_BUYS_ENABLED)
+          if (request.action === "plan_approve" && !((options.chatPlans ?? PRIVATE_CHAT_PLANS_ENABLED)
+            && ((options.adhocBuys ?? PRIVATE_ADHOC_BUYS_ENABLED)
               || ((options.chatExits === true || PRIVATE_CHAT_EXITS_ENABLED) && reviewsOn && exitsAvailable)))) {
             reply(privateBrainFailure(request, "invalid_request")); return;
           }
-          // Review I8 (D-20261203-17): with chat exits off (production), a withdrawal or the list is refused here too, before the socket gate
-          // reads the wallet or runs any passphrase proof, and the brain is not opened for it (no build with the switch off writes an exit).
-          if ((request.action === "chat_exit_withdraw" || request.action === "chat_exit_list") && !(options.chatExits === true || PRIVATE_CHAT_EXITS_ENABLED)) {
+          // Review I8 (D-20261203-17): with chat exits off, a withdrawal or the list is refused here too, before the socket gate reads the
+          // wallet or runs any passphrase proof, and the brain is not opened for it (no build with the switch off writes an exit).
+          // D-20261203-19 (2), D-20261205-04: they are served while chat exits OR model exits are on, since the reviewer reads stored exits
+          // whenever model exits are on (production since 0.12.0): the owner's list and recover (`withdraw all`) of a stored exit that does
+          // not verify. The withdrawal stays a raising one-shot frame (the trading-wallet passphrase) in the service.
+          if ((request.action === "chat_exit_withdraw" || request.action === "chat_exit_list") && !(options.chatExits === true || PRIVATE_CHAT_EXITS_ENABLED || reviewsOn)) {
             reply(privateBrainFailure(request, "invalid_request")); return;
           }
           // A2a gate: configure, save and reselect change the model (raising); their proof is `walletPassphrase` (the trading wallet's).
@@ -2749,6 +2784,13 @@ export async function startRunnerDaemon(options: {
                   reply(response);
                   try { if (!closing) execution().poke(active.agentId); } catch { /* The next drain takes it while the yes still counts. */ }
                 }, () => reply(privateBrainFailure(active, "state_unavailable")));
+              } else if (active.action === "adhoc_outcomes") {
+                // 0.13.0 B3 (R3-6): read-only, local only: the plan's approved one-off buy rows and their outcomes (records, waiting or ended
+                // yeses). Served whatever the switches (the records' readers never depend on them, D-20261202-06); nothing is written.
+                let rows: ReturnType<PrivateAdhocWorker["outcomes"]>;
+                try { rows = adhocBuys()?.outcomes(active.agentId, active.planId) ?? []; }
+                catch { reply(privateBrainFailure(active, "state_unavailable")); return; }
+                reply(privateBrainSuccess(active, { adhocOutcomes: { rows } }));
               } else if (active.action === "chat_exit_withdraw" || active.action === "chat_exit_list") {
                 // Review I1: a withdrawal drops the AI sell proposals citing it (the service calls the exit worker through its bindings).
                 reply(activeBrain.handleChatExit(active, { proven: gate.proven }));
